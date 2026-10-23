@@ -53,12 +53,31 @@ env: LLAMA_MTP_DRAFT_HEAD_Q4=1  LLAMA_MTP_DRAFT_VOCAB=98304
      GGML_OPENCL_MOE_GEMV_MAX_TOK=8  GGML_OPENCL_Q8_0_DP4A_ALDS4=1
 ```
 
-Full launcher: [scripts/start-qwen-server.ps1](scripts/start-qwen-server.ps1).
+Full launcher: [scripts/start-qwen-server.ps1](scripts/start-qwen-server.ps1). With the raised GPU memory limit below, use `-c 196608` and add `-ctkd q8_0 -ctvd q8_0` (a q8_0 KV cache for the MTP draft context, which also spans the full context).
 
 Memory limits:
-- **98k is the context ceiling.** The GPU's shared allocations fail at about 31 GiB. At 128k and 160k, a scratch buffer that grows with context crashes the prefill.
+- **98k is the context ceiling at Windows' default GPU memory limit.** The GPU's shared allocations fail at about 31 GiB. At 128k and 160k, a scratch buffer that grows with context crashes the prefill. Raising the limit (below) lifts this to 192k.
 - **The KV cache has to be q8_0.** With f16 KV, the MTP draft context runs out of memory at around 30k tokens. q8_0 survives 85k with KLD within noise.
 - **The 4 GB prompt cache is already the limit.** Only about 6 GB of RAM stays free with the server up.
+
+### Raising Windows' GPU memory limit
+
+Windows caps how much system RAM an integrated GPU may use. On a 48 GB X2 Elite Extreme the default is about 66%: dxdiag reports 32,374 MB of shared GPU memory, and OpenCL allocations past that fail with `CL_OUT_OF_RESOURCES` (-5). The cap is set by Windows' graphics kernel (DxgKrnl), not by Qualcomm's driver, and Microsoft documents an override for it ([DxgKrnl configuration](https://learn.microsoft.com/windows-hardware/drivers/display/dxgkrnl-configuration)):
+
+```
+HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager
+  SystemPartitionCommitLimitPercentage     DWORD  80   (minimum % of RAM the GPU may use)
+  SystemPartitionCommitLimitPercentageMax  DWORD  80   (maximum % of RAM the GPU may use)
+```
+
+Set both values and reboot: [scripts/set-gpu-memory-limit.ps1](scripts/set-gpu-memory-limit.ps1) `-Percent 80` does it, and `-Restore` removes them. Intel's "Shared GPU Memory Override" slider writes the same values on Core Ultra laptops.
+
+| | Default (~66%) | 80% |
+|---|---|---|
+| dxdiag shared GPU memory | 32,374 MB | 39,006 MB |
+| Context with MTP on | 98k (128k crashes ~66k tokens into a prompt) | **192k: a 164k-token prompt read at 175 tok/s, recall correct, decode 16.7 tok/s at that depth** |
+
+Whatever the GPU uses is no longer available to Windows and CPU programs, so leave headroom. At 80% about 9.5 GB of the 48 GB stays outside the GPU's reach. Microsoft warns that changing these values can make the system unstable. The machine here has run normally since the change.
 
 ## Kernels and changes
 
