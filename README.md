@@ -48,6 +48,7 @@ Two newer lines of work, each with its own patch series and write-up. Both use *
 |---|---|---|---|
 | **NPU** (Hexagon v81, upstream llama.cpp) decode | 41.8 tok/s | **59.3 tok/s** | [NPU.md](NPU.md) |
 | **NPU** prefill pp2048 @ ub 512 / 1024 / 2048 | 986 / 1239 / 975 | **1384 / 1685 / 1867** | [NPU.md](NPU.md) |
+| **NPU** decode at 32k / 131k / 262k context | 32.0 / 15.4 / 9.2 tok/s | **40.0 / 25.7 / 17.4 tok/s** | [NPU.md](NPU.md) |
 | **NPU** decode, Qwen3.8-Flash-Next IQ1_M | 6.9 tok/s | **21.3 tok/s** (GPU 13.96) | [NPU.md](NPU.md) |
 | **GPU** (Qualcomm fork @ 8d032b7b6) decode | 44.1 tok/s | **51.7 tok/s** | [GPU-QC-LATEST.md](GPU-QC-LATEST.md) |
 | **GPU**, Flash-Next IQ1_M decode | 8.45 tok/s (experts fall back to CPU) | **13.96 tok/s** (Mac mini: 13.9) | [GPU-QC-LATEST.md](GPU-QC-LATEST.md) |

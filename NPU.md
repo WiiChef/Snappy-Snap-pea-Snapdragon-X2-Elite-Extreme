@@ -85,6 +85,7 @@ self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in 
 | 0021 | Dense MUL_MAT_NX + SWIGLU fusion for decode (shared expert, HVX epilogue on the VTCM-resident gate/up slots). Opt out with `GGML_HEXAGON_NX_GLU_DECODE=0`. | 59.3 (+0.4%) |
 | 0023 | IQ3_XXS/IQ3_S/IQ4_XS/IQ2_S via LUT4 tiles; packed DMA for LUT4 and Q8_0 (for Flash-Next, below; no effect on this Q4_0 model) | |
 | 0024 | MoE NX decode: size the per-thread VTCM output region for the pipelined path (Flash-Next; this Q4_0 model already fit) | |
+| 0025 | Long-context flash-attention decode: merged KV heads, per-worker K/V DMA (below) | 59.3 (d0), **45.7 at 32k, 26.2 at 131k** |
 
 ### Prefill (pp2048 at ub 512/1024/2048)
 
@@ -102,6 +103,39 @@ Profile per MoE layer at ub 2048, after the patches (ms):
 
 The Q4_0 → int8 weight rescale (HVX) is ~74% of MoE op time. HMX does not start until the HVX workers finish, so the
 two don't overlap within a chunk.
+
+## Long context: Qwen3.6 to 262k (patch 0025)
+
+Decode on one llama-server at growing depth (`-c 262144 -ub 2048`, f16 KV cache, 64 tokens per depth,
+[scripts/npu/ctx-sweep.ps1](scripts/npu/ctx-sweep.ps1); greedy A/B: [greedy-ab.ps1](scripts/npu/greedy-ab.ps1)):
+
+| Depth | 512 | 4k | 16k | 32k | 64k | 128k | 192k | 262k |
+|---|---|---|---|---|---|---|---|---|
+| Before 0025 (tok/s) | 49.4 | 46.5 | 38.9 | 32.0 | 23.5 | 15.4 | 11.4 | 9.2 |
+| **0025** | 49.7 | 48.1 | 44.2 | 40.0 | 33.8 | 25.7 | 20.7 | **17.4** |
+
+llama-bench tg32: 38.2 → 45.7 tok/s at 32k and 17.8 → 26.2 at 131k; no change at depth 0.
+
+The model has 10 attention layers with 2 KV heads of 256. llama's KV cache stores both heads in each row, so the FA op
+read every head as 512 B rows at a 1024 B stride. That strided DMA ran at half the speed of contiguous rows (930 vs ~490 µs
+per layer at 32k), and spreading it over more DMA queues didn't help.
+
+- **Merged KV heads** (`HTP_FA_FLAG_MERGE_KV`): in decode, the kernel reads the two heads as one head of 512 with
+  contiguous 1024 B rows. Q is staged block-diagonally (each query head fills its own KV head's 256 columns, zeros
+  elsewhere), so one QK product gives every head its own scores. The O store keeps each row's own 256 columns. The
+  extra HMX work is free at decode sizes. The FA op at 32k goes from 892 to 488 µs. Opt out with `GGML_HEXAGON_FA_MERGE=0`.
+- **Decode-fused step:** softmax (one thread) runs in the same pass as the V and next-K re-layout (the other threads),
+  and each worker DMAs its own row slice of K and V two blocks ahead on its own DMA queue.
+- The HVX FA path is limited to 1024 KV blocks; longer ops fall back instead of failing on the DSP.
+
+Accuracy: error against the CPU reference stays tiny (NMSE 3.4e-6 at 131k merged vs 2.0e-6 unmerged; the limit is 5e-4).
+Greedy text with merge on and off diverges after ~40 tokens of a 25k-token prompt; both are coherent. The merged path
+uses smaller KV blocks, so the online softmax rounds differently. `test-backend-ops` with `TBO_FA=1` adds the model's
+shapes at 4k–262k (18/18 pass; `TBO_ERR=1` prints the error of passing tests). The full FA suite fails 15–17 of 3437
+cases, all q8_0 KV with ALiBi (max_bias 8) on the W8A8 prefill path; the count varies run to run and the cases don't use
+these paths.
+
+A q8_0 KV cache is slower here (20.3 tok/s at 32k before 0025): its HVX path is bound by dequantization.
 
 ## Second model: Qwen3.8-Flash-Next IQ1_M
 
