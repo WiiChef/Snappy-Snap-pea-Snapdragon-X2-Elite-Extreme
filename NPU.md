@@ -58,7 +58,7 @@ Each GPU↔NPU handoff costs about 0.17 ms.
 
 ## The patch series
 
-The patches are in [patches/npu/](patches/npu/), 22 of them. They apply with `git am` on upstream llama.cpp
+The patches are in [patches/npu/](patches/npu/), 23 of them. They apply with `git am` on upstream llama.cpp
 **918fe468** (2026-11-28).
 
 Build with [scripts/npu/build-npu-latest.cmd](scripts/npu/build-npu-latest.cmd). It needs Hexagon SDK 6.7 and a
@@ -83,6 +83,7 @@ self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in 
 | 0018 | K-split DMA/compute pipeline for f16 decode GEMVs (router 14.2 → 10.2 µs) | 58.9 |
 | 0019, 0020 | GDN decode streams the head state in 32-row blocks (37.1 → 33.6 µs) | 59.3 |
 | 0021 | Dense MUL_MAT_NX + SWIGLU fusion for decode (shared expert, HVX epilogue on the VTCM-resident gate/up slots). Opt out with `GGML_HEXAGON_NX_GLU_DECODE=0`. | 59.3 (+0.4%) |
+| 0023 | IQ3_XXS/IQ3_S/IQ4_XS/IQ2_S via LUT4 tiles; packed DMA for LUT4 and Q8_0 (for Flash-Next, below; no effect on this Q4_0 model) | |
 
 ### Prefill (pp2048 at ub 512/1024/2048)
 
@@ -100,6 +101,59 @@ Profile per MoE layer at ub 2048, after the patches (ms):
 
 The Q4_0 → int8 weight rescale (HVX) is ~74% of MoE op time. HMX does not start until the HVX workers finish, so the
 two don't overlap within a chunk.
+
+## Second model: Qwen3.8-Flash-Next IQ1_M
+
+Patch 0023 runs a second model on the NPU: Qwen3.8-Flash-Next at IQ1_M. Its experts are IQ2_S, IQ3_XXS and IQ3_S, and
+some tensors are IQ4_XS. Upstream's Hexagon backend supports none of these types, so they fell back to the CPU.
+
+| | Decode (192 tokens, greedy) |
+|---|---|
+| Before 0023 (those types on the CPU) | 6.9 tok/s |
+| 0023, LUT4 tiles | 18.7 tok/s |
+| 0023, plus packed weight DMA | **19.5 tok/s** (code prompt), 19.3 (prose) |
+| GPU (OpenCL), for comparison | 13.96 tok/s |
+| CPU only | ~10–14 tok/s |
+
+What 0023 does:
+
+- **LUT4 tiles:** the repack re-encodes IQ3_XXS, IQ3_S and IQ4_XS into 32×32 tiles of 4-bit indices into a per-type
+  16-entry table. The kernel is the IQ4_NL one with a different table. IQ2_S gets a 4-bit-index tile with signed-16 scales.
+- **Packed (contiguous) weight DMA** for the LUT4 types and Q8_0. Tiles are 576 B (LUT4) or 1088 B (Q8_0) but were
+  padded to 640/1152 B slots in VTCM, so every load was a 2D DMA. That DMA caps at ~107–115 GB/s; a contiguous one
+  reaches ~150 GB/s. The packed kernels read the tiles at their natural stride with unaligned HVX loads. Patch 0002 did
+  the same for Q4_0.
+- **Tests:** `test-backend-ops` with `TBO_SK=1` (34/34) and `TBO_LUT=1` (72/72) adds these types at the model's shapes;
+  the full MUL_MAT suite passes (2161/2161). `TBO_BW=1` adds large GEMVs for measuring DMA bandwidth.
+
+Per-token profile after 0023 (DSP-measured): expert gate/up ~13 ms, MoE down ~4 ms, the q8_0 layers ~6.3 ms, and the
+q6_K output head 3.65 ms. The LUT4 re-encode doubles IQ2_S (2.5 → 5 bpw) and inflates IQ3 to 4.5 bpw, so tiles at the
+native width are the next big lever.
+
+Load-balancing the MoE partition across threads and split-K were both tried and gave nothing: decode is bound by DMA.
+
+## Memory bandwidth: how much of the 228 GB/s can each unit read?
+
+The X2 Elite Extreme's LPDDR5X-9523 on a 192-bit bus is rated at **228 GB/s**. We measured with
+[scripts/membw/](scripts/membw/): `membw.c` (CPU, NEON, threads) and `gpubw.c` (OpenCL).
+
+| Reader | Read GB/s |
+|---|---|
+| CPU, 1 thread | 81 |
+| CPU, 8 threads | 150 |
+| CPU, 12–18 threads | ~183 |
+| CPU write, 18 threads | 77 |
+| NPU (contiguous DMA, any thread count) | ~150 |
+| GPU, OpenCL buffer reads | ~103–108 average, 121–130 best run |
+| GPU, image1d_buffer (texture) | 35–72 |
+| CPU + NPU at the same time | ~64 + ~137 ≈ **200** |
+| GPU + CPU at the same time | 74.5 + 119 ≈ **194** |
+
+The whole SoC tops out at ~195–200 GB/s, 85–88% of the rated figure, which is normal for LPDDR. No single unit gets
+there alone. The NPU's ~150 GB/s is its own port limit: a DDR bandwidth vote through the HAP power API changed nothing.
+
+Build: `membw.c` with clang (`clang -O2 membw.c -o membw.exe`, ARM64), `gpubw.c` with any OpenCL 3.0 headers plus
+`OpenCL.lib`. Usage is in each file's first lines.
 
 ## What didn't help (measured and reverted)
 
