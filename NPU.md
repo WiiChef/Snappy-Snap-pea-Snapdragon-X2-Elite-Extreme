@@ -58,7 +58,7 @@ Each GPU↔NPU handoff costs about 0.17 ms.
 
 ## The patch series
 
-The patches are in [patches/npu/](patches/npu/), 23 of them. They apply with `git am` on upstream llama.cpp
+The patches are in [patches/npu/](patches/npu/), 24 of them. They apply with `git am` on upstream llama.cpp
 **918fe468** (2026-11-28).
 
 Build with [scripts/npu/build-npu-latest.cmd](scripts/npu/build-npu-latest.cmd). It needs Hexagon SDK 6.7 and a
@@ -84,6 +84,7 @@ self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in 
 | 0019, 0020 | GDN decode streams the head state in 32-row blocks (37.1 → 33.6 µs) | 59.3 |
 | 0021 | Dense MUL_MAT_NX + SWIGLU fusion for decode (shared expert, HVX epilogue on the VTCM-resident gate/up slots). Opt out with `GGML_HEXAGON_NX_GLU_DECODE=0`. | 59.3 (+0.4%) |
 | 0023 | IQ3_XXS/IQ3_S/IQ4_XS/IQ2_S via LUT4 tiles; packed DMA for LUT4 and Q8_0 (for Flash-Next, below; no effect on this Q4_0 model) | |
+| 0024 | MoE NX decode: size the per-thread VTCM output region for the pipelined path (Flash-Next; this Q4_0 model already fit) | |
 
 ### Prefill (pp2048 at ub 512/1024/2048)
 
@@ -111,7 +112,8 @@ some tensors are IQ4_XS. Upstream's Hexagon backend supports none of these types
 |---|---|
 | Before 0023 (those types on the CPU) | 6.9 tok/s |
 | 0023, LUT4 tiles | 18.7 tok/s |
-| 0023, plus packed weight DMA | **19.5 tok/s** (code prompt), 19.3 (prose) |
+| 0023, plus packed weight DMA | 19.5 tok/s (code prompt), 19.3 (prose) |
+| 0024, MoE output region sized for the pipelined path | **20.5 tok/s** first run, **21.3** warm (code and prose) |
 | GPU (OpenCL), for comparison | 13.96 tok/s |
 | CPU only | ~10–14 tok/s |
 
@@ -126,11 +128,16 @@ What 0023 does:
 - **Tests:** `test-backend-ops` with `TBO_SK=1` (34/34) and `TBO_LUT=1` (72/72) adds these types at the model's shapes;
   the full MUL_MAT suite passes (2161/2161). `TBO_BW=1` adds large GEMVs for measuring DMA bandwidth.
 
+**0024:** the pipelined MoE gate/up kernel keeps all 10 experts' outputs for both weights in VTCM (5 KB per thread here), but
+the layout gave each thread 4 KB, so the op silently ran the unpipelined fallback. Sizing the region for it cut gate/up from
+12.9 to 10.3 ms per token.
+
 Per-token profile after 0023 (DSP-measured): expert gate/up ~13 ms, MoE down ~4 ms, the q8_0 layers ~6.3 ms, and the
 q6_K output head 3.65 ms. The LUT4 re-encode doubles IQ2_S (2.5 → 5 bpw) and inflates IQ3 to 4.5 bpw, so tiles at the
 native width are the next big lever.
 
 Load-balancing the MoE partition across threads and split-K were both tried and gave nothing: decode is bound by DMA.
+Retried after 0024, the balanced (expert, tile) partition gained ~0.5% (21.4 vs 21.3), not worth the code.
 
 ## Memory bandwidth: how much of the 228 GB/s can each unit read?
 
