@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:51:56 -0500
+Subject: [PATCH 19/22] hexagon: stream GDN decode head state in 32-row blocks
+
+Compute starts once the first 16 KB block lands and each block is written
+back right after its update, so the per-thread DMA fill/drain is one block
+instead of a whole 64 KB head. Same helper calls per row: bit-exact.
+tg128 58.89 -> 59.33 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 180 +++++++++++++++++-
+ 1 file changed, 179 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index c468ffdb..66197dc5 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -1883,6 +1883,183 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     dma_queue_flush(dma_q);
+ }
+ 
++// Single-token rows [j0, j0 + 32) of gdn_step_scalar_f32 (no memory, no next k): same helper calls, bit-exact.
++static __attribute__((noinline)) void gdn_step_rows32_f32(float * restrict s_rows, const HVX_Vector * restrict vq,
++                                                         const HVX_Vector * restrict vk, const float * restrict v_rows,
++                                                         float * restrict out_rows, HVX_Vector vgate, HVX_Vector vbeta,
++                                                         HVX_Vector vscale, uint32_t S_v) {
++    for (uint32_t j = 0; j < 32; j += 8) {
++        float * row0 = s_rows + (j + 0) * S_v;
++        float * row1 = s_rows + (j + 1) * S_v;
++        float * row2 = s_rows + (j + 2) * S_v;
++        float * row3 = s_rows + (j + 3) * S_v;
++        float * row4 = s_rows + (j + 4) * S_v;
++        float * row5 = s_rows + (j + 5) * S_v;
++        float * row6 = s_rows + (j + 6) * S_v;
++        float * row7 = s_rows + (j + 7) * S_v;
++
++        HVX_Vector vmem   = gdn_dot8_f32(row0, row1, row2, row3, row4, row5, row6, row7, vk, S_v);
++        HVX_Vector vv_t   = hvx_vmemu(v_rows + j);
++        HVX_Vector vdelta = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_t, hvx_vec_mul_f32_f32(vmem, vgate)), vbeta);
++
++        HVX_Vector vattn0 = gdn_scale_add_dot4_f32(row0, row1, row2, row3, vgate, vk, vdelta, vq, S_v);
++        HVX_Vector vattn1 = gdn_scale_add_dot4_f32(row4, row5, row6, row7, vgate, vk,
++                                                   Q6_V_vror_VR(vdelta, 4 * sizeof(float)), vq, S_v);
++        hvx_vec_store_u(out_rows + j + 0, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn0, vscale));
++        hvx_vec_store_u(out_rows + j + 4, 4 * sizeof(float), hvx_vec_mul_f32_f32(vattn1, vscale));
++    }
++}
++
++// Decode GDN with the head state streamed in 32-row blocks: compute starts after the first block lands and each
++// block is written back as soon as it is updated, so the per-thread DMA fill/drain shrinks from a whole head (64 KB
++// for S_v 128) to one block.
++#define GDN_NBLK_MAX 8
++static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    struct htp_gdn_context * gctx = (struct htp_gdn_context *) data;
++    struct htp_ops_context * octx = gctx->octx;
++    const struct htp_gdn_kernel_params * kparams = gctx->kparams;
++
++    const struct htp_tensor * q     = octx->src[0];
++    const struct htp_tensor * k     = octx->src[1];
++    const struct htp_tensor * v     = octx->src[2];
++    const struct htp_tensor * g     = octx->src[3];
++    const struct htp_tensor * beta  = octx->src[4];
++    const struct htp_tensor * state = octx->src[5];
++    const struct htp_tensor * dst   = octx->dst;
++
++    const uint32_t S_v      = kparams->S_v;
++    const uint32_t H        = kparams->H;
++    const uint32_t n_seqs   = kparams->n_seqs;
++    const uint32_t row_end  = gctx->row_start + gctx->nrows;
++    const uint32_t nblk     = S_v / 32;
++    const size_t   blk_b    = (size_t) 32 * S_v * sizeof(float);
++    const size_t   row_b    = (size_t) S_v * sizeof(float);
++
++    if (ith >= gctx->nrows) {
++        return;
++    }
++
++    const struct htp_tensor * dst_cache = octx->dsts[1];
++    const float scale = kparams->scale;
++
++    const uint32_t q_row_bytes   = S_v * ((q->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
++    const uint32_t k_row_bytes   = S_v * ((k->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
++    const uint32_t v_row_bytes   = S_v * ((v->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
++    const uint32_t g_row_bytes   = sizeof(float);
++    const uint32_t out_row_bytes = S_v * ((dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
++
++    dma_queue * dma_q = th->dma_q;
++    const struct htp_gdn_vtcm_layout * layout = &gctx->layout;
++    uint8_t * th_vtcm = gctx->vtcm_base + layout->bytes_per_hvx * ith;
++    float * s_work[2];
++    s_work[0] = (float *) th_vtcm;
++    s_work[1] = (float *) (th_vtcm + layout->state_aligned);
++    HVX_Vector * vtcm_scratch = (HVX_Vector *) (th_vtcm + layout->off_scratch);
++    HVX_Vector * vq      = vtcm_scratch + 0;
++    HVX_Vector * vk      = vtcm_scratch + 4;
++    float *      v_buf   = (float *) (vtcm_scratch + 12);
++    float *      out_buf = (float *) (vtcm_scratch + 16);
++
++    uint8_t * q_spad[2];
++    uint8_t * k_spad[2];
++    uint8_t * v_spad[2];
++    uint8_t * g_spad[2];
++    uint8_t * o_spad[2];
++    float *   beta_spad[2];
++    for (int b = 0; b < 2; ++b) {
++        uint8_t * spad = th_vtcm + layout->off_spad + (size_t) b * layout->spad_stride;
++        q_spad[b]    = spad + 0 * layout->tile_vec_bytes;
++        k_spad[b]    = spad + 1 * layout->tile_vec_bytes;
++        v_spad[b]    = spad + 2 * layout->tile_vec_bytes;
++        g_spad[b]    = spad + 3 * layout->tile_vec_bytes;
++        o_spad[b]    = spad + 4 * layout->tile_vec_bytes;
++        beta_spad[b] = (float *) (spad + 5 * layout->tile_vec_bytes);
++    }
++
++    const struct fastdiv_values * fd_H   = &kparams->div_H;
++    const struct fastdiv_values * fd_q1  = &kparams->div_q1;
++    const struct fastdiv_values * fd_k1  = &kparams->div_k1;
++    const struct fastdiv_values * fd_rq3 = &kparams->div_rq3;
++    const struct fastdiv_values * fd_rk3 = &kparams->div_rk3;
++
++    const uint32_t state_seq_stride = kparams->state_seq_stride;
++    const dma_addr_t state_out_dma_base = dst_cache ? dst_cache->data : (dst->data + (size_t) S_v * H * n_seqs * sizeof(float));
++
++    uint32_t ir_prefetch = gctx->row_start + ith;
++    int spad_idx = 0;
++
++    // queue per head: [nblk+1 write-backs of head h-2 (dummies for the first two)] [5 inputs] [nblk state blocks]
++    #define GDN_BLK_PUSH_HEAD(buf) do {                                                                              \
++        const uint32_t piv1 = fastmodulo(ir_prefetch, H, fd_H);                                                    \
++        const uint32_t piv3 = fastdiv(ir_prefetch, fd_H);                                                          \
++        const uint32_t piq1 = fastmodulo(piv1, q->ne[1], fd_q1);                                                   \
++        const uint32_t pik1 = fastmodulo(piv1, k->ne[1], fd_k1);                                                   \
++        const uint32_t piq3 = fastdiv(piv3, fd_rq3);                                                               \
++        const uint32_t pik3 = fastdiv(piv3, fd_rk3);                                                               \
++        const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);                              \
++        const dma_addr_t ps_in = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float); \
++        gdn_dma_push_tile_inputs(dma_q, q_spad[buf], k_spad[buf], v_spad[buf], g_spad[buf], beta_spad[buf],        \
++                                 q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,                             \
++                                 0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);                        \
++        for (uint32_t b_ = 0; b_ < nblk; ++b_) {                                                                    \
++            dma_queue_push(dma_q, dma_make_data((uint8_t *) s_work[buf] + b_ * blk_b, ps_in + b_ * blk_b),         \
++                           row_b, row_b, row_b, 32);                                                                \
++        }                                                                                                           \
++        ir_prefetch += nth;                                                                                         \
++    } while (0)
++
++    for (int step = 0; step < 2 && ir_prefetch < row_end; step++) {
++        const dma_addr_t ps_out = state_out_dma_base;
++        for (uint32_t b = 0; b < nblk + 1; ++b) {
++            dma_queue_push(dma_q, dma_make_data(ps_out, s_work[spad_idx]), row_b, row_b, row_b, 0);
++        }
++        GDN_BLK_PUSH_HEAD(spad_idx);
++        spad_idx ^= 1;
++    }
++
++    struct htp_thread_trace * tr = th->trace;
++
++    int cur = 0;
++    for (uint32_t ir = gctx->row_start + ith; ir < row_end; ir += nth) {
++        for (uint32_t d = 0; d < nblk + 1 + 5; ++d) {
++            dma_queue_pop(dma_q);
++        }
++
++        const uint32_t iv1 = fastmodulo(ir, H, fd_H);
++        const uint32_t iv3 = fastdiv(ir, fd_H);
++
++        const dma_addr_t s_out  = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_v * S_v * sizeof(float);
++        const dma_addr_t po_out = dst->data + ((size_t) iv3 * H + iv1) * out_row_bytes;
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
++        gctx->load_q(vq, q_spad[cur], S_v);
++        gctx->load_k(vk, k_spad[cur], S_v);
++        gctx->load_v((HVX_Vector *) v_buf, v_spad[cur], S_v);
++        const HVX_Vector vgate  = gdn_vec_exp_f32(hvx_vec_repl_f32(hvx_vmemu(g_spad[cur])));
++        const HVX_Vector vbeta  = hvx_vec_repl_f32(hvx_vmemu(beta_spad[cur]));
++        const HVX_Vector vscale = hvx_vec_splat_f32(scale);
++
++        for (uint32_t b = 0; b < nblk; ++b) {
++            dma_queue_pop(dma_q);
++            float * s_rows = s_work[cur] + (size_t) b * 32 * S_v;
++            gdn_step_rows32_f32(s_rows, vq, vk, v_buf + b * 32, out_buf + b * 32, vgate, vbeta, vscale, S_v);
++            dma_queue_push(dma_q, dma_make_data(s_out + b * blk_b, s_rows), row_b, row_b, row_b, 32);
++        }
++        gctx->store_out(o_spad[cur], (const HVX_Vector *) out_buf, S_v);
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
++
++        dma_queue_push(dma_q, dma_make_data(po_out, o_spad[cur]), out_row_bytes, out_row_bytes, out_row_bytes, 1);
++
++        if (ir_prefetch < row_end) {
++            GDN_BLK_PUSH_HEAD(spad_idx);
++            spad_idx ^= 1;
++        }
++        cur ^= 1;
++    }
++    #undef GDN_BLK_PUSH_HEAD
++    dma_queue_flush(dma_q);
++}
++
+ struct htp_gdn_head_ptrs {
+     float *  s_state;
+     __fp16 * s_col_tiles;
+@@ -3497,7 +3674,8 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     }
+ 
+     if (n_tokens == 1 && !has_replay_work) {
+-        work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_tg_thread, &gctx, n_hvx);
++        const bool blk = !kparams->kda && (kparams->S_v % 32) == 0 && kparams->S_v / 32 <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
++        work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
+     } else {
+         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
+     }
+-- 
+2.55.0.windows.5
+

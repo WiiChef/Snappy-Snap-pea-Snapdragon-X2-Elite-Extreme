@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:51:32 -0500
+Subject: [PATCH 07/22] hexagon: fix MoE reduce race on aliased routing
+ weights; fuse act quant into decode NX matmul
+
+The fused MUL_MAT_ID reduce read the routing weights inside each worker, but the
+allocator may place the fused output over the (now unused) weights buffer, so early
+threads overwrote them while late threads were still reading: greedy decode varied
+run to run. The driver now stages the weights in VTCM before dispatch (5/5 identical).
+
+Decode NX matmul: act quant runs inside the matmul task after the first weight DMAs
+are queued (spin barrier), with the raw act staging moved out of the weight ring.
+Adds test-backend-ops MMID_REDUCE. Decode 56.9 -> 57.0 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 62 +++++++++++++++++++++++---
+ tests/test-backend-ops.cpp             | 34 ++++++++++++++
+ 2 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index fc16ca4f..17b16669 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -243,6 +243,12 @@ struct htp_mm_context {
+     uint32_t          n_quant_tasks;
+     uint32_t          n_quant_rows_per_hvx;
+ 
++    // fused act quant: run inside the matmul task (after the first weight DMAs are queued) + spin barrier
++    work_queue_func_t fq_func;
++    const uint8_t *   red_w;   // MoE reduce: routing weights copied into VTCM before any thread writes the output
++    uint32_t          fq_n;
++    atomic_uint       fq_done;
++
+     // Fields for scattered mapping & HMX support in MUL_MAT_ID
+     const uint32_t * matrix_row_counts;
+     const struct mmid_row_mapping * matrix_rows;
+@@ -448,6 +454,18 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+     }
+ }
+ 
++static inline void mm_fq_sync(const htp_thread_t * th, unsigned int nth, unsigned int ith, struct htp_mm_context * mmctx, bool * pending) {
++    if (!*pending) return;
++    *pending = false;
++    if (ith < mmctx->fq_n) {
++        mmctx->fq_func(th, mmctx->fq_n, ith, mmctx);
++    }
++    atomic_fetch_add_explicit(&mmctx->fq_done, 1, memory_order_release);
++    while (atomic_load_explicit(&mmctx->fq_done, memory_order_acquire) < nth) {
++        hex_pause();
++    }
++}
++
+ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     struct htp_mm_context * mmctx = data;
+     struct htp_ops_context * octx = mmctx->octx;
+@@ -466,6 +484,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+     struct htp_thread_trace * tr = th->trace;
+     const uint32_t n_prefetch = kparams->n_prefetch;
+     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
++    bool fq_pending = mmctx->fq_func != NULL;
+ 
+     // Decode fast path: one weight-tile stream over (weight, column tile) with an n_prefetch-deep DMA ring that keeps
+     // running across weight boundaries; per-weight outputs stay in VTCM slots and are written back once at the end.
+@@ -508,6 +527,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             for (uint32_t d = 0; d < n_prefetch && pp < n_weights; d++) {
+                 NXD_PUSH(vtcm_weight_ptr + d * max_xfer);
+             }
++            mm_fq_sync(th, nth, ith, mmctx, &fq_pending);
+             while (qp < n_weights) {
+                 const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+                 const struct htp_tensor * dw = octx->dsts[qp];
+@@ -540,6 +560,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+         }
+     }
+     #undef NXD_MAXW
++    mm_fq_sync(th, nth, ith, mmctx, &fq_pending);
+ 
+     for (uint32_t widx = 0; widx < n_weights; widx++) {
+         const struct htp_tensor * restrict src_w = octx->src[widx];
+@@ -1509,11 +1530,11 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+     uint8_t *      xraw = (uint8_t *) (xbuf + MMID_REDUCE_COLS / 32);  // raw DDR slice
+     HVX_Vector *   obuf = (HVX_Vector *) (xraw + MMID_REDUCE_COLS * 4);
+ 
+-    dma_queue_push(dma_q, dma_make_data(wraw, wt->data), n_slots * w_esz, n_slots * w_esz, n_slots * w_esz, 1);
+-    dma_queue_pop(dma_q);
+-    for (uint32_t s = 0; s < n_slots; s++) {
+-        wv[s] = (w_esz == 2) ? (float) ((const __fp16 *) wraw)[s] : ((const float *) wraw)[s];
+-    }
++    (void) wv; (void) wraw; (void) wt; (void) n_slots;
++    // routing weights were staged by the driver: the output may alias the weights buffer (freed by the allocator
++    // after the fused MUL), so other threads can overwrite it while this one is still running
++    const HVX_Vector wraw_v = *(const HVX_Vector *) mmctx->red_w;
++    const HVX_Vector wvec = (w_esz == 2) ? Q6_V_lo_W(hvx_vec_f16_to_f32(wraw_v)) : wraw_v;
+ 
+     for (uint32_t t = 0; t < n_tok; t++) {
+         for (uint32_t cb = c0; cb < c1; cb += MMID_REDUCE_COLS) {
+@@ -1542,7 +1563,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+                     }
+                     x = (const uint8_t *) xbuf;
+                 }
+-                const HVX_Vector vw = hvx_vec_splat_f32(wv[s]);
++                const HVX_Vector vw = Q6_V_vsplat_R(Q6_R_vextract_VR(wvec, s * 4));
+                 const HVX_Vector * xv = (const HVX_Vector *) x;
+                 for (uint32_t v = 0; v < nvec; v++) {
+                     const HVX_Vector p = hvx_vec_mul_f32_f32(x ? xv[v] : Q6_V_vzero(), vw);
+@@ -6655,6 +6676,11 @@ static int hvx_mm_matmul_id(
+     htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, ne10, act_nrows, octx->n_hvx,
+                                  dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, true, false);
+ 
++    size_t off_red_w = 0;
++    if (kparams->mmid_reduce) {
++        off_red_w     = hex_round_up(L.total_bytes, 128);
++        L.total_bytes = off_red_w + 128;
++    }
+     const size_t vtcm_size = L.total_bytes;
+ 
+     FARF(HIGH, "matmul-id-%s : src0-spad-size %zu act-spad-size %zu bias-spad-size 0 dst-spad-size %zu (%zu)\n", mmctx->type,
+@@ -6694,6 +6720,16 @@ static int hvx_mm_matmul_id(
+ 
+     hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+ 
++    if (kparams->mmid_reduce) {
++        const struct htp_tensor * wt = octx->src[3];
++        const uint32_t wbytes = (uint32_t) (wt->ne[1] * wt->ne[2]) * ((wt->type == HTP_TYPE_F16) ? 2u : 4u);
++        uint8_t * red_w = base + off_red_w;
++        dma_queue * dq = octx->ctx->dma[0];
++        dma_queue_push(dq, dma_make_data(red_w, wt->data), wbytes, wbytes, wbytes, 1);
++        dma_queue_pop(dq);
++        mmctx->red_w = red_w;
++    }
++
+     mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
+     mmctx->n_quant_tasks = n_quant_tasks;
+     work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
+@@ -7398,6 +7434,12 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
+     htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
+                                  max_dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, false, true);
+ 
++    // fused act quant overlaps weight DMA with quant, so the raw act staging must not alias the weight ring
++    const bool use_fq = (act_nrows == 1) && quant_task_func && n_quant_tasks <= octx->n_hvx && L.act_raw_bytes > 0;
++    if (use_fq) {
++        L.off_act_raw  = hex_round_up(L.total_bytes, 128);
++        L.total_bytes  = L.off_act_raw + L.act_raw_bytes;
++    }
+     const size_t vtcm_size = L.total_bytes;
+ 
+     if (octx->ctx->vtcm_size < vtcm_size) {
+@@ -7427,7 +7469,13 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
+         hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+         mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
+         mmctx->n_quant_tasks = n_quant_tasks;
+-        work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
++        if (use_fq) {
++            mmctx->fq_func = quant_task_func;
++            mmctx->fq_n    = n_quant_tasks;
++            atomic_store_explicit(&mmctx->fq_done, 0, memory_order_relaxed);
++        } else {
++            work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
++        }
+     } else {
+         hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
+     }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0d0d020f..7c1d1172 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7161,6 +7161,35 @@ struct test_mul_mat_id_fusion : public test_case {
+     }
+ };
+ 
++// MUL_MAT_ID(down) -> MUL(routing weights) -> per-expert views -> ADD chain, as build_moe_ffn builds it
++struct test_mmid_reduce : public test_case {
++    const ggml_type type_a;
++    const int n_mats, n_used;
++    const int64_t m, n, k;
++    std::string vars() override { return VARS_TO_STR6(type_a, n_mats, n_used, m, n, k); }
++    double max_nmse_err() override { return 5e-4; }
++    test_mmid_reduce(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k)
++        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k) {}
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
++        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
++        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
++        ggml_tensor * experts = ggml_mul_mat_id(ctx, as, b, ids);
++        experts = ggml_mul(ctx, experts, w);
++        ggml_tensor * out = nullptr;
++        for (int i = 0; i < n_used; ++i) {
++            ggml_tensor * v = ggml_view_2d(ctx, experts, m, n, experts->nb[2], i * experts->nb[1]);
++            out = out ? ggml_add(ctx, out, v) : v;
++        }
++        return out;
++    }
++    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_mats, false); }
++    bool run_whole_graph() override { return true; }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MMID_REDUCE"; }
++};
++
+ struct test_mul_mat_id_shared : public test_case {
+     const ggml_type type;
+     const int64_t n;
+@@ -14156,6 +14185,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             }
+         }
+     }
++    for (int bs : {1, 2, 4}) {
++        for (int k : {512, 768}) {
++            test_cases.emplace_back(new test_mmid_reduce(GGML_TYPE_Q4_0, 256, 8, 2048, bs, k));
++        }
++    }
+     // n_used == n_mats, so every expert can be skipped
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
+-- 
+2.55.0.windows.5
+

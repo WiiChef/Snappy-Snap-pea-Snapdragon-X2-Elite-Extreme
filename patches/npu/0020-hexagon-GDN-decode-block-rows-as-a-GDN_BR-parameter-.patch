@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:07:13 -0500
+Subject: [PATCH 20/22] hexagon: GDN decode block rows as a GDN_BR parameter
+ (32; 16 measured no better)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 21 +++++++++++--------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 66197dc5..268a054d 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -1883,12 +1883,15 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     dma_queue_flush(dma_q);
+ }
+ 
++#ifndef GDN_BR
++#define GDN_BR 32
++#endif
+ // Single-token rows [j0, j0 + 32) of gdn_step_scalar_f32 (no memory, no next k): same helper calls, bit-exact.
+ static __attribute__((noinline)) void gdn_step_rows32_f32(float * restrict s_rows, const HVX_Vector * restrict vq,
+                                                          const HVX_Vector * restrict vk, const float * restrict v_rows,
+                                                          float * restrict out_rows, HVX_Vector vgate, HVX_Vector vbeta,
+                                                          HVX_Vector vscale, uint32_t S_v) {
+-    for (uint32_t j = 0; j < 32; j += 8) {
++    for (uint32_t j = 0; j < GDN_BR; j += 8) {
+         float * row0 = s_rows + (j + 0) * S_v;
+         float * row1 = s_rows + (j + 1) * S_v;
+         float * row2 = s_rows + (j + 2) * S_v;
+@@ -1913,7 +1916,7 @@ static __attribute__((noinline)) void gdn_step_rows32_f32(float * restrict s_row
+ // Decode GDN with the head state streamed in 32-row blocks: compute starts after the first block lands and each
+ // block is written back as soon as it is updated, so the per-thread DMA fill/drain shrinks from a whole head (64 KB
+ // for S_v 128) to one block.
+-#define GDN_NBLK_MAX 8
++#define GDN_NBLK_MAX 16
+ static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     struct htp_gdn_context * gctx = (struct htp_gdn_context *) data;
+     struct htp_ops_context * octx = gctx->octx;
+@@ -1931,8 +1934,8 @@ static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned
+     const uint32_t H        = kparams->H;
+     const uint32_t n_seqs   = kparams->n_seqs;
+     const uint32_t row_end  = gctx->row_start + gctx->nrows;
+-    const uint32_t nblk     = S_v / 32;
+-    const size_t   blk_b    = (size_t) 32 * S_v * sizeof(float);
++    const uint32_t nblk     = S_v / GDN_BR;
++    const size_t   blk_b    = (size_t) GDN_BR * S_v * sizeof(float);
+     const size_t   row_b    = (size_t) S_v * sizeof(float);
+ 
+     if (ith >= gctx->nrows) {
+@@ -2003,7 +2006,7 @@ static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned
+                                  0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);                        \
+         for (uint32_t b_ = 0; b_ < nblk; ++b_) {                                                                    \
+             dma_queue_push(dma_q, dma_make_data((uint8_t *) s_work[buf] + b_ * blk_b, ps_in + b_ * blk_b),         \
+-                           row_b, row_b, row_b, 32);                                                                \
++                           row_b, row_b, row_b, GDN_BR);                                                                \
+         }                                                                                                           \
+         ir_prefetch += nth;                                                                                         \
+     } while (0)
+@@ -2041,9 +2044,9 @@ static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned
+ 
+         for (uint32_t b = 0; b < nblk; ++b) {
+             dma_queue_pop(dma_q);
+-            float * s_rows = s_work[cur] + (size_t) b * 32 * S_v;
+-            gdn_step_rows32_f32(s_rows, vq, vk, v_buf + b * 32, out_buf + b * 32, vgate, vbeta, vscale, S_v);
+-            dma_queue_push(dma_q, dma_make_data(s_out + b * blk_b, s_rows), row_b, row_b, row_b, 32);
++            float * s_rows = s_work[cur] + (size_t) b * GDN_BR * S_v;
++            gdn_step_rows32_f32(s_rows, vq, vk, v_buf + b * GDN_BR, out_buf + b * GDN_BR, vgate, vbeta, vscale, S_v);
++            dma_queue_push(dma_q, dma_make_data(s_out + b * blk_b, s_rows), row_b, row_b, row_b, GDN_BR);
+         }
+         gctx->store_out(o_spad[cur], (const HVX_Vector *) out_buf, S_v);
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+@@ -3674,7 +3677,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     }
+ 
+     if (n_tokens == 1 && !has_replay_work) {
+-        const bool blk = !kparams->kda && (kparams->S_v % 32) == 0 && kparams->S_v / 32 <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
++        const bool blk = !kparams->kda && (kparams->S_v % GDN_BR) == 0 && kparams->S_v / GDN_BR <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
+         work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
+     } else {
+         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 00:33:47 -0400
+Subject: [PATCH 04/11] opencl: use four subgroups for IQ3_XXS routed decode
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp                | 13 +++++++++++++
+ .../ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl    |  5 +++--
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index a21b8d77e..2a0a6dc3e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -56538,6 +56538,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
++            if (src0->type == GGML_TYPE_IQ3_XXS) {
++                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int), &nsg));
++            }
+ #else
+             kernel = backend_ctx->kernel_mul_mv_id_q8_0_f32;
+ 
+@@ -56574,6 +56577,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
++            if (src0->type == GGML_TYPE_IQ3_XXS) {
++                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int), &nsg));
++            }
+ #endif // GGML_OPENCL_SOA_Q
+             break;
+         }
+@@ -56704,6 +56710,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             sgs = backend_ctx->gpu_family == INTEL ? 16 : 64;
+             nsg = 1;
+             ndst = 4;
++            const char * batch_env = getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH");
++            if (src0->type == GGML_TYPE_IQ3_XXS && backend_ctx->gpu_family == ADRENO && ne11 == 1 && ne21 == 1 && batch_env && atoi(batch_env) == 1) {
++                nsg = 4;
++            }
+             }
+             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+@@ -56726,6 +56736,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
++            if (src0->type == GGML_TYPE_IQ3_XXS) {
++                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int), &nsg));
++            }
+             break;
+         }
+         case GGML_TYPE_Q4_K: {
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+index d01d14bff..b664859aa 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+@@ -117,7 +117,8 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+     int           ne21,
+     ulong         nb21,
+     int           ne0,
+-    int           ne1
++    int           ne1,
++    int           nsg
+ ) {
+     src0 = src0 + offset0;
+     src1 = src1 + offset1;
+@@ -132,7 +133,7 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+     int r0 = get_group_id(0);
+     int r1 = get_group_id(1);
+     int im = get_group_id(2);
+-    int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++    int first_row = (r0 * nsg + get_sub_group_id()) * N_DST;
+ 
+     int token = im / ne20;
+     int idx = im % ne20;
+-- 
+2.55.0.windows.5
+

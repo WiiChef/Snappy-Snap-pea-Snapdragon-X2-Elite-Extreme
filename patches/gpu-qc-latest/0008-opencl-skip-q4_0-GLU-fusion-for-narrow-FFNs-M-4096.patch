@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:10:48 -0500
+Subject: [PATCH 08/11] opencl: skip q4_0 GLU fusion for narrow FFNs (M < 4096)
+
+The fused gate+up GEMV runs one work-item per two rows over the whole K, so
+M 512 (Qwen3.6-35B-A3B shared expert) launched 4 workgroups: 91 us vs ~25 us
+unfused. tg128 44.4 -> 50.4 tok/s on X2-90. GGML_OPENCL_FUSE_MM_GLU_Q40=1
+still forces fusion.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 4669267a5..50e3da601 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -18310,6 +18310,12 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
+         if (wg_q4_0 && (gate->src[0]->ne[1] % 128) != 0) {
+             return false;
+         }
++        // The fused kernel puts one work-item on two rows over the whole K, so a narrow FFN gets
++        // only M/128 workgroups: the Qwen3.6-35B-A3B shared expert (M 512) ran as 4 workgroups,
++        // 91 us vs ~25 us for the split-K gate/up GEMVs + GLU (tg128 44.4 -> 50.4 on X2-90).
++        if (wg_q4_0 && fuse_glu_q40_env < 0 && gate->src[0]->ne[1] < 4096) {
++            return false;
++        }
+         // Same as for q4_K below: a weight in the bin (32b-transposed) layout cannot be read
+         // by the fused noshuffle GEMV, which would silently compute garbage.
+         if (wg_q4_0) {
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:14:42 -0500
+Subject: [PATCH 17/22] hexagon: fused act quant + async act DMA for decode
+ MUL_MAT (hvx_mv_2d_tiled)
+
+Single-row GEMV did a blocking act DMA, a separate quant dispatch, then
+the matmul dispatch. Quantize inside the matmul task after the first
+weight DMAs are queued, as matmul-nx already does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 36 +++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index f0a86a18..6f8dea52 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -353,6 +353,8 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+     }
+ }
+ 
++static inline void mm_fq_sync(const htp_thread_t * th, unsigned int nth, unsigned int ith, struct htp_mm_context * mmctx, bool * pending);
++
+ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+ 
+@@ -410,6 +412,9 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+         }
+     }
+ 
++    bool fq_pending = mmctx->fq_func != NULL;
++    mm_fq_sync(th, nth, ith, mmctx, &fq_pending);
++
+     if (src0_start_row >= src0_end_row) {
+         return;
+     }
+@@ -2480,6 +2485,16 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+     htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, ne10, m_layout_rows, octx->n_hvx,
+                                  dst_row_size, src0_row_size, act_elem_size, bias ? bias->nb[1] : 0, kparams->n_prefetch, false, false);
+ 
++    // decode GEMV: quantize the act row inside the matmul task (one dispatch, overlapped with the first weight DMAs)
++    const bool use_fq = is_tiled && !is_batched && act_nrows == 1 && need_quant && !(kparams->m_chunk > 0 && (uint32_t) kparams->m_chunk < act_nrows) &&
++                        (kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK || kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW) &&
++                        n_quant_tasks <= octx->n_hvx && L.act_raw_bytes > 0;
++    if (use_fq) {
++        // the raw act staging must not alias the weight ring
++        L.off_act_raw = hex_round_up(L.total_bytes, 128);
++        L.total_bytes = L.off_act_raw + L.act_raw_bytes;
++    }
++
+     if (kparams->kernel_type == HTP_MM_KERNEL_HVX_F16_F16_VTCM ||
+         kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
+         kparams->kernel_type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM ||
+@@ -2573,7 +2588,26 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+         mmctx->cur_m_start = 0;
+         mmctx->cur_m_rows  = act_nrows;
+ 
+-        if (need_quant) {
++        const size_t act_row_bytes = (size_t) ne10 * act_elem_size;
++        if (use_fq && mmctx->vtcm_act_raw_stride >= act_row_bytes) {
++            dma_queue_push(octx->ctx->dma[0], dma_make_data(mmctx->vtcm_act_raw, act->data),
++                           mmctx->vtcm_act_raw_stride, act->nb[1], act_row_bytes, 1);
++            if (mmctx->vtcm_act_raw_stride > act_row_bytes) {
++                const uint32_t pad_elems = (mmctx->vtcm_act_raw_stride - act_row_bytes) / act_elem_size;
++                if (act_elem_size == sizeof(float)) {
++                    hvx_splat_f32_u(mmctx->vtcm_act_raw + act_row_bytes, 0.0f, pad_elems);
++                } else {
++                    hvx_splat_f16_u(mmctx->vtcm_act_raw + act_row_bytes, (_Float16) 0.0f, pad_elems);
++                }
++            }
++            mmctx->n_quant_rows_per_hvx = 1;
++            mmctx->n_quant_tasks = n_quant_tasks;
++            mmctx->fq_func = quant_task_func;
++            mmctx->fq_n    = n_quant_tasks;
++            mmctx->fq_act_async = true;
++            atomic_store_explicit(&mmctx->fq_done, 0, memory_order_relaxed);
++            atomic_store_explicit(&mmctx->fq_act_ready, 0, memory_order_relaxed);
++        } else if (need_quant) {
+             hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+             mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
+             mmctx->n_quant_tasks = n_quant_tasks;
+-- 
+2.55.0.windows.5
+

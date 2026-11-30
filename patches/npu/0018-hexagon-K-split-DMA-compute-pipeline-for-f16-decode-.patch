@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:25:08 -0500
+Subject: [PATCH 18/22] hexagon: K-split DMA/compute pipeline for f16 decode
+ GEMV with <=2 column tiles per thread
+
+The 256-row MoE router (f32 weights tiled as f16) gave each thread a single
+128 KB tile row: all compute waited for the whole DMA. Slice it in 4 along K
+and keep the accumulator across slices (same op order, bit-exact).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 62 ++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 6f8dea52..532c6fb0 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -355,6 +355,16 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+ 
+ static inline void mm_fq_sync(const htp_thread_t * th, unsigned int nth, unsigned int ith, struct htp_mm_context * mmctx, bool * pending);
+ 
++// f16 tiled 32x1 dot over a K slice, continuing an accumulator: same op order as tiled_vec_dot_f16_32x1
++static inline HVX_VectorPair tiled_f16_acc_32x1(HVX_VectorPair acc, const HVX_Vector * restrict vptr,
++                                                const HVX_Vector * restrict v_act, uint32_t n_vecs) {
++    #pragma unroll(4)
++    for (uint32_t i = 0; i < n_vecs; i++) {
++        acc = hvx_vec_mpyacc_f32_f16(acc, vptr[i], v_act[i]);
++    }
++    return acc;
++}
++
+ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+ 
+@@ -393,7 +403,58 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+     uint32_t ct_start = src0_start_row / 32;
+     uint32_t ct_end   = (src0_end_row + 31) / 32;
+ 
++    // few column tiles per thread (e.g. 256-row f16 router: 1 per thread) leave nothing to overlap the whole-row DMA
++    // with: split each tile row along K so compute starts after the first slice lands
++    uint32_t ks_n = 1;
++    if (src0->type == HTP_TYPE_F16 && !w_packed && ct_end - ct_start <= 2 && (n_k_tiles_w % 4) == 0 && n_k_tiles_w >= 16) {
++        ks_n = 4;
++    }
++    const uint32_t kc_tiles = n_k_tiles_w / ks_n;
++    const uint32_t n_items  = (ct_end > ct_start) ? (ct_end - ct_start) * ks_n : 0;
++
+     uint32_t push_ct = ct_start;
++    if (ks_n > 1) {
++        push_ct = 0; // item index
++        const size_t slot = (size_t) kc_tiles * aligned_tile_size;
++        if (src0_start_row < src0_end_row) {
++            for (uint32_t d = 0; d < n_prefetch && push_ct < n_items; d++, push_ct++) {
++                const uint32_t ct = ct_start + push_ct / ks_n, ks = push_ct % ks_n;
++                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * slot,
++                               src0_row + ct * tile_row_stride + (dma_addr_t) ks * kc_tiles * tile_size),
++                               w_dst_stride, tile_size, tile_size, kc_tiles);
++            }
++        }
++        bool fq_pending_ks = mmctx->fq_func != NULL;
++        mm_fq_sync(th, nth, ith, mmctx, &fq_pending_ks);
++        if (src0_start_row >= src0_end_row) {
++            return;
++        }
++        HVX_VectorPair acc = Q6_W_vzero();
++        const uint32_t kc_vecs = kc_tiles * 16;
++        for (uint32_t it = 0; it < n_items; it++) {
++            const uint32_t ct = ct_start + it / ks_n, ks = it % ks_n;
++            const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
++            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, it);
++            acc = tiled_f16_acc_32x1(acc, (const HVX_Vector *) w_tile,
++                                     (const HVX_Vector *) (act_col + (size_t) ks * kc_vecs * 128), kc_vecs);
++            if (ks == ks_n - 1) {
++                int valid_rows = (int) ne0 - (int) (ct * 32);
++                valid_rows = MIN(32, MAX(0, valid_rows));
++                hvx_tiled_store_row_f32_none(&tmp[ct * 32 - src0_start_row], valid_rows,
++                                             hvx_vec_add_f32_f32(Q6_V_lo_W(acc), Q6_V_hi_W(acc)), NULL);
++                acc = Q6_W_vzero();
++            }
++            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, it);
++            if (push_ct < n_items) {
++                const uint32_t pct = ct_start + push_ct / ks_n, pks = push_ct % ks_n;
++                dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + pct * tile_row_stride + (dma_addr_t) pks * kc_tiles * tile_size),
++                               w_dst_stride, tile_size, tile_size, kc_tiles);
++                push_ct++;
++            }
++        }
++        goto mv_store;
++    }
++
+     if (src0_start_row < src0_end_row) {
+         if (bias) {
+             uint8_t * vtcm_bias_ptr = mmctx->vtcm_bias + (size_t) src0_start_row * bias_elem_size;
+@@ -437,6 +498,7 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+         }
+     }
+ 
++mv_store:;
+     int copy_cnt = (int)MIN(src0_end_row, ne0) - (int)src0_start_row;
+     if (copy_cnt > 0) {
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct_end);
+-- 
+2.55.0.windows.5
+

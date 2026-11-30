@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:12:43 -0500
+Subject: [PATCH 11/22] hexagon: MoE int HMX pipeline: row-chunked jobs,
+ HMX/HVX overlap set, private act staging
+
+Jobs are (expert, row-chunk, weight, col-chunk) so skewed routing (hot experts > one row chunk)
+stays on the pipelined path instead of falling back. When VTCM allows, a second scratch/act set
+and a private act-f32 area let the gather+rescale of job j+1 run while HMX computes job j;
+rescale runs before the gather so the output-scatter drain is mostly free.
+pp ub512/1024/2048: 1134/1378/1457 -> 1277/1518/1624 t/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 211 +++++++++++++++++--------
+ 1 file changed, 142 insertions(+), 69 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 2826128e..81a60a5c 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -6270,36 +6270,59 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+     const uint32_t n_k_tiles      = (uint32_t) k / HTP_MM_HMX_TILE_N_COLS;
+     const uint32_t n_weight_tiles = (uint32_t) k / htp_tensor_get_tile_k(weight_type);
+     const struct fastdiv_values n_groups_div = init_fastdiv_values(n_groups);
+-
+     const size_t vtcm_budget = ctx->vtcm_size;
++
++    // Pick the row-chunk height: largest (<= m_pad) whose layout plus the second weight/res_out
++    // buffers fits; prefer one that also fits the overlap set (second scratch/act + own f32 area).
+     size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
+     int act_hvx = 0;
+-    if (!htp_mm_int_hmx_solve_2d_params(
+-            kernel_type, weight_type, (uint32_t) k, m_pad, (uint32_t) n, m_pad, m_pad,
+-            (int) octx->n_hvx, /*pipeline=*/false, /*is_matmul_id=*/true,
+-            (uint32_t) aligned_tile_size, 0, dst_elem_size, vtcm_budget,
+-            &m_chunk_n_rows, &n_chunk_n_cols, &act_hvx, &vtcm_used)) {
+-        return 1;
+-    }
+-    if (m_chunk_n_rows < max_rows || n_chunk_n_cols == 0) { return 1; }
+-
+     struct htp_mm_hmx_vtcm_layout L;
+-    htp_mm_hmx_vtcm_layout_build_ex(
+-        &L, kernel_type, weight_type, (uint32_t) k,
+-        m_chunk_n_rows, n_chunk_n_cols, 1, /*pipeline=*/false,
+-        (uint32_t) act_hvx, (uint32_t) aligned_tile_size, 0, 0, dst_elem_size);
+-    const size_t off_w1  = hex_align_up(L.total_bytes, 256);
+-    const size_t off_ro1 = hex_align_up(off_w1 + L.weight_area_bytes, 256);
+-    if (off_ro1 + L.res_out_bytes > vtcm_budget || !L.can_preissue_weight || L.res_out_bytes == 0) { return 1; }
++    size_t off_w1 = 0, off_ro1 = 0, off_s1 = 0, off_a1 = 0, off_as1 = 0, off_f32 = 0, f32_own = 0, f32_room = 0;
++    bool ovl = false, found = false;
++    for (int pass = 0; pass < 2 && !found; ++pass) {
++        for (uint32_t m_try = m_pad; m_try >= 64u && !found; m_try = (m_try > 64u) ? hex_align_up(m_try / 2u, 64u) : 0u) {
++            if (!htp_mm_int_hmx_solve_2d_params(
++                    kernel_type, weight_type, (uint32_t) k, m_try, (uint32_t) n, m_try, m_try,
++                    (int) octx->n_hvx, /*pipeline=*/false, /*is_matmul_id=*/true,
++                    (uint32_t) aligned_tile_size, 0, dst_elem_size, vtcm_budget,
++                    &m_chunk_n_rows, &n_chunk_n_cols, &act_hvx, &vtcm_used) || n_chunk_n_cols == 0 || m_chunk_n_rows == 0) {
++                continue;
++            }
++            htp_mm_hmx_vtcm_layout_build_ex(
++                &L, kernel_type, weight_type, (uint32_t) k,
++                m_chunk_n_rows, n_chunk_n_cols, 1, /*pipeline=*/false,
++                (uint32_t) act_hvx, (uint32_t) aligned_tile_size, 0, 0, dst_elem_size);
++            off_w1  = hex_align_up(L.total_bytes, 256);
++            off_ro1 = hex_align_up(off_w1 + L.weight_area_bytes, 256);
++            if (off_ro1 + L.res_out_bytes > vtcm_budget || !L.can_preissue_weight || L.res_out_bytes == 0) {
++                continue;
++            }
++            f32_own  = hex_align_up((size_t) act_hvx * 8u * (size_t) k * sizeof(float), 128);
++            off_s1   = hex_align_up(off_ro1 + L.res_out_bytes, 256);
++            off_a1   = hex_align_up(off_s1 + L.scratch_bytes[0], 256);
++            off_as1  = hex_align_up(off_a1 + L.act_area_bytes, 256);
++            off_f32  = hex_align_up(off_as1 + L.act_scales_bytes, 256);
++            f32_room = (off_f32 < vtcm_budget) ? hex_align_down(vtcm_budget - off_f32, 128) : 0;
++            ovl      = (f32_room >= f32_own);
++            if (ovl || pass == 1) {
++                found = true;
++            }
++        }
++    }
++    if (!found) { return 1; }
++    const uint32_t m_chunk = (uint32_t) m_chunk_n_rows;
++    const size_t f32_max  = hex_align_up((size_t) act_hvx * 64u * (size_t) k * sizeof(float), 128);
++    const size_t f32_use  = ovl ? hex_smin(f32_room, f32_max) : 0;
+ 
+     uint8_t * const base      = (uint8_t *) ctx->vtcm_base;
+     uint8_t * vtcm_w[2]       = { VTCM_LAYOUT_PTR(uint8_t, base, L.off_weight[0]), base + off_w1 };
+     uint8_t * vtcm_res[2]     = { VTCM_LAYOUT_PTR(uint8_t, base, L.off_res_out[0]), base + off_ro1 };
+-    uint8_t * vtcm_act        = VTCM_LAYOUT_PTR(uint8_t, base, L.off_act);
+-    float   * vtcm_act_scales = VTCM_LAYOUT_PTR(float, base, L.off_act_scales);
+-    float   * vtcm_f32_act    = VTCM_LAYOUT_PTR(float, base, L.off_act_f32);
++    uint8_t * vtcm_act[2]     = { VTCM_LAYOUT_PTR(uint8_t, base, L.off_act), base + off_a1 };
++    float   * vtcm_act_sc[2]  = { VTCM_LAYOUT_PTR(float, base, L.off_act_scales), (float *) (base + off_as1) };
++    void    * vtcm_scr[2]     = { VTCM_LAYOUT_PTR(void, base, L.off_scratch[0]), base + off_s1 };
++    float   * vtcm_f32_act    = ovl ? (float *) (base + off_f32) : VTCM_LAYOUT_PTR(float, base, L.off_act_f32);
++    const size_t f32_bytes    = ovl ? f32_use : L.act_f32_bytes;
+     void    * vtcm_output     = VTCM_LAYOUT_PTR(void, base, L.off_dst[0]);
+-    void    * vtcm_scratch0   = VTCM_LAYOUT_PTR(void, base, L.off_scratch[0]);
+     if (L.lut_bytes > 0) {
+         iq2xxs_lut_copy(base + L.off_lut);
+     }
+@@ -6308,70 +6331,110 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+     const int    n_chunk_cnt          = hmx_ceil_div(n, n_chunk_n_cols);
+     const size_t res_out_stride_bytes = hex_align_up(n_chunk_n_cols * dst_elem_size, 128);
+     const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
+-    const float * wt_scales = (const float *) ((const uint8_t *) vtcm_scratch0 + L.weight_scales_offset);
+-    const uint32_t n_obuf   = (2u * max_rows <= 200u) ? 2u : (max_rows <= 200u ? 1u : 0u);
++    const uint32_t mrows    = hex_smin(m_chunk, max_rows);
++    const uint32_t n_obuf   = (2u * mrows <= 200u) ? 2u : (mrows <= 200u ? 1u : 0u);
+     const bool   async_out  = n_obuf > 0;
+     dma_queue *  oq         = ctx->dma[0];
+     uint32_t     pend[2]    = { 0, 0 };
+     uint32_t     ro         = 0;
+     hmx_matmul_task_t task;
+ 
++#define MMID_ROWS(a_, r_) hex_smin(row_counts[(a_)] - (uint32_t) (r_) * m_chunk, m_chunk)
+ #define MMID_PIPE_PUSH(a_, p_, i_, b_) do { \
+         const size_t nc_ = (size_t) (i_) * n_chunk_n_cols; \
+         const size_t nn_ = hex_smin((size_t) n - nc_, n_chunk_n_cols); \
+         const uint32_t h_ = hmx_ceil_div(nn_, 32) * n_weight_tiles; \
+         dma_proxy_push(ctx->dma_proxy, dma_make_data(vtcm_w[(b_)], weights0[(p_)] + (dma_addr_t) (a_) * w_nb2 + nc_ * weight_stride), \
+                        aligned_tile_size, tile_size, tile_size, h_); } while (0)
++#define MMID_PIPE_NEXT(a_, r_, p_, i_) do { \
++        if (++(i_) == n_chunk_cnt) { \
++            (i_) = 0; \
++            if (++(p_) == (int) n_weights) { \
++                (p_) = 0; \
++                if ((uint32_t) ((r_) + 1) * m_chunk < row_counts[(a_)]) { \
++                    ++(r_); \
++                } else { \
++                    (r_) = 0; \
++                    int na_ = -1; \
++                    for (int aa_ = (a_) + 1; aa_ < n_as; ++aa_) { if (row_counts[aa_] != 0) { na_ = aa_; break; } } \
++                    (a_) = na_; \
++                } \
++            } \
++        } } while (0)
++#define MMID_PIPE_DRAIN() do { \
++        for (uint32_t s_ = 0; s_ < pend[0] + pend[1]; ++s_) { dma_queue_pop(oq); } \
++        pend[0] = pend[1] = 0; } while (0)
++#define MMID_PIPE_GATHER(a_, r_, e_) do { \
++        MMID_PIPE_DRAIN(); \
++        transfer_activation_chunk_int_gathered_threaded( \
++            ctx, vtcm_act[(e_)], vtcm_act_sc[(e_)], activation, (uint32_t) act_elem_size, \
++            (int) ((uint32_t) (r_) * m_chunk), (int) MMID_ROWS(a_, r_), k, k_valid, (int) n_groups, \
++            matrix_rows, (a_), mapping_stride, ne11, act_nb1, act_nb2, \
++            act_hvx, &act_hvx_div, vtcm_f32_act, f32_bytes); } while (0)
++#define MMID_PIPE_RESCALE(i_, sb_, raw_) do { \
++        const size_t nc_ = (size_t) (i_) * n_chunk_n_cols; \
++        const size_t nn_ = hex_smin((size_t) n - nc_, n_chunk_n_cols); \
++        rescale_int_weight_chunk_to_int8_tiles( \
++            octx, vtcm_scr[(sb_)], L.weight_bias_offset, L.weight_scales_offset, \
++            (raw_), (int) nn_, k, (int) n_groups, &n_groups_div, aligned_tile_size, weight_type); } while (0)
++#define MMID_PIPE_HMX(a_, r_, i_, sb_, e_) do { \
++        const size_t nc_ = (size_t) (i_) * n_chunk_n_cols; \
++        const size_t nn_ = hex_smin((size_t) n - nc_, n_chunk_n_cols); \
++        hmx_matmul_task_init_int(&task, vtcm_output, vtcm_act[(e_)], vtcm_scr[(sb_)], L.weight_bias_offset, \
++                                 hmx_ceil_div(MMID_ROWS(a_, r_), 64u), hmx_ceil_div(nn_, HTP_MM_HMX_TILE_N_COLS), n_k_tiles, n_groups); \
++        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_w8a8_worker_fn, &task)); } while (0)
+ 
+-    int ja = first_a, jp = 0, ji = 0, prev_a = -1;
+-    uint32_t jb = 0;
++    // job j: (ja, jr, jp, ji); weight buffer / scratch = j & 1; act set = e (flips per (expert,row-chunk))
++    int ja = first_a, jr = 0, jp = 0, ji = 0;
++    uint32_t jb = 0, e = 0;
+     MMID_PIPE_PUSH(ja, jp, ji, 0);
++    if (ovl) {
++        MMID_PIPE_GATHER(ja, jr, e);
++        void * raw0 = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
++        int na = ja, nr = jr, np = jp, ni = ji;
++        MMID_PIPE_NEXT(na, nr, np, ni);
++        if (na >= 0) { MMID_PIPE_PUSH(na, np, ni, 1u); }
++        MMID_PIPE_RESCALE(ji, 0u, raw0);
++        MMID_PIPE_HMX(ja, jr, ji, 0u, e);
++    }
++    int prev_a = ovl ? ja : -1, prev_r = ovl ? jr : -1;
+     while (ja >= 0) {
+-        int na = ja, np = jp, ni = ji + 1;
+-        if (ni == n_chunk_cnt) {
+-            ni = 0;
+-            if (++np == (int) n_weights) {
+-                np = 0;
+-                na = -1;
+-                for (int a = ja + 1; a < n_as; ++a) {
+-                    if (row_counts[a] != 0) { na = a; break; }
++        int na = ja, nr = jr, np = jp, ni = ji;
++        MMID_PIPE_NEXT(na, nr, np, ni);
++        const uint32_t n_rows = MMID_ROWS(ja, jr);
++        uint32_t ne = e;
++
++        if (ovl) {
++            if (na >= 0) {
++                // rescale first: gives the previous output scatter time to land before the gather drains it
++                void * raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
++                int na2 = na, nr2 = nr, np2 = np, ni2 = ni;
++                MMID_PIPE_NEXT(na2, nr2, np2, ni2);
++                if (na2 >= 0) { MMID_PIPE_PUSH(na2, np2, ni2, jb); }
++                MMID_PIPE_RESCALE(ni, jb ^ 1u, raw);
++                if (na != ja || nr != jr) {
++                    ne = e ^ 1u;
++                    MMID_PIPE_GATHER(na, nr, ne);
+                 }
+             }
+-        }
+-        const uint32_t n_rows = row_counts[ja];
+-        if (ja != prev_a) {
+-            for (uint32_t s = 0; s < pend[0] + pend[1]; ++s) {
+-                dma_queue_pop(oq);
++            hmx_queue_pop(ctx->hmx_queue);
++        } else {
++            if (ja != prev_a || jr != prev_r) {
++                MMID_PIPE_GATHER(ja, jr, 0u);
++                prev_a = ja;
++                prev_r = jr;
+             }
+-            pend[0] = pend[1] = 0;
+-            transfer_activation_chunk_int_gathered_threaded(
+-                ctx, vtcm_act, vtcm_act_scales, activation, (uint32_t) act_elem_size,
+-                0, (int) n_rows, k, k_valid, (int) n_groups,
+-                matrix_rows, ja, mapping_stride, ne11, act_nb1, act_nb2,
+-                act_hvx, &act_hvx_div, vtcm_f32_act, L.act_f32_bytes);
+-            prev_a = ja;
+-        }
+-
+-        void * curr_raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
+-        if (na >= 0) {
+-            MMID_PIPE_PUSH(na, np, ni, jb ^ 1u);
++            void * raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
++            if (na >= 0) { MMID_PIPE_PUSH(na, np, ni, jb ^ 1u); }
++            MMID_PIPE_RESCALE(ji, 0u, raw);
++            MMID_PIPE_HMX(ja, jr, ji, 0u, 0u);
++            hmx_queue_pop(ctx->hmx_queue);
+         }
+ 
+-        const size_t nc          = (size_t) ji * n_chunk_n_cols;
+-        const size_t n_cols      = hex_smin((size_t) n - nc, n_chunk_n_cols);
+-        const size_t n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
+-        const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
+-
+-        rescale_int_weight_chunk_to_int8_tiles(
+-            octx, vtcm_scratch0, L.weight_bias_offset, L.weight_scales_offset,
+-            curr_raw, (int) n_cols, k, (int) n_groups, &n_groups_div,
+-            aligned_tile_size, weight_type);
+-
+-        hmx_matmul_task_init_int(&task, vtcm_output, vtcm_act, vtcm_scratch0, L.weight_bias_offset,
+-                                 n_row_tiles, n_col_tiles, n_k_tiles, n_groups);
+-        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_w8a8_worker_fn, &task));
+-        hmx_queue_pop(ctx->hmx_queue);
+-
++        const size_t nc     = (size_t) ji * n_chunk_n_cols;
++        const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
++        const uint32_t sb   = ovl ? jb : 0u;
++        const float * wt_scales = (const float *) ((const uint8_t *) vtcm_scr[sb] + L.weight_scales_offset);
+         if (async_out) {
+             for (uint32_t s = 0; s < pend[ro]; ++s) {
+                 dma_queue_pop(oq);
+@@ -6380,26 +6443,36 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+         }
+         transfer_output_chunk_int_threaded(
+             octx, vtcm_res[ro], NULL, vtcm_output,
+-            vtcm_act_scales, wt_scales, (int) n_rows, (int) n_cols,
++            vtcm_act_sc[ovl ? e : 0u], wt_scales, (int) n_rows, (int) n_cols,
+             (int) n_groups, res_out_stride_elems, 0, (int) n_cols,
+             dst_elem_size, sizeof(float));
++        if (ovl && na >= 0) {
++            MMID_PIPE_HMX(na, nr, ni, jb ^ 1u, ne);
++        }
++        const uint32_t row0 = (uint32_t) jr * m_chunk;
+         if (async_out) {
+             push_scattered_dst_rows_dma(
+                 oq, dsts[jp] + nc * dst_elem_size, vtcm_res[ro],
+-                0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
++                row0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
+                 matrix_rows, (uint32_t) ja, (uint32_t) mapping_stride, dst_nb1, dst_nb2);
+             pend[ro] = n_rows;
+             ro ^= (n_obuf - 1u);
+         } else {
+             sync_scattered_dst_rows_dma(
+                 oq, dsts[jp] + nc * dst_elem_size, vtcm_res[ro],
+-                0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
++                row0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
+                 matrix_rows, (uint32_t) ja, (uint32_t) mapping_stride, dst_nb1, dst_nb2);
+         }
+ 
+-        ja = na; jp = np; ji = ni; jb ^= 1u;
++        ja = na; jr = nr; jp = np; ji = ni; jb ^= 1u; e = ne;
+     }
++#undef MMID_ROWS
+ #undef MMID_PIPE_PUSH
++#undef MMID_PIPE_NEXT
++#undef MMID_PIPE_DRAIN
++#undef MMID_PIPE_GATHER
++#undef MMID_PIPE_RESCALE
++#undef MMID_PIPE_HMX
+     for (uint32_t s = 0; s < pend[0] + pend[1]; ++s) {
+         dma_queue_pop(oq);
+     }
+-- 
+2.55.0.windows.5
+

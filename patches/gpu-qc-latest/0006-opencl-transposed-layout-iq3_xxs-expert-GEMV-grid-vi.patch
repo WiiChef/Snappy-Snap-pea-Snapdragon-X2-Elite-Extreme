@@ -1,0 +1,729 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:59:14 -0500
+Subject: [PATCH 06/11] opencl: transposed-layout iq3_xxs expert GEMV (grid via
+ image, activations in local mem)
+
+3D IQ3_XXS expert tensors are repacked at upload into a row-interleaved layout (Qualcomm
+gemv_moe_*_ns style): one lane per output row, 4 subgroups split K. The grid is read through
+an R32UI image1d_buffer and the activation row is staged in local memory. 298 -> 81 us for
+256x10 experts, 640x2560 (test-backend-ops perf); Flash-Next IQ1_M decode 10.75 -> 11.44 t/s.
+GGML_OPENCL_IQ_TRANS=0 restores the plain layout. Also adds IQ_NDST / GGML_OPENCL_IQ_OPTS knobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          | 149 +++++++++-
+ .../kernels/mul_mv_id_iq2_s_f32.cl            |   7 +-
+ .../kernels/mul_mv_id_iq3_s_f32.cl            |   7 +-
+ .../kernels/mul_mv_id_iq3_xxs_f32.cl          | 267 +++++++++++++++++-
+ .../kernels/mul_mv_id_iq4_nl_f32.cl           |  12 +-
+ .../kernels/mul_mv_id_iq4_xs_f32.cl           |   5 +-
+ .../ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl |   5 +-
+ tests/test-backend-ops.cpp                    |   1 +
+ 8 files changed, 430 insertions(+), 23 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c17417a93..50dda67f0 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1833,7 +1833,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_id_f16_f32 = nullptr;
+     cl_kernel kernel_mul_mv_id_f32_f32 = nullptr;
+     cl_kernel kernel_mul_mm_id_f32_f32 = nullptr;
+-    cl_kernel kernel_mul_mv_id_iq2_s_f32, kernel_mul_mv_id_iq3_xxs_f32, kernel_mul_mv_id_iq3_s_f32, kernel_mul_mv_id_iq4_xs_f32, kernel_mul_mv_id_iq4_nl_f32, kernel_mul_mv_id_q2_0_f32;
++    cl_kernel kernel_mul_mv_id_iq2_s_f32, kernel_mul_mv_id_iq3_xxs_f32, kernel_mul_mv_id_iq3_xxs_f32_rpt = nullptr, kernel_mul_mv_id_iq3_xxs_f32_tr = nullptr, kernel_mul_mv_id_iq3_s_f32, kernel_mul_mv_id_iq4_xs_f32, kernel_mul_mv_id_iq4_nl_f32, kernel_mul_mv_id_q2_0_f32;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
+     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
+@@ -3864,6 +3864,79 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
+ // Merged: the cache wrapper (hq/cl-program-cache) around x2ue's signature, which also
+ // carries bin_size for the QPM ILA blob path. The two are orthogonal by construction --
+ // the cache wraps build-from-source; the bin kernels come in via clCreateProgramWithBinary.
++// Experiment knobs for the IQ/q2_0 expert MUL_MAT_ID kernels:
++// GGML_OPENCL_IQ_NDST=n rows per subgroup (default 4), GGML_OPENCL_IQ_OPTS extra -D flags.
++static int iq_moe_ndst() {
++    static const int n = [] { const char * e = getenv("GGML_OPENCL_IQ_NDST"); return e ? atoi(e) : 4; }();
++    return n;
++}
++static std::string iq_moe_opts() {
++    const char * e = getenv("GGML_OPENCL_IQ_OPTS");
++    return " -DIQ_NDST=" + std::to_string(iq_moe_ndst()) + (e ? std::string(" ") + e : std::string());
++}
++
++// Transposed ("row-interleaved") layout for 3D IQ expert tensors, the layout Qualcomm's
++// gemv_moe_*_ns kernels use: within each expert slab, 4-byte unit u of block ib of row r
++// lives at word (ib*nu32 + u)*ne01 + r, so the 64 lanes of a subgroup (one row each) read
++// 64 consecutive words. 2-byte units (the block scales) follow in their own region. The
++// slab keeps its size, so nb02 and the buffer size are unchanged.
++// GGML_OPENCL_IQ_TRANS=0 keeps the plain block layout.
++struct iq_unit_layout {
++    int nu32 = 0, nu16 = 0;
++    int u32[64];
++    int u16[8];
++};
++static bool iq_moe_layout(ggml_type t, iq_unit_layout & L) {
++    L = iq_unit_layout();
++    switch (t) {
++        case GGML_TYPE_IQ3_XXS:   // half d, qs[64] grid indices, 8 x u32 scale+signs
++            for (int it = 0; it < 8; ++it) {
++                L.u32[L.nu32++] = 2 + 8*it;
++                L.u32[L.nu32++] = 2 + 8*it + 4;
++                L.u32[L.nu32++] = 2 + 64 + 4*it;
++            }
++            L.u16[L.nu16++] = 0;
++            return true;
++        default:
++            return false;
++    }
++}
++static bool ggml_cl_iq_trans(const ggml_tensor * t) {
++    static const int on = [] { const char * e = getenv("GGML_OPENCL_IQ_TRANS"); return e ? atoi(e) : 1; }();
++    iq_unit_layout L;
++    return on && t->ne[2] > 1 && t->ne[3] == 1 && iq_moe_layout(t->type, L) && ggml_is_contiguous(t);
++}
++// src and dst hold the whole tensor; inverse=false packs, inverse=true unpacks
++static void iq_moe_transpose(const ggml_tensor * t, const uint8_t * src, uint8_t * dst, bool inverse) {
++    iq_unit_layout L;
++    GGML_ASSERT(iq_moe_layout(t->type, L));
++    const size_t  bs   = ggml_type_size(t->type);
++    GGML_ASSERT((size_t)(L.nu32*4 + L.nu16*2) == bs);
++    const int64_t nb   = t->ne[0] / ggml_blck_size(t->type);  // blocks per row
++    const int64_t ne01 = t->ne[1];
++    const size_t  slab = (size_t)ne01 * nb * bs;
++    for (int64_t e = 0; e < t->ne[2]; ++e) {
++        const uint8_t * se = src + e*slab;
++        uint8_t       * de = dst + e*slab;
++        const size_t r16 = (size_t)nb*L.nu32*4*ne01;  // start of the 2-byte region in the packed slab
++        for (int64_t r = 0; r < ne01; ++r) {
++            for (int64_t ib = 0; ib < nb; ++ib) {
++                const size_t boff = ((size_t)r*nb + ib)*bs;
++                for (int u = 0; u < L.nu32; ++u) {
++                    const size_t toff = (((size_t)ib*L.nu32 + u)*ne01 + r)*4;
++                    if (!inverse) memcpy(de + toff, se + boff + L.u32[u], 4);
++                    else          memcpy(de + boff + L.u32[u], se + toff, 4);
++                }
++                for (int u = 0; u < L.nu16; ++u) {
++                    const size_t toff = r16 + (((size_t)ib*L.nu16 + u)*ne01 + r)*2;
++                    if (!inverse) memcpy(de + toff, se + boff + L.u16[u], 2);
++                    else          memcpy(de + boff + L.u16[u], se + toff, 2);
++                }
++            }
++        }
++    }
++}
++
+ static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0) {
+     cl_context   ctx = backend_ctx->context;
+     cl_device_id dev = backend_ctx->device;
+@@ -9791,7 +9864,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_iq2_s_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_iq2_s_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_iq2_s_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_iq2_s_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_iq2_s_f32, "kernel_mul_mv_id_iq2_s_f32", &err), err));
+         GGML_LOG_CONT(".");
+     }
+@@ -9804,8 +9877,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_iq3_xxs_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_iq3_xxs_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_iq3_xxs_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_iq3_xxs_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_iq3_xxs_f32, "kernel_mul_mv_id_iq3_xxs_f32", &err), err));
++        if (backend_ctx->gpu_family == ADRENO) {
++            CL_CHECK((backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_rpt = clCreateKernel(backend_ctx->program_mul_mv_id_iq3_xxs_f32, "kernel_mul_mv_id_iq3_xxs_f32_rpt", &err), err));
++            CL_CHECK((backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_tr = clCreateKernel(backend_ctx->program_mul_mv_id_iq3_xxs_f32, "kernel_mul_mv_id_iq3_xxs_f32_tr", &err), err));
++        }
+         GGML_LOG_CONT(".");
+     }
+     // mul_mv_id_iq3_s_f32
+@@ -9817,7 +9894,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_iq3_s_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_iq3_s_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_iq3_s_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_iq3_s_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_iq3_s_f32, "kernel_mul_mv_id_iq3_s_f32", &err), err));
+         GGML_LOG_CONT(".");
+     }
+@@ -9830,7 +9907,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_iq4_xs_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_iq4_xs_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_iq4_xs_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_iq4_xs_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_iq4_xs_f32, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
+         GGML_LOG_CONT(".");
+     }
+@@ -9843,7 +9920,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_iq4_nl_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_iq4_nl_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_iq4_nl_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_iq4_nl_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_iq4_nl_f32, "kernel_mul_mv_id_iq4_nl_f32", &err), err));
+         GGML_LOG_CONT(".");
+     }
+@@ -9856,7 +9933,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_id_q2_0_f32.cl");
+ #endif
+-        backend_ctx->program_mul_mv_id_q2_0_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        backend_ctx->program_mul_mv_id_q2_0_f32 = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + iq_moe_opts());
+         CL_CHECK((backend_ctx->kernel_mul_mv_id_q2_0_f32 = clCreateKernel(backend_ctx->program_mul_mv_id_q2_0_f32, "kernel_mul_mv_id_q2_0_f32", &err), err));
+         GGML_LOG_CONT(".");
+     }
+@@ -23037,6 +23114,16 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+     ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
+ 
++    std::vector<uint8_t> iq_packed;
++    if (ggml_cl_iq_trans(tensor)) {
++        if (offset != 0 || size != ggml_nbytes(tensor)) {
++            GGML_ABORT("%s: partial upload of transposed IQ expert tensor %s (set GGML_OPENCL_IQ_TRANS=0)", __func__, tensor->name);
++        }
++        iq_packed.resize(size);
++        iq_moe_transpose(tensor, (const uint8_t *) data, iq_packed.data(), false);
++        data = iq_packed.data();
++    }
++
+     cl_context context = backend_ctx->context;
+     cl_command_queue queue = backend_ctx->queue;
+ 
+@@ -25738,6 +25825,16 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     // Make sure all previously submitted commands in other devices are finished.
+     sync_with_other_backends(backend_ctx);
+ 
++    if (ggml_cl_iq_trans(tensor)) {
++        ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
++        std::vector<uint8_t> packed(ggml_nbytes(tensor)), plain(ggml_nbytes(tensor));
++        CL_CHECK(clEnqueueReadBuffer(queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs,
++            packed.size(), packed.data(), 0, NULL, NULL));
++        iq_moe_transpose(tensor, packed.data(), plain.data(), true);
++        memcpy(data, plain.data() + offset, size);
++        return;
++    }
++
+ #ifdef GGML_OPENCL_SOA_Q
+     // 3D q2_0 (MoE experts) stays in the plain block layout that mul_mv_id_q2_0_f32 reads
+     if (tensor->type == GGML_TYPE_Q1_0 || (tensor->type == GGML_TYPE_Q2_0 && tensor->ne[2] == 1)) {
+@@ -56718,11 +56815,26 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             }
+             sgs = backend_ctx->gpu_family == INTEL ? 16 : 64;
+             nsg = 1;
+-            ndst = 4;
++            ndst = iq_moe_ndst();
+             const char * batch_env = getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH");
+             if (src0->type == GGML_TYPE_IQ3_XXS && backend_ctx->gpu_family == ADRENO && ne11 == 1 && ne21 == 1 && batch_env && atoi(batch_env) == 1) {
+                 nsg = 4;
+             }
++            // row-per-thread variant (one lane per output row, 4 subgroups split K)
++            static const int iq_rpt = [] { const char * e = getenv("GGML_OPENCL_IQ_RPT"); return e ? atoi(e) : 0; }();
++            if (iq_rpt && src0->type == GGML_TYPE_IQ3_XXS && backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_rpt) {
++                kernel = backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_rpt;
++                sgs = 64; nsg = 4; ndst = 16;
++            }
++            // transposed expert layout: one lane per row, 4 subgroups split K (see iq_moe_layout)
++            if (ggml_cl_iq_trans(src0)) {
++                switch (src0->type) {
++                    case GGML_TYPE_IQ3_XXS: kernel = backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_tr; break;
++                    default: GGML_ABORT("no transposed-layout kernel for %s", ggml_type_name(src0->type));
++                }
++                GGML_ASSERT(kernel);
++                sgs = 64; nsg = 4; ndst = 16;
++            }
+             }
+             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+@@ -56748,6 +56860,27 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             if (src0->type == GGML_TYPE_IQ3_XXS) {
+                 CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int), &nsg));
+             }
++            if (kernel == backend_ctx->kernel_mul_mv_id_iq3_xxs_f32_tr) {
++                // the grid as an R32UI image1d_buffer, exported once from the kernel's own table
++                static cl_mem grid_img = nullptr;
++                if (!grid_img) {
++                    cl_int status;
++                    cl_mem grid_buf = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, 256*sizeof(cl_uint), NULL, &status);
++                    CL_CHECK(status);
++                    cl_kernel kx = clCreateKernel(backend_ctx->program_mul_mv_id_iq3_xxs_f32, "kernel_iq3xxs_grid_export", &status);
++                    CL_CHECK(status);
++                    CL_CHECK(clSetKernelArg(kx, 0, sizeof(cl_mem), &grid_buf));
++                    size_t gws = 256, lws = 64;
++                    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kx, 1, NULL, &gws, &lws, 0, NULL, NULL));
++                    CL_CHECK(clFinish(backend_ctx->queue));
++                    CL_CHECK(clReleaseKernel(kx));
++                    cl_image_format fmt = {CL_R, CL_UNSIGNED_INT32};
++                    cl_image_desc desc = {CL_MEM_OBJECT_IMAGE1D_BUFFER, 256, 0,0,0,0,0,0,0, {grid_buf}};
++                    grid_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &status);
++                    CL_CHECK(status);
++                }
++                CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_mem), &grid_img));
++            }
+             break;
+         }
+         case GGML_TYPE_Q4_K: {
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
+index a112fecfa..cf594a960 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
+@@ -286,16 +286,19 @@ constant uint iq2s_grid[2048] = {
+     0x082b082b, 0x2b2b2b2b, 0x082b2b08, 0x2b2b2b2b, 0x2b082b08, 0x2b2b2b2b, 0x2b2b2b2b, 0x2b2b2b2b
+ };
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
+ #undef N_DST
+ #undef N_SIMDGROUP
+ #undef N_SIMDWIDTH
+ 
+ #ifdef INTEL_GPU
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 16
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 64
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
+index 01f6c04fa..7a483cc10 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
+@@ -95,16 +95,19 @@ constant uint iq3s_grid[512] = {
+     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101
+ };
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
+ #undef N_DST
+ #undef N_SIMDGROUP
+ #undef N_SIMDWIDTH
+ 
+ #ifdef INTEL_GPU
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 16
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 64
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+index b664859aa..6a5af7aea 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+@@ -14,6 +14,22 @@
+ 
+ #define QK_K 256
+ 
++#ifndef IQ_Y_LOCAL
++#define IQ_Y_LOCAL 4096
++#endif
++
++#ifndef IQ_GRID_SRC
++#define IQ_GRID_SRC 2   // 0 local, 1 constant, 2 image (texture cache handles divergent lookups best)
++#endif
++
++#ifndef IQ_EXP
++#define IQ_EXP 0
++#endif
++
++#ifndef IQ3_LOCAL_GRID
++#define IQ3_LOCAL_GRID 1
++#endif
++
+ #ifndef IQ_MV_VEC
+ #define IQ_MV_VEC 1
+ #endif
+@@ -73,16 +89,19 @@ constant uchar ksigns_iq2xs[128] = {
+     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255
+ };
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
+ #undef N_DST
+ #undef N_SIMDGROUP
+ #undef N_SIMDWIDTH
+ 
+ #ifdef INTEL_GPU
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 16
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 64
+ #endif
+@@ -144,6 +163,18 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+     global block_iq3_xxs * x = (global block_iq3_xxs *) (src0 + offset_src0);
+     global float         * y = (global float         *) (src1 + offset_src1);
+ 
++#if IQ3_LOCAL_GRID
++    // divergent lookups into a constant array serialize; a local copy does not
++    local uint lgrid[256];
++    for (int i = get_local_id(1)*get_local_size(0) + get_local_id(0); i < 256; i += get_local_size(0)*get_local_size(1)) {
++        lgrid[i] = iq3xxs_grid[i];
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++#define IQ3_GRID lgrid
++#else
++#define IQ3_GRID iq3xxs_grid
++#endif
++
+     float yl[32];
+     float sumf[N_DST] = {0.f};
+     float all_sum;
+@@ -180,10 +211,15 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+             ushort  qp[4] = { qv.s0, qv.s1, qv.s2, qv.s3 };
+ #endif
+             for (int l = 0; l < 4; ++l) {
++#if IQ3_LOCAL_GRID
++                uint  s7 = (aux32 >> (7*l)) & 127;
++                uchar signs = (uchar)(s7 | ((popcount(s7) & 1) << 7));
++#else
+                 uchar signs = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
++#endif
+ #if IQ_MV_VEC
+-                uint  g1 = iq3xxs_grid[qp[l] & 0xff];
+-                uint  g2 = iq3xxs_grid[qp[l] >>    8];
++                uint  g1 = IQ3_GRID[qp[l] & 0xff];
++                uint  g2 = IQ3_GRID[qp[l] >>    8];
+ #else
+                 uint  g1 = iq3xxs_grid[qs[2*l+0]];
+                 uint  g2 = iq3xxs_grid[qs[2*l+1]];
+@@ -214,3 +250,226 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+         }
+     }
+ }
++
++// Row-per-thread variant, shaped like Qualcomm's gemv_moe_*_ns kernels: each lane owns one
++// output row, the 4 subgroups of a 64x4 workgroup split the row's 32-weight sub-blocks,
++// the activations are read at the same address by every lane (a broadcast), and the
++// partial sums meet in local memory. Launched with sgs=64, nsg=4, ndst=16.
++#ifdef ADRENO_GPU
++REQD_SUBGROUP_SIZE_64
++kernel void kernel_mul_mv_id_iq3_xxs_f32_rpt(
++    global char * src0,
++    ulong         offset0,
++    global char * src1,
++    ulong         offset1,
++    global char * src2,
++    ulong         offset2,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01,
++    ulong         nb01,
++    ulong         nb02,
++    int           ne11,
++    int           ne12,
++    ulong         nb11,
++    ulong         nb12,
++    int           ne20,
++    int           ne21,
++    ulong         nb21,
++    int           ne0,
++    int           ne1,
++    int           nsg
++) {
++    local uint  lgrid[256];
++    local float red[64*3];
++
++    const int lane = get_local_id(0);
++    const int sg   = get_local_id(1);
++    lgrid[sg*64 + lane] = iq3xxs_grid[sg*64 + lane];
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    src0 += offset0;
++    src1 += offset1;
++    src2 += offset2;
++    dst  += offsetd;
++
++    const int i01   = get_group_id(0)*64 + lane;
++    const int im    = get_group_id(2);
++    const int token = im / ne20;
++    const int idx   = im % ne20;
++    const int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
++
++    const int row = i01 < ne01 ? i01 : ne01 - 1;
++    global const uchar * xr = (global const uchar *)(src0 + (ulong)row*nb01 + (ulong)expert*nb02);
++    global const float * y  = (global const float *)(src1 + (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12);
++
++    const int nsb = ne00/32;
++    float sum = 0.f;
++    for (int s = sg; s < nsb; s += 4) {
++        global const uchar * xb = xr + (s >> 3)*sizeof(block_iq3_xxs);
++        const int it = s & 7;
++        const float d = vload_half(0, (global const half *)xb);
++        const ushort4 qv = vload4(0, (global const ushort *)(xb + 2 + 8*it));
++        global const ushort * sw = (global const ushort *)(xb + 2 + 64 + 4*it);
++        const uint aux32 = (uint)sw[0] | ((uint)sw[1] << 16);
++        const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
++        global const float4 * y4 = (global const float4 *)(y + 32*s);
++        const ushort qa[4] = { qv.s0, qv.s1, qv.s2, qv.s3 };
++        float4 acc = 0.f;
++        for (int l = 0; l < 4; ++l) {
++            const uint s7 = (aux32 >> (7*l)) & 127;
++            const uint signs = s7 | ((popcount(s7) & 1) << 7);
++            const uint g1 = lgrid[qa[l] & 0xff];
++            const uint g2 = lgrid[qa[l] >> 8];
++            float4 w1 = (float4)((float)(g1 & 0xff), (float)((g1 >> 8) & 0xff), (float)((g1 >> 16) & 0xff), (float)(g1 >> 24));
++            float4 w2 = (float4)((float)(g2 & 0xff), (float)((g2 >> 8) & 0xff), (float)((g2 >> 16) & 0xff), (float)(g2 >> 24));
++            w1 = as_float4(as_uint4(w1) ^ ((uint4)(signs << 31, (signs >> 1) << 31, (signs >> 2) << 31, (signs >> 3) << 31)));
++            w2 = as_float4(as_uint4(w2) ^ ((uint4)((signs >> 4) << 31, (signs >> 5) << 31, (signs >> 6) << 31, (signs >> 7) << 31)));
++            acc = mad(y4[2*l + 0], w1, acc);
++            acc = mad(y4[2*l + 1], w2, acc);
++        }
++        sum = mad(db, (acc.s0 + acc.s1) + (acc.s2 + acc.s3), sum);
++    }
++
++    if (sg > 0) red[(sg - 1)*64 + lane] = sum;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (sg == 0 && i01 < ne01) {
++        sum += red[lane] + red[64 + lane] + red[128 + lane];
++        ((global float *)dst)[im*ne0 + i01] = sum;
++    }
++}
++#endif
++
++// Transposed-layout variant (see iq_moe_layout in ggml-opencl.cpp), shaped like Qualcomm's gemv_moe_*_ns kernels: each lane owns one
++// output row, the 4 subgroups of a 64x4 workgroup split the row's 32-weight sub-blocks,
++// the activations are read at the same address by every lane (a broadcast), and the
++// partial sums meet in local memory. Launched with sgs=64, nsg=4, ndst=16.
++#ifdef ADRENO_GPU
++REQD_SUBGROUP_SIZE_64
++kernel void kernel_mul_mv_id_iq3_xxs_f32_tr(
++    global char * src0,
++    ulong         offset0,
++    global char * src1,
++    ulong         offset1,
++    global char * src2,
++    ulong         offset2,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01,
++    ulong         nb01,
++    ulong         nb02,
++    int           ne11,
++    int           ne12,
++    ulong         nb11,
++    ulong         nb12,
++    int           ne20,
++    int           ne21,
++    ulong         nb21,
++    int           ne0,
++    int           ne1,
++    int           nsg,
++    read_only image1d_buffer_t gimg   // iq3xxs_grid as R32UI texels
++) {
++    local uint  lgrid[256];
++    local float red[64*3];
++
++    const int lane = get_local_id(0);
++    const int sg   = get_local_id(1);
++    lgrid[sg*64 + lane] = iq3xxs_grid[sg*64 + lane];
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    src0 += offset0;
++    src1 += offset1;
++    src2 += offset2;
++    dst  += offsetd;
++
++    const int i01   = get_group_id(0)*64 + lane;
++    const int im    = get_group_id(2);
++    const int token = im / ne20;
++    const int idx   = im % ne20;
++    const int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
++
++    const int row = i01 < ne01 ? i01 : ne01 - 1;
++    const int nb  = ne00/QK_K;
++    // per expert: u32 units [ib][3*it + {qs lo, qs hi, aux}][row], then half d [ib][row]
++    global const uint * xq = (global const uint *)(src0 + (ulong)expert*nb02) + row;
++    global const half * xd = (global const half *)(src0 + (ulong)expert*nb02 + (ulong)nb*24*4*ne01) + row;
++    global const float * y = (global const float *)(src1 + (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12);
++
++#if IQ_Y_LOCAL
++    // stage the activation row in local memory once; every lane then reads the same address
++    local float4 ly[IQ_Y_LOCAL/4];
++    const bool y_local = ne00 <= IQ_Y_LOCAL;
++    if (y_local) {
++        for (int i = sg*64 + lane; i < ne00/4; i += 256) {
++            ly[i] = vload4(i, y);
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++#endif
++
++    const int nsb = ne00/32;
++    float sum = 0.f;
++    for (int s = sg; s < nsb; s += 4) {
++        const int ib = s >> 3;
++        const int it = s & 7;
++        global const uint * u = xq + (ulong)(ib*24 + 3*it)*ne01;
++        const uint q0 = u[0];
++        const uint q1 = u[ne01];
++        const uint aux32 = u[2*ne01];
++        const float d = vload_half(0, xd + (ulong)ib*ne01);
++        const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
++        global const float4 * y4 = (global const float4 *)(y + 32*s);
++        const uint qa[4] = { q0 & 0xffff, q0 >> 16, q1 & 0xffff, q1 >> 16 };
++        float4 acc = 0.f;
++        for (int l = 0; l < 4; ++l) {
++            const uint s7 = (aux32 >> (7*l)) & 127;
++            const uint signs = s7 | ((popcount(s7) & 1) << 7);
++#if IQ_EXP & 1
++            const uint g1 = (qa[l] & 0xff) * 0x01010101u;   // timing ablation: no grid lookup
++            const uint g2 = (qa[l] >> 8) * 0x01010101u;
++#elif IQ_GRID_SRC == 1
++            const uint g1 = iq3xxs_grid[qa[l] & 0xff];
++            const uint g2 = iq3xxs_grid[qa[l] >> 8];
++#elif IQ_GRID_SRC == 2
++            const uint g1 = read_imageui(gimg, (int)(qa[l] & 0xff)).x;
++            const uint g2 = read_imageui(gimg, (int)(qa[l] >> 8)).x;
++#else
++            const uint g1 = lgrid[qa[l] & 0xff];
++            const uint g2 = lgrid[qa[l] >> 8];
++#endif
++            float4 w1 = (float4)((float)(g1 & 0xff), (float)((g1 >> 8) & 0xff), (float)((g1 >> 16) & 0xff), (float)(g1 >> 24));
++            float4 w2 = (float4)((float)(g2 & 0xff), (float)((g2 >> 8) & 0xff), (float)((g2 >> 16) & 0xff), (float)(g2 >> 24));
++            w1 = as_float4(as_uint4(w1) ^ ((uint4)(signs << 31, (signs >> 1) << 31, (signs >> 2) << 31, (signs >> 3) << 31)));
++            w2 = as_float4(as_uint4(w2) ^ ((uint4)((signs >> 4) << 31, (signs >> 5) << 31, (signs >> 6) << 31, (signs >> 7) << 31)));
++#if IQ_EXP & 2
++            acc = mad((float4)(1.f + l), w1, acc);           // timing ablation: no activation loads
++            acc = mad((float4)(2.f + l), w2, acc);
++#elif IQ_Y_LOCAL
++            const float4 ya = y_local ? ly[8*s + 2*l + 0] : y4[2*l + 0];
++            const float4 yb = y_local ? ly[8*s + 2*l + 1] : y4[2*l + 1];
++            acc = mad(ya, w1, acc);
++            acc = mad(yb, w2, acc);
++#else
++            acc = mad(y4[2*l + 0], w1, acc);
++            acc = mad(y4[2*l + 1], w2, acc);
++#endif
++        }
++        sum = mad(db, (acc.s0 + acc.s1) + (acc.s2 + acc.s3), sum);
++    }
++
++    if (sg > 0) red[(sg - 1)*64 + lane] = sum;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (sg == 0 && i01 < ne01) {
++        sum += red[lane] + red[64 + lane] + red[128 + lane];
++        ((global float *)dst)[im*ne0 + i01] = sum;
++    }
++}
++#endif
++
++// copies the grid out so the host can wrap it in an image1d_buffer for the tr kernel
++kernel void kernel_iq3xxs_grid_export(global uint * out) {
++    out[get_global_id(0)] = iq3xxs_grid[get_global_id(0)];
++}
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
+index 9909bd92a..474e02e7b 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
+@@ -61,12 +61,16 @@ inline float block_iq4_nl_dot_y(
+     return d * acc;
+ }
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
++
+ #ifdef INTEL_GPU
+ #define N_DST 4 // each subgroup group works on 4 rows
+ #define N_SUBGROUP 1 // number of subgroups in a thread group
+ #define N_SUBGROUP_SIZE 16 // assuming subgroup size is 16
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SUBGROUP 1
+ #define N_SUBGROUP_SIZE 64
+ #endif
+@@ -128,12 +132,10 @@ inline void mul_vec_q_n_f32(
+         yb += QK4_NL * (N_SUBGROUP_SIZE/2);
+     }
+ 
+-    float tot[N_DST] = {
+-        sub_group_reduce_add(sumf[0]), sub_group_reduce_add(sumf[1]),
+-        sub_group_reduce_add(sumf[2]), sub_group_reduce_add(sumf[3])};
+     for (int row = 0; row < N_DST; ++row) {
++        float tot = sub_group_reduce_add(sumf[row]);
+         if (get_sub_group_local_id() == 0 && first_row + row < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + first_row + row] = tot[row];
++            dst[r1*ne0 + im*ne0*ne1 + first_row + row] = tot;
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
+index 351f6c4d1..99697833a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
+@@ -36,6 +36,9 @@ typedef struct {
+     uchar  qs[QK_K/2];
+ } block_iq4_xs;
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
+ #undef N_DST
+ #undef N_SIMDGROUP
+ #undef N_SIMDWIDTH
+@@ -45,7 +48,7 @@ typedef struct {
+ #define N_SIMDGROUP 1 // number of SIMD groups in a thread group
+ #define N_SIMDWIDTH 16 // SIMD group size
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 64
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
+index 69eec09c2..0335e6a2a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
+@@ -20,6 +20,9 @@ typedef struct {
+     uchar qs[QK2_0/4];
+ } block_q2_0;
+ 
++#ifndef IQ_NDST
++#define IQ_NDST 4
++#endif
+ #undef N_DST
+ #undef N_SIMDGROUP
+ #undef N_SIMDWIDTH
+@@ -29,7 +32,7 @@ typedef struct {
+ #define N_SIMDGROUP 1 // number of SIMD groups in a thread group
+ #define N_SIMDWIDTH 16 // SIMD group size
+ #elif defined (ADRENO_GPU)
+-#define N_DST 4
++#define N_DST IQ_NDST
+ #define N_SIMDGROUP 1
+ #define N_SIMDWIDTH 64
+ #endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1570c765c..ffe88bcb6 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16492,6 +16492,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // Qwen3.8-Flash-Next expert GEMV: gate/up and down, decode and short prefill.
+     for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
+         for (int bs : {1, 8}) test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, false, 640, bs, 2560));
++        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, true, 640, 1, 2560)); // decode: one shared input row
+     }
+     for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+         for (int bs : {1, 8}) test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, false, 2560, bs, 640));
+-- 
+2.55.0.windows.5
+

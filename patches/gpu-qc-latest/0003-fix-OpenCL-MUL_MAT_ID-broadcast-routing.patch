@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 21:23:55 -0400
+Subject: [PATCH 03/11] fix OpenCL MUL_MAT_ID broadcast routing
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp                  | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl   | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl   | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl  | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl  | 2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl    | 2 +-
+ 7 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 499f08908..a21b8d77e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -21794,7 +21794,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                  op->src[0]->type == GGML_TYPE_IQ3_S ||
+                  op->src[0]->type == GGML_TYPE_IQ4_XS ||
+                  op->src[0]->type == GGML_TYPE_IQ4_NL ||
+-                 op->src[0]->type == GGML_TYPE_Q2_0) && op->src[1]->ne[1] > 8) {
++                 op->src[0]->type == GGML_TYPE_Q2_0) && op->src[1]->ne[1] > 8 && !(getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH") != nullptr && atoi(getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH")) == 1)) {
+                 return false;
+             }
+             if (op->src[0]->type == GGML_TYPE_Q4_0 ||
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
+index d7e43c1de..a112fecfa 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq2_s_f32.cl
+@@ -351,7 +351,7 @@ kernel void kernel_mul_mv_id_iq2_s_f32(
+     int idx = im % ne20;
+     int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     ulong offset_src0 = (ulong)first_row*nb01 + (ulong)expert*nb02;
+-    ulong offset_src1 = (ulong)idx*nb11 + (ulong)token*nb12;
++    ulong offset_src1 = (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12;
+ 
+     global block_iq2_s * x = (global block_iq2_s *) (src0 + offset_src0);
+     global float         * y = (global float         *) (src1 + offset_src1);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
+index 9aa87ed7c..01f6c04fa 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_s_f32.cl
+@@ -160,7 +160,7 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
+     int idx = im % ne20;
+     int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     ulong offset_src0 = (ulong)first_row*nb01 + (ulong)expert*nb02;
+-    ulong offset_src1 = (ulong)idx*nb11 + (ulong)token*nb12;
++    ulong offset_src1 = (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12;
+ 
+     global block_iq3_s * x = (global block_iq3_s *) (src0 + offset_src0);
+     global float         * y = (global float         *) (src1 + offset_src1);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+index ce2a684cb..d01d14bff 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq3_xxs_f32.cl
+@@ -138,7 +138,7 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
+     int idx = im % ne20;
+     int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     ulong offset_src0 = (ulong)first_row*nb01 + (ulong)expert*nb02;
+-    ulong offset_src1 = (ulong)idx*nb11 + (ulong)token*nb12;
++    ulong offset_src1 = (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12;
+ 
+     global block_iq3_xxs * x = (global block_iq3_xxs *) (src0 + offset_src0);
+     global float         * y = (global float         *) (src1 + offset_src1);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
+index e7afda15f..9909bd92a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_nl_f32.cl
+@@ -175,7 +175,7 @@ kernel void kernel_mul_mv_id_iq4_nl_f32(
+     const int token = im / ne20;
+     const int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     mul_vec_q_n_f32((global void *)(src0 + (ulong)expert*nb02),
+-                    (global float *)(src1 + (ulong)idx*nb11 + (ulong)token*nb12),
++                    (global float *)(src1 + (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12),
+                     (global float *)(dst + (ulong)im*ne0*sizeof(float)),
+                     ne00, ne01, 1, ne00, 1, ne0, 1, 1, 1);
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
+index d80279b41..351f6c4d1 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_iq4_xs_f32.cl
+@@ -116,7 +116,7 @@ kernel void kernel_mul_mv_id_iq4_xs_f32(
+     int idx = im % ne20;
+     int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     ulong offset_src0 = (ulong)first_row*nb01 + (ulong)expert*nb02;
+-    ulong offset_src1 = (ulong)idx*nb11 + (ulong)token*nb12;
++    ulong offset_src1 = (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12;
+ 
+     global block_iq4_xs * x = (global block_iq4_xs *) (src0 + offset_src0);
+     global float        * y = (global float        *) (src1 + offset_src1);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
+index ed840e1ec..69eec09c2 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_q2_0_f32.cl
+@@ -85,7 +85,7 @@ kernel void kernel_mul_mv_id_q2_0_f32(
+     int idx = im % ne20;
+     int expert = ((global int *)(src2 + (ulong)token*nb21))[idx];
+     ulong offset_src0 = (ulong)first_row*nb01 + (ulong)expert*nb02;
+-    ulong offset_src1 = (ulong)idx*nb11 + (ulong)token*nb12;
++    ulong offset_src1 = (ulong)(ne11 == 1 ? 0 : idx)*nb11 + (ulong)token*nb12;
+ 
+     global block_q2_0 * x = (global block_q2_0 *) (src0 + offset_src0);
+     global float   * y = (global float   *) (src1 + offset_src1);
+-- 
+2.55.0.windows.5
+

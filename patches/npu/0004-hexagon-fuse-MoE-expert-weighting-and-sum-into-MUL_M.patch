@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 06:30:46 -0500
+Subject: [PATCH 04/22] hexagon: fuse MoE expert weighting and sum into
+ MUL_MAT_ID (decode)
+
+MUL_MAT_ID(down) -> MUL(routing weights) -> ADD_NX(experts) becomes one op: expert
+outputs stay in VTCM and only the weighted sum is written. Qwen3.6-35B-A3B Q4_0
+decode 55.2 -> 56.0 tok/s, greedy output unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp   | 89 ++++++++++++++++++++++++
+ ggml/src/ggml-hexagon/htp-fusion.h     |  1 +
+ ggml/src/ggml-hexagon/htp-kparams.cpp  |  3 +
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 93 +++++++++++++++++++++++++-
+ ggml/src/ggml-hexagon/htp/matmul-ops.h |  3 +
+ 5 files changed, 188 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index d27b5fd9..d6f9f859 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1392,6 +1392,92 @@ static void htp_fuse_moe_route(const struct ggml_hexagon_session * sess, std::ve
+     }
+ }
+ 
++// MoE output chain: MUL_MAT_ID(down) -> MUL(routing weights) -> ADD_NX(sum over the n_expert_used views), adjacent,
++// fused into MUL_MAT_ID with kparams->mmid_reduce. Inputs gain the weights, outputs are { down (dims only), sum }.
++static size_t htp_view_total_offs(const ggml_tensor * in, const ggml_tensor * target, bool * ok) {
++    size_t off = 0;
++    for (const ggml_tensor * t = in; t != nullptr; t = t->view_src) {
++        if (t == target) { *ok = true; return off; }
++        off += t->view_offs;
++    }
++    *ok = false;
++    return 0;
++}
++
++static void htp_fuse_moe_reduce(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
++    GGML_UNUSED(sess);
++    for (size_t i = 0; i + 2 < nodes.size(); ++i) {
++        const htp_opnode & m   = nodes[i];
++        const htp_opnode & mul = nodes[i + 1];
++        const htp_opnode & add = nodes[i + 2];
++        if (m.opcode != HTP_OP_MUL_MAT_ID || !m.fused.empty() || m.inputs.size() != 3 || m.outputs.size() != 1) continue;
++        if (mul.opcode != HTP_OP_MUL || !mul.fused.empty() || mul.inputs.size() != 2 || mul.outputs.size() != 1) continue;
++        if (add.opcode != HTP_OP_ADD || add.outputs.size() != 1) continue;
++
++        const auto * kp = m.kparams<htp_mm_kernel_params>();
++        if (kp->n_hmx || kp->mmid_reduce ||
++            (kp->kernel_type != HTP_MM_KERNEL_HVX_QUANT_BLOCK && kp->kernel_type != HTP_MM_KERNEL_HVX_QUANT_ROW)) continue;
++
++        const ggml_tensor * down = m.outputs[0];
++        const ggml_tensor * act  = m.inputs[1];
++        const int64_t n_ids = down->ne[1];
++        const int64_t n_tok = down->ne[2];
++        if (down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) || down->ne[3] != 1) continue;
++        if (n_ids < 2 || n_ids * n_tok > 32 || act->ne[1] * act->ne[2] * act->ne[3] < 2) continue;
++        if ((int64_t) add.inputs.size() != n_ids) continue;
++
++        if (mul.inputs[0] != down) continue;
++        const ggml_tensor * w = mul.inputs[1];
++        if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32) || !ggml_is_contiguous(w) ||
++            w->ne[0] != 1 || w->ne[1] != n_ids || w->ne[2] != n_tok || w->ne[3] != 1) continue;
++        const ggml_tensor * weighted = mul.outputs[0];
++        if (weighted->type != GGML_TYPE_F32 || !ggml_is_contiguous(weighted) || !ggml_are_same_shape(weighted, down)) continue;
++
++        bool ok = true;
++        for (int64_t j = 0; j < n_ids && ok; ++j) {
++            const ggml_tensor * in = add.inputs[j];
++            bool found = false;
++            const size_t off = htp_view_total_offs(in, weighted, &found);
++            ok = found && off == (size_t) j * weighted->nb[1] && in->type == GGML_TYPE_F32 &&
++                 in->ne[0] == down->ne[0] && in->ne[1] == n_tok && in->ne[2] == 1 && in->ne[3] == 1 &&
++                 in->nb[1] == weighted->nb[2];
++        }
++        if (!ok) continue;
++        const ggml_tensor * out = add.outputs[0];
++        if ((out->type != GGML_TYPE_F32 && out->type != GGML_TYPE_F16) || out->ne[0] != down->ne[0] ||
++            ggml_nelements(out) != down->ne[0] * n_tok || !ggml_is_contiguous(out)) continue;
++        if (add.fused.size() + 2 > HTP_OP_MAX_FUSED) continue;
++
++        const ggml_tensor * inter[2] = { down, weighted };
++        bool safe = true;
++        for (const ggml_tensor * t : inter) {
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) safe = false;
++        }
++        for (size_t kk = 0; kk < nodes.size() && safe; ++kk) {
++            if (kk >= i && kk <= i + 2) continue;
++            for (const ggml_tensor * in : nodes[kk].inputs) {
++                for (const ggml_tensor * t : inter) {
++                    if (htp_tensor_is_view_of(in, t)) { safe = false; break; }
++                }
++                if (!safe) break;
++            }
++        }
++        if (!safe) continue;
++
++        htp_opnode cand = m;
++        cand.kparams<htp_mm_kernel_params>()->mmid_reduce = 1;
++        cand.inputs.push_back(w);
++        cand.outputs = { down, out };
++        cand.fused.push_back(mul.node);
++        cand.fused.push_back(add.node);
++        for (const ggml_tensor * f : add.fused) {
++            cand.fused.push_back(f);
++        }
++        nodes[i] = std::move(cand);
++        nodes.erase(nodes.begin() + (ptrdiff_t) (i + 1), nodes.begin() + (ptrdiff_t) (i + 3));
++    }
++}
++
+ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
+     GGML_UNUSED(graph);
+ 
+@@ -1407,4 +1493,7 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
+     if (htp_fusion_enabled(HTP_FUSE_MOE_ROUTE)) {
+         htp_fuse_moe_route(sess, nodes);
+     }
++    if (htp_fusion_enabled(HTP_FUSE_MOE_REDUCE)) {
++        htp_fuse_moe_reduce(sess, nodes);
++    }
+ }
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index f9420b33..0034e614 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -22,6 +22,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_CONCAT_SSM_CONV  = (1 << 16), // 65536
+     HTP_FUSE_MUL_MAT_NX_GLU   = (1 << 17), // 131072
+     HTP_FUSE_MOE_ROUTE        = (1 << 18), // 262144
++    HTP_FUSE_MOE_REDUCE       = (1 << 19), // 524288
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 0ae1e928..9552b2ca 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -5835,6 +5835,9 @@ bool htp_kparams_solve(
+     if (htp_op_is_glu(tmp.opcode)) {
+         return commit(htp_kparams_solve_unary_mul_glu(sess, tmp.opcode, src0, src1, dst, tmp.kparams<htp_glu_kernel_params>()));
+     }
++    if (tmp.opcode == HTP_OP_MUL_MAT_ID && tmp.kparams<htp_mm_kernel_params>()->mmid_reduce) {
++        return false;  // fused weighted-sum output: shapes differ from a plain MUL_MAT_ID
++    }
+     if (tmp.opcode == HTP_OP_MUL_MAT || tmp.opcode == HTP_OP_MUL_MAT_ID) {
+         if (!htp_matmul_check_types(src0, src1, dst)) {
+             return false;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 9622d6db..97547ed2 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1411,6 +1411,85 @@ static void hvx_mm_4d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+ 
+ #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * mmctx->mapping_stride + (i1)]
+ 
++// Weighted expert sum for the fused MUL_MAT_ID -> MUL(weights) -> ADD_NX chain, for output columns [c0, c1):
++//   out[t][c] = sum over i1 (in order) of x(i1, t)[c] * w[t][i1]
++// using the same f32 mul/add as the unfused MUL and ADD_NX. x comes from VTCM slots (slots != NULL) or is read
++// back from dst in DDR. Skipped experts (id < 0) contribute zero rows, like zero_skipped_dst_rows().
++#define MMID_REDUCE_COLS 256u
++static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct htp_mm_context * mmctx, dma_queue * dma_q,
++                             const uint8_t * slots, size_t slot_size, uint8_t * scratch, uint32_t c0, uint32_t c1) {
++    const struct htp_tensor * dst  = octx->dsts[0];
++    const struct htp_tensor * wt   = octx->src[3];
++    const struct htp_tensor * dred = octx->dsts[1];
++    const uint32_t n_ids   = dst->ne[1];
++    const uint32_t n_tok   = dst->ne[2];
++    const uint32_t n_slots = n_ids * n_tok;
++    const uint32_t x_esz   = (dst->type  == HTP_TYPE_F16) ? 2 : 4;
++    const uint32_t w_esz   = (wt->type   == HTP_TYPE_F16) ? 2 : 4;
++    const uint32_t o_esz   = (dred->type == HTP_TYPE_F16) ? 2 : 4;
++
++    float *        wv   = (float *) scratch;                       // n_slots <= 32 floats
++    uint8_t *      wraw = scratch + 128;
++    HVX_Vector *   acc  = (HVX_Vector *) (scratch + 256);          // MMID_REDUCE_COLS floats
++    HVX_Vector *   xbuf = acc + MMID_REDUCE_COLS / 32;             // x slice as f32
++    uint8_t *      xraw = (uint8_t *) (xbuf + MMID_REDUCE_COLS / 32);  // raw DDR slice
++    HVX_Vector *   obuf = (HVX_Vector *) (xraw + MMID_REDUCE_COLS * 4);
++
++    dma_queue_push(dma_q, dma_make_data(wraw, wt->data), n_slots * w_esz, n_slots * w_esz, n_slots * w_esz, 1);
++    dma_queue_pop(dma_q);
++    for (uint32_t s = 0; s < n_slots; s++) {
++        wv[s] = (w_esz == 2) ? (float) ((const __fp16 *) wraw)[s] : ((const float *) wraw)[s];
++    }
++
++    for (uint32_t t = 0; t < n_tok; t++) {
++        for (uint32_t cb = c0; cb < c1; cb += MMID_REDUCE_COLS) {
++            const uint32_t ncols = MIN(MMID_REDUCE_COLS, c1 - cb);
++            const uint32_t nvec  = (ncols + 31) / 32;
++            for (uint32_t i1 = 0; i1 < n_ids; i1++) {
++                const uint32_t s  = i1 + t * n_ids;
++                const int32_t  id = mmctx->ids_data[s];
++                const uint8_t * x;
++                if (id < 0) {
++                    x = NULL;
++                } else if (slots) {
++                    x = slots + (size_t) s * slot_size + (size_t) (cb - c0) * x_esz;
++                } else {
++                    const dma_addr_t src = dst->data + (dma_addr_t) i1 * dst->nb[1] + (dma_addr_t) t * dst->nb[2] + (dma_addr_t) cb * x_esz;
++                    dma_queue_push(dma_q, dma_make_data(xraw, src), ncols * x_esz, ncols * x_esz, ncols * x_esz, 1);
++                    dma_queue_pop(dma_q);
++                    x = xraw;
++                }
++                if (x && x_esz == 2) {
++                    const HVX_Vector * xh = (const HVX_Vector *) x;
++                    for (uint32_t v = 0; v < nvec; v += 2) {
++                        HVX_VectorPair p = hvx_vec_f16_to_f32(xh[v / 2]);
++                        xbuf[v] = Q6_V_lo_W(p);
++                        if (v + 1 < nvec) xbuf[v + 1] = Q6_V_hi_W(p);
++                    }
++                    x = (const uint8_t *) xbuf;
++                }
++                const HVX_Vector vw = hvx_vec_splat_f32(wv[s]);
++                const HVX_Vector * xv = (const HVX_Vector *) x;
++                for (uint32_t v = 0; v < nvec; v++) {
++                    const HVX_Vector p = hvx_vec_mul_f32_f32(x ? xv[v] : Q6_V_vzero(), vw);
++                    acc[v] = (i1 == 0) ? p : hvx_vec_add_f32_f32(acc[v], p);
++                }
++            }
++            const HVX_Vector * out = acc;
++            if (o_esz == 2) {
++                for (uint32_t v = 0; v < nvec; v += 2) {
++                    obuf[v / 2] = hvx_vec_f32_to_f16(acc[v], (v + 1 < nvec) ? acc[v + 1] : Q6_V_vzero());
++                }
++                out = obuf;
++            }
++            const dma_addr_t daddr = dred->data + (dma_addr_t) t * dred->nb[1] + (dma_addr_t) cb * o_esz;
++            dma_queue_push(dma_q, dma_make_data(daddr, out), ncols * o_esz, ncols * o_esz, ncols * o_esz, 1);
++            dma_queue_flush(dma_q);
++        }
++    }
++}
++#define MMID_REDUCE_SCRATCH (256 + MMID_REDUCE_COLS * 4 * 4)
++
+ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+ 
+@@ -1451,7 +1530,8 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+         const uint32_t ct_start  = src0_start_row / 32;
+         const uint32_t ct_end    = (src0_end_row + 31) / 32;
+         const size_t   slot_size = hex_round_up((size_t) (ct_end - ct_start) * 32 * dst_elem_size, 128);
+-        if (n_slots <= HTP_MM_ID_SMALL_NROWS && slot_size * n_slots <= mmctx->vtcm_dst_size_per_hvx &&
++        const size_t   red_bytes = kparams->mmid_reduce ? MMID_REDUCE_SCRATCH : 0;
++        if (n_slots <= HTP_MM_ID_SMALL_NROWS && slot_size * n_slots + red_bytes <= mmctx->vtcm_dst_size_per_hvx &&
+             (size_t) n_prefetch * (ne00 / htp_tensor_get_tile_k(src0->type)) * kparams->aligned_tile_size <= mmctx->vtcm_src0_size_per_hvx) {
+             const uint32_t tile_size         = kparams->tile_size;
+             const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+@@ -1501,6 +1581,12 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+                 if (++pop_ct == ct_end) { pop_ct = ct_start; do { pop_a++; } while (pop_a < n_as && matrix_row_counts[pop_a] == 0); }
+             }
+ 
++            if (kparams->mmid_reduce) {
++                hvx_mm_id_reduce(octx, mmctx, dma_q, vtcm_dst_ptr, slot_size, vtcm_dst_ptr + slot_size * n_slots,
++                                 src0_start_row, MIN(src0_end_row, ne0));
++                return;
++            }
++
+             // write every routed row's slice once
+             const size_t copy_bytes = (size_t) (MIN(src0_end_row, ne0) - src0_start_row) * dst_elem_size;
+             const uint32_t cap = dma_queue_capacity(dma_q);
+@@ -1573,6 +1659,11 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+             }
+         }
+     }
++
++    if (kparams->mmid_reduce) {
++        dma_queue_flush(dma_q);
++        hvx_mm_id_reduce(octx, mmctx, dma_q, NULL, 0, vtcm_dst_ptr, src0_start_row, MIN(src0_end_row, ne0));
++    }
+ }
+ 
+ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index 3e911c78..00d8904a 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -138,6 +138,9 @@ struct htp_mm_kernel_params {
+     struct fastdiv_values div_ne00_padded;
+     struct fastdiv_values div_hmx_n_groups;
+     struct fastdiv_values div_n_k_tiles;
++
++    uint8_t  mmid_reduce;        // fused MUL_MAT_ID -> MUL(weights) -> ADD_NX: src[3] = weights, dsts[1] = weighted sum
++    uint8_t  mmid_pad[3];
+ };
+ 
+ #if defined(__cplusplus)
+-- 
+2.55.0.windows.5
+

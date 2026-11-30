@@ -115,3 +115,9 @@ measured streaming bandwidth), drafting ~16% (GPU ~1.45 ms/step + ~0.9 ms llama_
 - lm_head row-group loop: raised register use past the 512-item WG -> enqueue failure; reverted.
 - NPU after reboot (upstream 43fe9c6, our shapes): MUL_MAT_ID n1 53us n2 100 n4 198 (= GPU per-token GEMV), n5-8 1.3-2.2 ms. Full model on HTP0: pp512 314, tg32 18.2 (GPU 550 / 32). No NPU route adds speed.
 - Deployed 2026-10-06: 46b7cc1 + MOE_GEMV_MAX_TOK=8 + Q8_0_DP4A_ALDS4=1; agentbench 10/10 (q6k-oct6).
+
+## 2026-11-29 Hexagon NPU (upstream 918fe468 + patches/npu) and Qualcomm fork 8d032b7b6 (patches/gpu-qc-latest)
+- Qwen3.6-35B-A3B Q4_0 on the NPU: decode 41.8 -> 59.3 tok/s; prefill pp2048 @ ub512/1024/2048 986/1239/975 -> 1384/1685/1867. KLD vs CPU: decode 0.0135 (unfused 0.0119), prefill 0.0454 (same with fusions off). Op tests MUL_MAT 1965/1965, MUL_MAT_ID 1036/1036, MMID_REDUCE 10/10. Details and reverted experiments: NPU.md.
+- Same model on the GPU (Qualcomm main 8d032b7b6): 44.1 -> 51.7 tok/s (narrow-FFN GLU skip +14%, three small fusions +1.3%).
+- Flash-Next IQ1_M on the GPU: 8.45 (experts on CPU) -> 13.96 tok/s with IQ expert kernels, transposed-layout IQ GEMVs and hc matrices in Q8_0 (PPL 2.7165 -> 2.7170). Mac mini reference 13.9. Details: GPU-QC-LATEST.md.
+- GPU + NPU as two processes: ~105 tok/s aggregate (GPU 54.8 + NPU ~53); one graph split across both is slower than the GPU alone.

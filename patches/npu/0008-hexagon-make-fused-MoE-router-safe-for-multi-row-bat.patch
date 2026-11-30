@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:30:11 -0500
+Subject: [PATCH 08/22] hexagon: make fused MoE router safe for multi-row
+ batches; match SUM_ROWS reduction
+
+- multi-row batches stage all logits rows in VTCM before dispatch (the outputs may
+  alias the freed logits buffer, so rows handled by other threads could be clobbered)
+- weight sum uses the same qf32 accumulate + tree reduce as SUM_ROWS
+- topk/prob reads go through vector loads; adds 256-expert TOPK_MOE test shapes
+
+KLD vs CPU (20x128 tokens, ub=1): unfused 0.0119, all fusions 0.0135 (+-0.0014), same
+top-1 96.9%. Decode 57.2 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/argsort-ops.c | 65 ++++++++++++++++++++-----
+ tests/test-backend-ops.cpp              |  2 +
+ 2 files changed, 56 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/argsort-ops.c b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+index c46794b8..7610afc7 100644
+--- a/ggml/src/ggml-hexagon/htp/argsort-ops.c
++++ b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+@@ -1715,6 +1715,8 @@ struct htp_moe_route_ctx {
+     uint8_t *                                vtcm;
+     uint32_t                                 nrows;
+     uint32_t                                 rows_per_hvx;
++    const uint8_t *                          stage;        // all logits rows, staged before dispatch
++    uint32_t                                 stage_stride;
+ };
+ 
+ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
+@@ -1756,8 +1758,12 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+     const HVX_Vector nan_inf_mask = Q6_V_vsplat_R(0x7f800000);
+ 
+     for (uint32_t r = r0; r < r1; r++) {
+-        dma_queue_push(dma_q, dma_make_data(in, src0->data + (size_t) r * src0->nb[1]), s_row, s_row, s_row, 1);
+-        dma_queue_pop(dma_q);
++        if (mc->stage) {
++            in = (uint8_t *) mc->stage + (size_t) r * mc->stage_stride;
++        } else {
++            dma_queue_push(dma_q, dma_make_data(in, src0->data + (size_t) r * src0->nb[1]), s_row, s_row, s_row, 1);
++            dma_queue_pop(dma_q);
++        }
+ 
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+ 
+@@ -1782,12 +1788,40 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+         }
+ 
+         // gather top-k, sum (rounded to the intermediate type), clamp, divide
+-        const int32_t * ids = (const int32_t *) idx;
++        // read idx/probs through vector loads + vextract (HVX-written VTCM; avoid scalar loads of it)
++        const HVX_Vector idv = *(const HVX_Vector *) idx;
+         float w[32];
+         float sum = 0.0f;
+         for (uint32_t j = 0; j < k; j++) {
+-            w[j] = p_f16 ? (float) ((const __fp16 *) probs)[ids[j]] : ((const float *) probs)[ids[j]];
+-            sum += w[j];
++            const uint32_t id = (uint32_t) Q6_R_vextract_VR(idv, j * 4);
++            union { uint32_t u; float f; } cv;
++            if (p_f16) {
++                const HVX_Vector pv = ((const HVX_Vector *) probs)[id / 64];
++                const uint32_t   b  = Q6_R_vextract_VR(pv, (id % 64) / 2 * 4);
++                const uint16_t   h  = (id & 1) ? (uint16_t) (b >> 16) : (uint16_t) b;
++                __fp16 hf; memcpy(&hf, &h, 2);
++                cv.f = (float) hf;
++            } else {
++                cv.u = Q6_R_vextract_VR(((const HVX_Vector *) probs)[id / 32], (id % 32) * 4);
++            }
++            w[j] = cv.f;
++        }
++        HVX_Vector wvec = Q6_V_vzero();
++        for (int j = (int) k - 1; j >= 0; j--) {
++            union { float f; uint32_t u; } cw = { .f = w[j] };
++            wvec = Q6_Vw_vinsert_VwR(Q6_V_vror_VR(wvec, 124), cw.u);
++        }
++        // sum exactly like SUM_ROWS (qf32 accumulate + qf32 tree reduce; f16 rows go through the shuffled widen)
++        {
++            HVX_Vector acc = Q6_V_vzero();
++            if (p_f16) {
++                const HVX_VectorPair pw = hvx_vec_f16_to_f32_shuff(hvx_vec_f32_to_f16(wvec, Q6_V_vzero()));
++                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_lo_W(pw));
++                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_hi_W(pw));
++            } else {
++                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, wvec);
++            }
++            sum = hvx_vec_get_f32(Q6_Vsf_equals_Vqf32(hvx_vec_reduce_sum_qf32(acc)));
+         }
+         if (p_f16) {
+             sum = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+@@ -1798,11 +1832,7 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+             c = (float) (__fp16) c;
+         }
+ 
+-        float * wv = (float *) work;  // work is free again
+-        for (uint32_t j = 0; j < 32; j++) {
+-            wv[j] = (j < k) ? w[j] : 0.0f;
+-        }
+-        HVX_Vector q = hvx_vec_mul_f32_f32(*(HVX_Vector *) wv, hvx_vec_inverse_f32_guard(hvx_vec_splat_f32(c), nan_inf_mask));
++        HVX_Vector q = hvx_vec_mul_f32_f32(wvec, hvx_vec_inverse_f32_guard(hvx_vec_splat_f32(c), nan_inf_mask));
+         if (w_f16) {
+             const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+             const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+@@ -1837,9 +1867,20 @@ int op_moe_route(struct htp_ops_context * octx) {
+     }
+     const uint32_t nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+     const uint32_t n_hvx = octx->n_hvx;
+-    if (octx->ctx->vtcm_size < (size_t) n_hvx * 6 * MOE_ROUTE_SLOT) {
++    // Stage every logits row before any worker writes: the outputs may alias the (otherwise unused) logits
++    // buffer, so a thread writing its rows could clobber rows another thread has not read yet.
++    const uint32_t s_row  = src0->ne[0] * ((src0->type == HTP_TYPE_F16) ? 2 : 4);
++    const uint32_t stride = (s_row + 127) & ~127u;
++    const size_t   off_stage = (size_t) n_hvx * 6 * MOE_ROUTE_SLOT;
++    if (octx->ctx->vtcm_size < off_stage + (size_t) nrows * stride || src0->ne[2] * src0->ne[3] != 1) {
+         return HTP_STATUS_VTCM_TOO_SMALL;
+     }
++    uint8_t * stage = (nrows > 1) ? (uint8_t *) octx->ctx->vtcm_base + off_stage : NULL;  // one row: no other reader
++    if (stage) {
++        dma_queue * dq = octx->ctx->dma[0];
++        dma_queue_push(dq, dma_make_data(stage, src0->data), stride, src0->nb[1], s_row, nrows);
++        dma_queue_pop(dq);
++    }
+ 
+     struct htp_moe_route_ctx mc = {
+         .octx         = octx,
+@@ -1847,6 +1888,8 @@ int op_moe_route(struct htp_ops_context * octx) {
+         .vtcm         = (uint8_t *) octx->ctx->vtcm_base,
+         .nrows        = nrows,
+         .rows_per_hvx = (nrows + n_hvx - 1) / n_hvx,
++        .stage        = stage,
++        .stage_stride = stride,
+     };
+     work_queue_run(octx->ctx->hvx_queue, htp_moe_route_job, &mc, n_hvx);
+     return HTP_STATUS_OK;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7c1d1172..24ce5764 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15342,6 +15342,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                     test_cases.emplace_back(new test_topk_moe({129, 1, 1, 1}, 128, with_norm, bias_probs, gate, scale_w));
+                     test_cases.emplace_back(new test_topk_moe({160, 4, 1, 1}, 160, with_norm, bias_probs, gate, scale_w));
+                     test_cases.emplace_back(new test_topk_moe({256, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4
++                    test_cases.emplace_back(new test_topk_moe({256, 1, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Qwen3.6-35B-A3B decode
++                    test_cases.emplace_back(new test_topk_moe({256, 3, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                     test_cases.emplace_back(new test_topk_moe({288, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Used by StepFun 3.7
+                     test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
+                     test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:17:02 -0500
+Subject: [PATCH 10/22] hexagon: cross-expert weight DMA pipeline for int HMX
+ MUL_MAT_ID; SSM_CONV fewer threads instead of CPU fallback at n_t 2048
+
+Weight chunks of all (expert, weight, chunk) jobs stream through two VTCM buffers via the DMA proxy,
+overlapping DMA with rescale/HMX/output; output rows scatter async from double-buffered res_out.
+MoE microbench bs512 down 4.29->2.60 ms, gate 3.59->2.15 ms. pp512 986->1153, ub1024 1239->1378.
+SSM_CONV prefill layout exceeded VTCM at n_t=2048 so the op (and its fusions) went to the CPU;
+solver now reduces n_hvx until it fits. ub2048 992->1457 t/s. Adds MoE perf test cases.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp  |  11 +-
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 211 +++++++++++++++++++++++++
+ tests/test-backend-ops.cpp             |   6 +
+ 3 files changed, 225 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index d49755ee..c7bfec44 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -2625,9 +2625,10 @@ static bool htp_kparams_solve_ssm_conv(
+     const uint32_t n_s     = (uint32_t) n_s_64;
+     const uint32_t ncs     = (uint32_t) src0->ne[0];
+ 
+-    const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
+     const size_t   vtcm_size = htp_session_vtcm_size(sess);
+-
++    // Long prefill (n_t ~2k) overflows VTCM at full width: per-thread buffers scale with n_t,
++    // so fall back to fewer threads rather than rejecting the op (which pushes it to the CPU).
++    for (uint32_t n_hvx = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32); n_hvx >= 1; --n_hvx) {
+     kparams->n_hvx     = n_hvx;
+     kparams->d_conv    = d_conv;
+     kparams->d_inner   = d_inner;
+@@ -2674,7 +2675,11 @@ static bool htp_kparams_solve_ssm_conv(
+     kparams->vtcm_size        = (uint32_t) L.total_bytes;
+     kparams->div_d_inner_tile = init_fastdiv_values(kparams->d_inner_tile);
+ 
+-    return L.total_bytes <= vtcm_size;
++    if (L.total_bytes <= vtcm_size) {
++        return true;
++    }
++    }
++    return false;
+ }
+ 
+ static bool htp_kparams_solve_ssm_conv_token_major(
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 6be67da4..2826128e 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -6236,6 +6236,176 @@ static __attribute__((noinline)) int hmx_mm_id_2d_int(
+     return 0;
+ }
+ 
++// Cross-expert software pipeline for the int HMX MUL_MAT_ID path. The flattened job list
++// (expert, weight, n-chunk) streams weights through two VTCM buffers via the DMA proxy, so the
++// DMA of job j+1 overlaps rescale/HMX/output of job j; output rows scatter asynchronously from
++// a double-buffered res_out. Returns 1 when the shape does not fit (caller falls back).
++static __attribute__((noinline)) int hmx_mm_id_int_pipe(
++        struct htp_ops_context * octx,
++        const dma_addr_t * dsts, const dma_addr_t * weights0, size_t w_nb2, uint32_t n_weights,
++        dma_addr_t activation, size_t act_elem_size, size_t dst_elem_size,
++        int n_as, const uint32_t * row_counts,
++        int k, int n, int k_valid, int ne11,
++        size_t act_nb1, size_t act_nb2, size_t dst_nb1, size_t dst_nb2,
++        int weight_stride, int weight_type, int tile_size, int aligned_tile_size,
++        const struct mmid_row_mapping * matrix_rows, int mapping_stride, int32_t kernel_type) {
++    struct htp_context * ctx = octx->ctx;
++    if (k % 32 != 0 || n % 32 != 0 || tile_size <= 0 || n_weights == 0) { return 1; }
++    if ((activation & (act_elem_size - 1)) != 0) { return 1; }
++    for (uint32_t p = 0; p < n_weights; ++p) {
++        if ((dsts[p] & (dst_elem_size - 1)) != 0) { return 1; }
++    }
++    uint32_t max_rows = 0;
++    int first_a = -1;
++    for (int a = 0; a < n_as; ++a) {
++        if (row_counts[a] == 0) continue;
++        if (first_a < 0) first_a = a;
++        if (row_counts[a] > max_rows) max_rows = row_counts[a];
++    }
++    if (first_a < 0) { return 0; }
++    if (htp_tensor_get_row_size(weight_type, k) == 0) { return 1; }
++
++    const uint32_t m_pad          = hex_align_up(max_rows, 64);
++    const uint32_t n_groups       = ((uint32_t) k + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP;
++    const uint32_t n_k_tiles      = (uint32_t) k / HTP_MM_HMX_TILE_N_COLS;
++    const uint32_t n_weight_tiles = (uint32_t) k / htp_tensor_get_tile_k(weight_type);
++    const struct fastdiv_values n_groups_div = init_fastdiv_values(n_groups);
++
++    const size_t vtcm_budget = ctx->vtcm_size;
++    size_t m_chunk_n_rows = 0, n_chunk_n_cols = 0, vtcm_used = 0;
++    int act_hvx = 0;
++    if (!htp_mm_int_hmx_solve_2d_params(
++            kernel_type, weight_type, (uint32_t) k, m_pad, (uint32_t) n, m_pad, m_pad,
++            (int) octx->n_hvx, /*pipeline=*/false, /*is_matmul_id=*/true,
++            (uint32_t) aligned_tile_size, 0, dst_elem_size, vtcm_budget,
++            &m_chunk_n_rows, &n_chunk_n_cols, &act_hvx, &vtcm_used)) {
++        return 1;
++    }
++    if (m_chunk_n_rows < max_rows || n_chunk_n_cols == 0) { return 1; }
++
++    struct htp_mm_hmx_vtcm_layout L;
++    htp_mm_hmx_vtcm_layout_build_ex(
++        &L, kernel_type, weight_type, (uint32_t) k,
++        m_chunk_n_rows, n_chunk_n_cols, 1, /*pipeline=*/false,
++        (uint32_t) act_hvx, (uint32_t) aligned_tile_size, 0, 0, dst_elem_size);
++    const size_t off_w1  = hex_align_up(L.total_bytes, 256);
++    const size_t off_ro1 = hex_align_up(off_w1 + L.weight_area_bytes, 256);
++    if (off_ro1 + L.res_out_bytes > vtcm_budget || !L.can_preissue_weight || L.res_out_bytes == 0) { return 1; }
++
++    uint8_t * const base      = (uint8_t *) ctx->vtcm_base;
++    uint8_t * vtcm_w[2]       = { VTCM_LAYOUT_PTR(uint8_t, base, L.off_weight[0]), base + off_w1 };
++    uint8_t * vtcm_res[2]     = { VTCM_LAYOUT_PTR(uint8_t, base, L.off_res_out[0]), base + off_ro1 };
++    uint8_t * vtcm_act        = VTCM_LAYOUT_PTR(uint8_t, base, L.off_act);
++    float   * vtcm_act_scales = VTCM_LAYOUT_PTR(float, base, L.off_act_scales);
++    float   * vtcm_f32_act    = VTCM_LAYOUT_PTR(float, base, L.off_act_f32);
++    void    * vtcm_output     = VTCM_LAYOUT_PTR(void, base, L.off_dst[0]);
++    void    * vtcm_scratch0   = VTCM_LAYOUT_PTR(void, base, L.off_scratch[0]);
++    if (L.lut_bytes > 0) {
++        iq2xxs_lut_copy(base + L.off_lut);
++    }
++
++    const struct fastdiv_values act_hvx_div = init_fastdiv_values((uint32_t) act_hvx);
++    const int    n_chunk_cnt          = hmx_ceil_div(n, n_chunk_n_cols);
++    const size_t res_out_stride_bytes = hex_align_up(n_chunk_n_cols * dst_elem_size, 128);
++    const int    res_out_stride_elems = (int) (res_out_stride_bytes / dst_elem_size);
++    const float * wt_scales = (const float *) ((const uint8_t *) vtcm_scratch0 + L.weight_scales_offset);
++    const uint32_t n_obuf   = (2u * max_rows <= 200u) ? 2u : (max_rows <= 200u ? 1u : 0u);
++    const bool   async_out  = n_obuf > 0;
++    dma_queue *  oq         = ctx->dma[0];
++    uint32_t     pend[2]    = { 0, 0 };
++    uint32_t     ro         = 0;
++    hmx_matmul_task_t task;
++
++#define MMID_PIPE_PUSH(a_, p_, i_, b_) do { \
++        const size_t nc_ = (size_t) (i_) * n_chunk_n_cols; \
++        const size_t nn_ = hex_smin((size_t) n - nc_, n_chunk_n_cols); \
++        const uint32_t h_ = hmx_ceil_div(nn_, 32) * n_weight_tiles; \
++        dma_proxy_push(ctx->dma_proxy, dma_make_data(vtcm_w[(b_)], weights0[(p_)] + (dma_addr_t) (a_) * w_nb2 + nc_ * weight_stride), \
++                       aligned_tile_size, tile_size, tile_size, h_); } while (0)
++
++    int ja = first_a, jp = 0, ji = 0, prev_a = -1;
++    uint32_t jb = 0;
++    MMID_PIPE_PUSH(ja, jp, ji, 0);
++    while (ja >= 0) {
++        int na = ja, np = jp, ni = ji + 1;
++        if (ni == n_chunk_cnt) {
++            ni = 0;
++            if (++np == (int) n_weights) {
++                np = 0;
++                na = -1;
++                for (int a = ja + 1; a < n_as; ++a) {
++                    if (row_counts[a] != 0) { na = a; break; }
++                }
++            }
++        }
++        const uint32_t n_rows = row_counts[ja];
++        if (ja != prev_a) {
++            for (uint32_t s = 0; s < pend[0] + pend[1]; ++s) {
++                dma_queue_pop(oq);
++            }
++            pend[0] = pend[1] = 0;
++            transfer_activation_chunk_int_gathered_threaded(
++                ctx, vtcm_act, vtcm_act_scales, activation, (uint32_t) act_elem_size,
++                0, (int) n_rows, k, k_valid, (int) n_groups,
++                matrix_rows, ja, mapping_stride, ne11, act_nb1, act_nb2,
++                act_hvx, &act_hvx_div, vtcm_f32_act, L.act_f32_bytes);
++            prev_a = ja;
++        }
++
++        void * curr_raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
++        if (na >= 0) {
++            MMID_PIPE_PUSH(na, np, ni, jb ^ 1u);
++        }
++
++        const size_t nc          = (size_t) ji * n_chunk_n_cols;
++        const size_t n_cols      = hex_smin((size_t) n - nc, n_chunk_n_cols);
++        const size_t n_col_tiles = hmx_ceil_div(n_cols, HTP_MM_HMX_TILE_N_COLS);
++        const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
++
++        rescale_int_weight_chunk_to_int8_tiles(
++            octx, vtcm_scratch0, L.weight_bias_offset, L.weight_scales_offset,
++            curr_raw, (int) n_cols, k, (int) n_groups, &n_groups_div,
++            aligned_tile_size, weight_type);
++
++        hmx_matmul_task_init_int(&task, vtcm_output, vtcm_act, vtcm_scratch0, L.weight_bias_offset,
++                                 n_row_tiles, n_col_tiles, n_k_tiles, n_groups);
++        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_w8a8_worker_fn, &task));
++        hmx_queue_pop(ctx->hmx_queue);
++
++        if (async_out) {
++            for (uint32_t s = 0; s < pend[ro]; ++s) {
++                dma_queue_pop(oq);
++            }
++            pend[ro] = 0;
++        }
++        transfer_output_chunk_int_threaded(
++            octx, vtcm_res[ro], NULL, vtcm_output,
++            vtcm_act_scales, wt_scales, (int) n_rows, (int) n_cols,
++            (int) n_groups, res_out_stride_elems, 0, (int) n_cols,
++            dst_elem_size, sizeof(float));
++        if (async_out) {
++            push_scattered_dst_rows_dma(
++                oq, dsts[jp] + nc * dst_elem_size, vtcm_res[ro],
++                0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
++                matrix_rows, (uint32_t) ja, (uint32_t) mapping_stride, dst_nb1, dst_nb2);
++            pend[ro] = n_rows;
++            ro ^= (n_obuf - 1u);
++        } else {
++            sync_scattered_dst_rows_dma(
++                oq, dsts[jp] + nc * dst_elem_size, vtcm_res[ro],
++                0, n_rows, res_out_stride_bytes, n_cols * dst_elem_size,
++                matrix_rows, (uint32_t) ja, (uint32_t) mapping_stride, dst_nb1, dst_nb2);
++        }
++
++        ja = na; jp = np; ji = ni; jb ^= 1u;
++    }
++#undef MMID_PIPE_PUSH
++    for (uint32_t s = 0; s < pend[0] + pend[1]; ++s) {
++        dma_queue_pop(oq);
++    }
++    return 0;
++}
++
+ static int hmx_mm_id_2d_f32(struct htp_ops_context *octx,
+                                          dma_queue *weight_dma,
+                                          dma_addr_t dst,
+@@ -6589,6 +6759,17 @@ static int hmx_mm_op_matmul_id(
+     }
+     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
+ 
++    if (!mdev_split && htp_mm_kernel_is_hmx_int(kparams->kernel_type)) {
++        const dma_addr_t dsts1[1] = { dst->data };
++        const dma_addr_t ws1[1]   = { src0->data };
++        const int pr = hmx_mm_id_int_pipe(octx, dsts1, ws1, nb02, 1, act->data, act_elem_size, dst_elem_size,
++                                          n_as, matrix_row_counts, ne00, ne01, ne10, ne11, nb11, nb12, nb1, nb2,
++                                          (int) src0->nb[1], (int) src0->type, kparams->tile_size, kparams->aligned_tile_size,
++                                          matrix_rows, mmctx->mapping_stride, kparams->kernel_type);
++        if (pr == 0) return HTP_STATUS_OK;
++        if (pr < 0) return HTP_STATUS_NO_SUPPORT;
++    }
++
+     uint32_t target_dev = 0;
+     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
+         const int32_t cne1 = matrix_row_counts[cur_a];
+@@ -6762,6 +6943,36 @@ static int hmx_mm_op_matmul_id_nx(
+     }
+     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
+ 
++    if (!mdev_split && htp_mm_kernel_is_hmx_int(kparams->kernel_type)) {
++        const struct htp_tensor * restrict dst0 = octx->dsts[0];
++        bool same_shape = true;
++        dma_addr_t dst_addrs[HTP_OP_MAX_OUTPUTS];
++        dma_addr_t weight_addrs[HTP_OP_MAX_OUTPUTS];
++        for (uint32_t p = 0; p < n_weights && same_shape; ++p) {
++            const struct htp_tensor * restrict sw = octx->src[p];
++            const struct htp_tensor * restrict d  = octx->dsts[p];
++            if (!sw || !d || sw->ne[0] != src0->ne[0] || sw->ne[1] != src0->ne[1] ||
++                sw->nb[1] != src0->nb[1] || sw->nb[2] != src0->nb[2] || sw->type != src0->type ||
++                d->type != dst0->type || d->nb[1] != dst0->nb[1] || d->nb[2] != dst0->nb[2]) {
++                same_shape = false;
++                break;
++            }
++            dst_addrs[p]    = d->data;
++            weight_addrs[p] = sw->data;
++        }
++        if (same_shape) {
++            const size_t dst0_elem_size = (dst0->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++            const int pr = hmx_mm_id_int_pipe(octx, dst_addrs, weight_addrs, src0->nb[2], n_weights,
++                                              act->data, act_elem_size, dst0_elem_size,
++                                              n_as, matrix_row_counts, src0->ne[0], src0->ne[1], act->ne[0], act->ne[1],
++                                              act->nb[1], act->nb[2], dst0->nb[1], dst0->nb[2],
++                                              (int) src0->nb[1], (int) src0->type, kparams->tile_size, kparams->aligned_tile_size,
++                                              matrix_rows, mmctx->mapping_stride, kparams->kernel_type);
++            if (pr == 0) return HTP_STATUS_OK;
++            if (pr < 0) return HTP_STATUS_NO_SUPPORT;
++        }
++    }
++
+     uint32_t target_dev = 0;
+     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
+         const int32_t cne1 = matrix_row_counts[cur_a];
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 24ce5764..1a5ab416 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15539,6 +15539,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // Qwen3.6-35B-A3B MoE prefill shapes (256 experts, top-8): down (k=512 -> 2048) and gate/up (k=2048 -> 512)
++    for (int bs : {512, 1024, 2048}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F16, 256, 8, false, 2048, bs, 512));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F16, 256, 8, false, 512, bs, 2048));
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
+-- 
+2.55.0.windows.5
+

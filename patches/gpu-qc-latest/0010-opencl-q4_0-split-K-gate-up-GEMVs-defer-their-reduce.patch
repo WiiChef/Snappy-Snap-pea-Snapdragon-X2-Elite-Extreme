@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:53:13 -0500
+Subject: [PATCH 10/11] opencl: q4_0 split-K gate/up GEMVs defer their reduce;
+ one reduce+swiglu kernel (byte-identical)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          | 106 +++++++++++++++++-
+ .../kernels/gemv_noshuffle_q4_k_f32.cl        |  22 ++++
+ 2 files changed, 123 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 2ae78465d..69519b9fc 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1200,6 +1200,10 @@ struct ggml_backend_opencl_context {
+     ggml_cl_buffer prealloc_scales_trans;
+     ggml_cl_buffer prealloc_act_trans;
+     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
++    ggml_cl_buffer prealloc_splitk_partial2; // second partial buffer (deferred up GEMV of a split-K GLU)
++    int splitk_defer = 0;                    // 1/2: q4_0 split-K GEMV leaves partials in buffer 1/2, no reduce
++    int splitk_deferred_ksplit = 0;          // set by a deferred split-K GEMV (0 = it took another path)
++    cl_kernel kernel_gemv_splitk_reduce_swiglu_f32 = nullptr;
+     ggml_cl_buffer prealloc_q2a_q;   // int8 activations of the q2_0 mc GEMV [N * K]
+     ggml_cl_buffer prealloc_q2a_d;   // their (scale, scale * sum) per 64 [N * K/64] float2
+     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
+@@ -11615,6 +11619,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_gemma4_perlayer_block_f32 = clCreateKernel(prog, "kernel_gemma4_perlayer_block_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_k_f32_splitk = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_splitk", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_splitk_reduce_f32 = clCreateKernel(prog, "kernel_gemv_splitk_reduce_f32", &err), err));
++        CL_CHECK((backend_ctx->kernel_gemv_splitk_reduce_swiglu_f32 = clCreateKernel(prog, "kernel_gemv_splitk_reduce_swiglu_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_k_f32_glu = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_glu", &err), err));
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+@@ -18239,6 +18244,76 @@ static bool ggml_cl_fused_out_overlaps(const ggml_tensor * out, std::initializer
+     return false;
+ }
+ 
++// q4_0 decode FFN gate/up + swiglu for narrow FFNs (the split-K GEMV path): both GEMVs leave their split-K
++// partials, then one kernel reduces both and applies swiglu (5 dispatches -> 3, byte-identical).
++static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
++static bool ggml_opencl_can_fuse_q40_splitk_glu(const ggml_backend_opencl_context * backend_ctx,
++                                                const struct ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FUSE_SPLITK_GLU"); return !e || atoi(e) != 0; }();
++    if (!on || backend_ctx->kernel_gemv_splitk_reduce_swiglu_f32 == nullptr || i + 2 >= cgraph->n_nodes) return false;
++    const ggml_tensor * gate = cgraph->nodes[i];
++    const ggml_tensor * up   = cgraph->nodes[i+1];
++    const ggml_tensor * glu  = cgraph->nodes[i+2];
++    if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) return false;
++    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) return false;
++    if (glu->src[0] != gate || glu->src[1] != up) return false;
++    const enum ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
++    const int outs[] = { i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1)) return false;
++    if (gate->src[0]->type != GGML_TYPE_Q4_0 || up->src[0]->type != GGML_TYPE_Q4_0) return false;
++    if (gate->src[1] != up->src[1] || gate->ne[1] != 1 || gate->ne[2] != 1 || gate->ne[3] != 1) return false;
++    if (!ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, glu) || !ggml_is_contiguous(glu)) return false;
++    if (glu->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32) return false;
++    return true;
++}
++
++static void ggml_cl_q40_splitk_glu_fused(ggml_backend_t backend, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * glu) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
++    backend_ctx->splitk_defer = 1; backend_ctx->splitk_deferred_ksplit = 0;
++    ggml_cl_mul_mat(backend, gate->src[0], gate->src[1], gate);
++    const int ks_g = backend_ctx->splitk_deferred_ksplit;
++    backend_ctx->splitk_defer = 2; backend_ctx->splitk_deferred_ksplit = 0;
++    ggml_cl_mul_mat(backend, up->src[0], up->src[1], up);
++    const int ks_u = backend_ctx->splitk_deferred_ksplit;
++    backend_ctx->splitk_defer = 0; backend_ctx->splitk_deferred_ksplit = 0;
++
++    const int ne01 = (int) gate->ne[0];
++    auto reduce_into = [&](cl_mem partial, int ks, ggml_tensor * t) {
++        ggml_tensor_extra_cl * e = (ggml_tensor_extra_cl *) t->extra;
++        cl_ulong o = e->offset + t->view_offs;
++        cl_kernel kr = backend_ctx->kernel_gemv_splitk_reduce_f32;
++        CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
++        CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &e->data_device));
++        CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &o));
++        CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
++        CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ks));
++        size_t lr[3] = {64, 1, 1};
++        size_t gr[3] = {(size_t)CEIL_DIV(ne01, 64) * 64, 1, 1};
++        backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, t);
++    };
++    if (ks_g > 0 && ks_u > 0 && ks_g == ks_u) {
++        ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) glu->extra;
++        cl_ulong od = ed->offset + glu->view_offs;
++        cl_kernel k = backend_ctx->kernel_gemv_splitk_reduce_swiglu_f32;
++        CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
++        CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial2.buffer));
++        CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &ed->data_device));
++        CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &od));
++        CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_int),   &ne01));
++        CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_int),   &ks_g));
++        size_t lr[3] = {64, 1, 1};
++        size_t gr[3] = {(size_t)CEIL_DIV(ne01, 64) * 64, 1, 1};
++        backend_ctx->enqueue_ndrange_kernel(k, 3, gr, lr, glu);
++        return;
++    }
++    // a GEMV took another path (or the splits differ): finish whichever deferred, then the plain GLU
++    if (ks_g > 0) reduce_into(backend_ctx->prealloc_splitk_partial.buffer, ks_g, gate);
++    if (ks_u > 0) reduce_into(backend_ctx->prealloc_splitk_partial2.buffer, ks_u, up);
++    ggml_cl_glu(backend, glu->src[0], glu->src[1], glu);
++}
++
+ // Shared-expert gate tail: mul_mat(wg[n_embd,1] f32, x) -> sigmoid -> mul(shexp, g) -> add(moe_out, .)
+ static bool ggml_opencl_can_fuse_shexp_gate_tail(const ggml_backend_opencl_context * backend_ctx,
+                                                  const struct ggml_cgraph * cgraph, int i) {
+@@ -19699,6 +19774,12 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse_q40_splitk_glu(backend_ctx, cgraph, i)) {
++            ggml_cl_q40_splitk_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
++            i += 2;
++            continue;
++        }
++
+         // Shared-expert gate tail: gate dot + sigmoid + mul + add -> one kernel.
+         // Opt out GGML_OPENCL_FUSE_SHEXP_GATE=0.
+         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse_shexp_gate_tail(backend_ctx, cgraph, i)) {
+@@ -40269,8 +40350,10 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
+             const bool split = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && M <= 4096 && ksplit > 1;
+             const size_t gx = (size_t)CEIL_DIV(M / 2, 64) * 64;
+             if (split) {
+-                backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
+-                cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
++                ggml_cl_buffer & pbuf = backend_ctx->splitk_defer == 2 ? backend_ctx->prealloc_splitk_partial2
++                                                                       : backend_ctx->prealloc_splitk_partial;
++                pbuf.allocate(context, (size_t)ksplit * M * sizeof(float));
++                cl_mem partial = pbuf.buffer;
+                 cl_kernel ks = backend_ctx->kernel_gemv_noshuffle_q4_0_f32_splitk_bin;
+                 CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem), &extra0_q4_0->q_img));
+                 CL_CHECK(clSetKernelArg(ks, 1, sizeof(cl_mem), &extra0_q4_0->d));
+@@ -40282,6 +40365,9 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
+                 size_t gsk[3] = { gx, (size_t)(4 * ksplit), 1 };
+                 backend_ctx->enqueue_ndrange_kernel(ks, 3, gsk, lsk, dst);
+ 
++                if (backend_ctx->splitk_defer) {
++                    backend_ctx->splitk_deferred_ksplit = ksplit;
++                } else {
+                 const cl_int ks_arg = ksplit;
+                 cl_kernel kr = backend_ctx->kernel_gemv_splitk_reduce_f32;
+                 CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
+@@ -40292,6 +40378,7 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
+                 size_t lr[3] = { 64, 1, 1 };
+                 size_t gr[3] = { (size_t)CEIL_DIV(M, 64) * 64, 1, 1 };
+                 backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
++                }
+             } else {
+                 const int      one = 1;
+                 const cl_ulong zero = 0;
+@@ -40740,9 +40827,10 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_t
+             const int    ksplit = ks_env > 0 ? ks_env : ksplit_def;
+             const size_t gx     = (size_t)CEIL_DIV(ne01/2, 64) * 64;
+ 
+-            backend_ctx->prealloc_splitk_partial.allocate(
+-                backend_ctx->context, (size_t)ksplit * ne01 * sizeof(float));
+-            cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
++            ggml_cl_buffer & pbuf = backend_ctx->splitk_defer == 2 ? backend_ctx->prealloc_splitk_partial2
++                                                                   : backend_ctx->prealloc_splitk_partial;
++            pbuf.allocate(backend_ctx->context, (size_t)ksplit * ne01 * sizeof(float));
++            cl_mem partial = pbuf.buffer;
+ 
+             cl_kernel ks = backend_ctx->kernel_gemv_noshuffle_q4_0_f32_splitk;
+             CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem), &q_img));
+@@ -40755,6 +40843,14 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_t
+             size_t gsk[3] = {gx, (size_t)(nsg * ksplit), 1};
+             backend_ctx->enqueue_ndrange_kernel(ks, 3, gsk, lsk, dst);
+ 
++            if (backend_ctx->splitk_defer) {
++                backend_ctx->splitk_deferred_ksplit = ksplit;
++                CL_CHECK(clReleaseMemObject(q_img));
++                CL_CHECK(clReleaseMemObject(b_sub_buf));
++                CL_CHECK(clReleaseMemObject(b_img));
++                return;
++            }
++
+             cl_kernel kr = backend_ctx->kernel_gemv_splitk_reduce_f32;
+             CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
+             CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_noshuffle_q4_k_f32.cl b/ggml/src/ggml-opencl/kernels/gemv_noshuffle_q4_k_f32.cl
+index a1450764e..cc9da5cff 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_noshuffle_q4_k_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_noshuffle_q4_k_f32.cl
+@@ -855,6 +855,28 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_splitk(
+ }
+ 
+ // Sum the per-slice partials [ksplit * M] into dst[M]; applies the dst byte offset.
++// Split-K reduce of a gate and an up GEMV + swiglu in one pass (same sum order and
++// silu formula as kernel_gemv_splitk_reduce_f32 x2 + kernel_swiglu: byte-identical).
++kernel void kernel_gemv_splitk_reduce_swiglu_f32(
++        global float * pg,
++        global float * pu,
++        global float * dst,
++        ulong offsetd,
++        int   ne01,
++        int   ksplit)
++{
++    uint r = get_global_id(0);
++    if (r >= (uint)ne01) return;
++    float g = 0.0f, u = 0.0f;
++    for (uint s = 0; s < (uint)ksplit; ++s) {
++        g += pg[s * (uint)ne01 + r];
++        u += pu[s * (uint)ne01 + r];
++    }
++    dst = (global float*)((global char*)dst + offsetd);
++    const float silu = g / (1.0f + exp(-g));
++    dst[r] = silu*u;
++}
++
+ kernel void kernel_gemv_splitk_reduce_f32(
+         global float * partial,
+         global float * dst,
+-- 
+2.55.0.windows.5
+

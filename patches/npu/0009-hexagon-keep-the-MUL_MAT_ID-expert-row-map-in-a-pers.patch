@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:30:08 -0500
+Subject: [PATCH 09/22] hexagon: keep the MUL_MAT_ID expert row map in a
+ persistent buffer
+
+With a 512-token batch one expert can take most tokens, so the strided row map
+(n_expert x max_rows) overflowed the 512 KB DDR scratch and was memalign'ed, first
+touched and freed on every MoE matmul: 0.6-1.0 ms of setup per op. Prefill pp512
+715 -> 986 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 17b16669..6be67da4 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -7099,6 +7099,7 @@ static int htp_mmid_prepare_mapping(
+     }
+ 
+     const int32_t * ids_data = (const int32_t *) ids_buf;
++    hex_l2fetch_block(ids_buf, ids_bytes);
+ 
+     void *     map_alloc         = NULL;
+     uint8_t  * mapping_buf       = spad_base;
+@@ -7129,17 +7130,30 @@ static int htp_mmid_prepare_mapping(
+         const size_t total_map_size = matrix_row_counts_size + matrix_row_map_size;
+ 
+         if (total_map_size > spad_avail) {
++            // grow-only buffer kept across ops: a fresh large memalign/free per op (and first-touching its pages)
++            // cost hundreds of us per prefill MUL_MAT_ID when one expert takes most tokens
++            static uint8_t * big_map      = NULL;
++            static size_t    big_map_size = 0;
+             free(map_alloc);
+-            map_alloc = memalign(128, total_map_size);
+-            if (!map_alloc) {
+-                free(ids_alloc);
+-                return HTP_STATUS_INTERNAL_ERR;
++            map_alloc = NULL;
++            if (big_map_size < total_map_size) {
++                free(big_map);
++                big_map_size = hex_round_up(total_map_size + total_map_size / 2, 4096);
++                big_map      = memalign(128, big_map_size);
++                if (!big_map) {
++                    big_map_size = 0;
++                    free(ids_alloc);
++                    return HTP_STATUS_INTERNAL_ERR;
++                }
+             }
+-            mapping_buf = (uint8_t *) map_alloc;
++            mapping_buf = big_map;
+         }
+ 
+         matrix_row_counts = (uint32_t *) mapping_buf;
+         matrix_rows       = (struct mmid_row_mapping *) (mapping_buf + matrix_row_counts_size);
++        // the scatter below writes ~n_ids*n_tok entries spread over the whole map: touch it with vector stores first
++        // so the scalar stores hit L2 instead of each paying a DDR miss
++        hvx_splat_u(matrix_rows, Q6_V_vzero(), n_as * mapping_stride * 2, sizeof(uint32_t));
+ 
+         hvx_splat_u(matrix_row_counts, Q6_V_vzero(), n_as, sizeof(uint32_t));
+         scan_expert_ids(ids_data, ids->ne[1], n_ids, n_as, matrix_row_counts, matrix_rows, mapping_stride);
+-- 
+2.55.0.windows.5
+

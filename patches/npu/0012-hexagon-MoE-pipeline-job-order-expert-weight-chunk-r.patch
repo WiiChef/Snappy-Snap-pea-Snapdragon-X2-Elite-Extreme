@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:39:32 -0500
+Subject: [PATCH 12/22] hexagon: MoE pipeline job order (expert, weight, chunk,
+ rows): rescale once per weight chunk
+
+Hot experts spanning several row chunks reuse the rescaled int8 weights; only the activation gather
+repeats. pp ub512/1024/2048: 1277/1518/1624 -> 1326/1517/1641 t/s. KLD bit-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 81 ++++++++++++++------------
+ 1 file changed, 45 insertions(+), 36 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 81a60a5c..d41a442f 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -6346,21 +6346,18 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+         const uint32_t h_ = hmx_ceil_div(nn_, 32) * n_weight_tiles; \
+         dma_proxy_push(ctx->dma_proxy, dma_make_data(vtcm_w[(b_)], weights0[(p_)] + (dma_addr_t) (a_) * w_nb2 + nc_ * weight_stride), \
+                        aligned_tile_size, tile_size, tile_size, h_); } while (0)
+-#define MMID_PIPE_NEXT(a_, r_, p_, i_) do { \
++#define MMID_NEXT_ACTIVE(a_) do { \
++        int na_ = -1; \
++        for (int aa_ = (a_) + 1; aa_ < n_as; ++aa_) { if (row_counts[aa_] != 0) { na_ = aa_; break; } } \
++        (a_) = na_; } while (0)
++#define MMID_CHUNK_NEXT(a_, p_, i_) do { \
+         if (++(i_) == n_chunk_cnt) { \
+             (i_) = 0; \
+-            if (++(p_) == (int) n_weights) { \
+-                (p_) = 0; \
+-                if ((uint32_t) ((r_) + 1) * m_chunk < row_counts[(a_)]) { \
+-                    ++(r_); \
+-                } else { \
+-                    (r_) = 0; \
+-                    int na_ = -1; \
+-                    for (int aa_ = (a_) + 1; aa_ < n_as; ++aa_) { if (row_counts[aa_] != 0) { na_ = aa_; break; } } \
+-                    (a_) = na_; \
+-                } \
+-            } \
++            if (++(p_) == (int) n_weights) { (p_) = 0; MMID_NEXT_ACTIVE(a_); } \
+         } } while (0)
++#define MMID_JOB_NEXT(a_, p_, i_, r_) do { \
++        if ((uint32_t) ((r_) + 1) * m_chunk < row_counts[(a_)]) { ++(r_); } \
++        else { (r_) = 0; MMID_CHUNK_NEXT(a_, p_, i_); } } while (0)
+ #define MMID_PIPE_DRAIN() do { \
+         for (uint32_t s_ = 0; s_ < pend[0] + pend[1]; ++s_) { dma_queue_pop(oq); } \
+         pend[0] = pend[1] = 0; } while (0)
+@@ -6384,34 +6381,40 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+                                  hmx_ceil_div(MMID_ROWS(a_, r_), 64u), hmx_ceil_div(nn_, HTP_MM_HMX_TILE_N_COLS), n_k_tiles, n_groups); \
+         hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_w8a8_worker_fn, &task)); } while (0)
+ 
+-    // job j: (ja, jr, jp, ji); weight buffer / scratch = j & 1; act set = e (flips per (expert,row-chunk))
+-    int ja = first_a, jr = 0, jp = 0, ji = 0;
+-    uint32_t jb = 0, e = 0;
+-    MMID_PIPE_PUSH(ja, jp, ji, 0);
++    // job j: (ja, jp, ji, jr). Weight chunk index w = (ja, jp, ji) sequence number: raw buffer and
++    // scratch = w & 1. Act set e flips whenever (ja, jr) changes.
++    int ja = first_a, jp = 0, ji = 0, jr = 0;
++    uint32_t w = 0, e = 0, n_pushed = 1;
++    int ca = first_a, cp = 0, ci = 0;   // newest chunk pushed to the DMA proxy
++    void * raw_cur = NULL;
++    MMID_PIPE_PUSH(ca, cp, ci, 0u);
++#define MMID_POP_AND_PREFETCH() do { \
++        raw_cur = (void *) dma_proxy_pop(ctx->dma_proxy).dst; \
++        MMID_CHUNK_NEXT(ca, cp, ci); \
++        if (ca >= 0) { MMID_PIPE_PUSH(ca, cp, ci, n_pushed & 1u); ++n_pushed; } } while (0)
+     if (ovl) {
+         MMID_PIPE_GATHER(ja, jr, e);
+-        void * raw0 = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
+-        int na = ja, nr = jr, np = jp, ni = ji;
+-        MMID_PIPE_NEXT(na, nr, np, ni);
+-        if (na >= 0) { MMID_PIPE_PUSH(na, np, ni, 1u); }
+-        MMID_PIPE_RESCALE(ji, 0u, raw0);
++        MMID_POP_AND_PREFETCH();
++        MMID_PIPE_RESCALE(ji, 0u, raw_cur);
+         MMID_PIPE_HMX(ja, jr, ji, 0u, e);
+     }
+-    int prev_a = ovl ? ja : -1, prev_r = ovl ? jr : -1;
++    int prev_a = -1, prev_r = -1;
++    bool need_pop = !ovl;
+     while (ja >= 0) {
+-        int na = ja, nr = jr, np = jp, ni = ji;
+-        MMID_PIPE_NEXT(na, nr, np, ni);
++        int na = ja, np = jp, ni = ji, nr = jr;
++        MMID_JOB_NEXT(na, np, ni, nr);
++        const bool     nchunk = (na >= 0) && (na != ja || np != jp || ni != ji);
++        const uint32_t nw     = w + (nchunk ? 1u : 0u);
+         const uint32_t n_rows = MMID_ROWS(ja, jr);
+         uint32_t ne = e;
+ 
+         if (ovl) {
+             if (na >= 0) {
+                 // rescale first: gives the previous output scatter time to land before the gather drains it
+-                void * raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
+-                int na2 = na, nr2 = nr, np2 = np, ni2 = ni;
+-                MMID_PIPE_NEXT(na2, nr2, np2, ni2);
+-                if (na2 >= 0) { MMID_PIPE_PUSH(na2, np2, ni2, jb); }
+-                MMID_PIPE_RESCALE(ni, jb ^ 1u, raw);
++                if (nchunk) {
++                    MMID_POP_AND_PREFETCH();
++                    MMID_PIPE_RESCALE(ni, nw & 1u, raw_cur);
++                }
+                 if (na != ja || nr != jr) {
+                     ne = e ^ 1u;
+                     MMID_PIPE_GATHER(na, nr, ne);
+@@ -6419,21 +6422,24 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+             }
+             hmx_queue_pop(ctx->hmx_queue);
+         } else {
++            // non-overlap: the gather's f32 staging aliases scratch, so rescale every job (raw stays resident)
+             if (ja != prev_a || jr != prev_r) {
+                 MMID_PIPE_GATHER(ja, jr, 0u);
+                 prev_a = ja;
+                 prev_r = jr;
+             }
+-            void * raw = (void *) dma_proxy_pop(ctx->dma_proxy).dst;
+-            if (na >= 0) { MMID_PIPE_PUSH(na, np, ni, jb ^ 1u); }
+-            MMID_PIPE_RESCALE(ji, 0u, raw);
++            if (need_pop) {
++                MMID_POP_AND_PREFETCH();
++            }
++            MMID_PIPE_RESCALE(ji, 0u, raw_cur);
+             MMID_PIPE_HMX(ja, jr, ji, 0u, 0u);
+             hmx_queue_pop(ctx->hmx_queue);
++            need_pop = nchunk;
+         }
+ 
+         const size_t nc     = (size_t) ji * n_chunk_n_cols;
+         const size_t n_cols = hex_smin((size_t) n - nc, n_chunk_n_cols);
+-        const uint32_t sb   = ovl ? jb : 0u;
++        const uint32_t sb   = ovl ? (w & 1u) : 0u;
+         const float * wt_scales = (const float *) ((const uint8_t *) vtcm_scr[sb] + L.weight_scales_offset);
+         if (async_out) {
+             for (uint32_t s = 0; s < pend[ro]; ++s) {
+@@ -6447,7 +6453,7 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+             (int) n_groups, res_out_stride_elems, 0, (int) n_cols,
+             dst_elem_size, sizeof(float));
+         if (ovl && na >= 0) {
+-            MMID_PIPE_HMX(na, nr, ni, jb ^ 1u, ne);
++            MMID_PIPE_HMX(na, nr, ni, nw & 1u, ne);
+         }
+         const uint32_t row0 = (uint32_t) jr * m_chunk;
+         if (async_out) {
+@@ -6464,11 +6470,14 @@ static __attribute__((noinline)) int hmx_mm_id_int_pipe(
+                 matrix_rows, (uint32_t) ja, (uint32_t) mapping_stride, dst_nb1, dst_nb2);
+         }
+ 
+-        ja = na; jr = nr; jp = np; ji = ni; jb ^= 1u; e = ne;
++        ja = na; jp = np; ji = ni; jr = nr; w = nw; e = ne;
+     }
++#undef MMID_POP_AND_PREFETCH
++#undef MMID_NEXT_ACTIVE
++#undef MMID_CHUNK_NEXT
++#undef MMID_JOB_NEXT
+ #undef MMID_ROWS
+ #undef MMID_PIPE_PUSH
+-#undef MMID_PIPE_NEXT
+ #undef MMID_PIPE_DRAIN
+ #undef MMID_PIPE_GATHER
+ #undef MMID_PIPE_RESCALE
+-- 
+2.55.0.windows.5
+

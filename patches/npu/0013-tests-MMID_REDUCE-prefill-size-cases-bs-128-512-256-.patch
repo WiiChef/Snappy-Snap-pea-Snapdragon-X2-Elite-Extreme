@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:16:49 -0500
+Subject: [PATCH 13/22] tests: MMID_REDUCE prefill-size cases (bs 128/512, 256
+ and 16 experts)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/test-backend-ops.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1a5ab416..9dabe7c1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14190,6 +14190,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_mmid_reduce(GGML_TYPE_Q4_0, 256, 8, 2048, bs, k));
+         }
+     }
++    // prefill sizes: HMX path, MUL folded into MUL_MAT_ID (rowscale); 16 experts -> hot experts span row chunks
++    for (int bs : {128, 512}) {
++        test_cases.emplace_back(new test_mmid_reduce(GGML_TYPE_Q4_0, 256, 8, 2048, bs, 512));
++        test_cases.emplace_back(new test_mmid_reduce(GGML_TYPE_Q4_0, 16, 8, 2048, bs, 512));
++    }
+     // n_used == n_mats, so every expert can be skipped
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
+-- 
+2.55.0.windows.5
+

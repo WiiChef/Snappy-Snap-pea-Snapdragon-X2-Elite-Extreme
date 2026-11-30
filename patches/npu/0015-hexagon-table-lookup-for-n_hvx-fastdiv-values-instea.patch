@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:59:33 -0500
+Subject: [PATCH 15/22] hexagon: table lookup for n_hvx fastdiv values instead
+ of 64-bit divide per op
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/htp-ctx.h | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index b514f633..d6180c18 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -131,6 +131,9 @@ static inline bool htp_ops_context_set_n_hvx_div(
+     return true;
+ }
+ 
++// fastdiv values for 1..16 (index 0 unused): avoids a 64-bit software divide per op
++static const struct fastdiv_values htp_n_hvx_fastdiv_tab[17] = { {0u, 0u}, {1u, 0u}, {1u, 1u}, {1431655766u, 2u}, {1u, 2u}, {2576980378u, 3u}, {1431655766u, 3u}, {613566757u, 3u}, {1u, 3u}, {3340530120u, 4u}, {2576980378u, 4u}, {1952257862u, 4u}, {1431655766u, 4u}, {991146300u, 4u}, {613566757u, 4u}, {286331154u, 4u}, {1u, 4u} };
++
+ static inline bool htp_ops_context_set_n_hvx(struct htp_ops_context * octx, uint32_t n_hvx) {
+     if (n_hvx == 0 || n_hvx > octx->ctx->n_hvx) {
+         return false;
+@@ -141,7 +144,7 @@ static inline bool htp_ops_context_set_n_hvx(struct htp_ops_context * octx, uint
+ 
+     const struct fastdiv_values n_hvx_div = n_hvx == octx->ctx->n_hvx
+         ? octx->ctx->n_hvx_div
+-        : init_fastdiv_values(n_hvx);
++        : (n_hvx <= 16 ? htp_n_hvx_fastdiv_tab[n_hvx] : init_fastdiv_values(n_hvx));
+     return htp_ops_context_set_n_hvx_div(octx, n_hvx, n_hvx_div);
+ }
+ 
+-- 
+2.55.0.windows.5
+
