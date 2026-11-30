@@ -48,13 +48,13 @@ Two newer lines of work, each with its own patch series and write-up. Both use *
 |---|---|---|---|
 | **NPU** (Hexagon v81, upstream llama.cpp) decode | 41.8 tok/s | **59.3 tok/s** | [NPU.md](NPU.md) |
 | **NPU** prefill pp2048 @ ub 512 / 1024 / 2048 | 986 / 1239 / 975 | **1384 / 1685 / 1867** | [NPU.md](NPU.md) |
-| **NPU** decode, Qwen3.8-Flash-Next IQ1_M | 6.9 tok/s | **19.5 tok/s** (GPU 13.96) | [NPU.md](NPU.md) |
+| **NPU** decode, Qwen3.8-Flash-Next IQ1_M | 6.9 tok/s | **21.3 tok/s** (GPU 13.96) | [NPU.md](NPU.md) |
 | **GPU** (Qualcomm fork @ 8d032b7b6) decode | 44.1 tok/s | **51.7 tok/s** | [GPU-QC-LATEST.md](GPU-QC-LATEST.md) |
 | **GPU**, Flash-Next IQ1_M decode | 8.45 tok/s (experts fall back to CPU) | **13.96 tok/s** (Mac mini: 13.9) | [GPU-QC-LATEST.md](GPU-QC-LATEST.md) |
 
 - With these patches the NPU beats the GPU on Q4_0, for both decode and prefill. Accuracy is checked by KLD against the CPU backend.
 - Running the GPU and the NPU as two separate processes gives **~105 tok/s in aggregate**. Splitting one model across both is slower than the GPU alone.
-- The patches are in [patches/npu/](patches/npu/), 23 of them on upstream 918fe468, and [patches/gpu-qc-latest/](patches/gpu-qc-latest/), 11 of them. Build and profiling scripts are in [scripts/npu/](scripts/npu/) and [scripts/gpu-qc-latest/](scripts/gpu-qc-latest/).
+- The patches are in [patches/npu/](patches/npu/), 24 of them on upstream 918fe468, and [patches/gpu-qc-latest/](patches/gpu-qc-latest/), 11 of them. Build and profiling scripts are in [scripts/npu/](scripts/npu/) and [scripts/gpu-qc-latest/](scripts/gpu-qc-latest/).
 
 ## Model and config
 
