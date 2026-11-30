@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 06:20:04 -0500
+Subject: [PATCH 03/22] hexagon: fuse MoE router chain (softmax, argsort,
+ get_rows, sum_rows, clamp, div) into one op
+
+Decode Qwen3.6-35B-A3B Q4_0: 53.9 -> 55.2 tok/s. Same softmax and bitonic
+sort kernels as the unfused path, so expert selection is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp    | 108 +++++++++++++++++
+ ggml/src/ggml-hexagon/htp-fusion.h      |   1 +
+ ggml/src/ggml-hexagon/htp/argsort-ops.c | 153 ++++++++++++++++++++++++
+ ggml/src/ggml-hexagon/htp/softmax-ops.c |  16 +++
+ ggml/src/ggml-hexagon/htp/softmax-ops.h |   5 +
+ 5 files changed, 283 insertions(+)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 35972964..d27b5fd9 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1287,6 +1287,111 @@ static void htp_fuse_mul_mat_nx_glu(const struct ggml_hexagon_session * sess, st
+     }
+ }
+ 
++// MoE router chain: SOFT_MAX -> ARGSORT -> GET_ROWS -> SUM_ROWS -> CLAMP -> DIV (adjacent) fused into the
++// SOFTMAX op. Outputs: the full argsort indices and the normalized top-k weights. Only for few rows.
++static bool htp_view_off0(const ggml_tensor * in, const ggml_tensor * target) {
++    size_t off = 0;
++    for (const ggml_tensor * t = in; t != nullptr; t = t->view_src) {
++        if (t == target) return off == 0;
++        off += t->view_offs;
++    }
++    return false;
++}
++
++static void htp_fuse_moe_route(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
++    for (size_t i = 0; i + 5 < nodes.size(); ++i) {
++        htp_opnode & s = nodes[i];
++        const htp_opnode & a = nodes[i + 1];
++        const htp_opnode & g = nodes[i + 2];
++        const htp_opnode & r = nodes[i + 3];
++        const htp_opnode & c = nodes[i + 4];
++        const htp_opnode & d = nodes[i + 5];
++        if (s.opcode != HTP_OP_SOFTMAX || a.opcode != HTP_OP_ARGSORT || g.opcode != HTP_OP_GET_ROWS ||
++            r.opcode != HTP_OP_SUM_ROWS || c.opcode != HTP_OP_CLAMP || d.opcode != HTP_OP_DIV) {
++            continue;
++        }
++        bool plain = true;
++        for (size_t j = i; j <= i + 5; ++j) {
++            if (!nodes[j].fused.empty() || nodes[j].outputs.size() != 1 || !nodes[j].node) plain = false;
++        }
++        if (!plain) continue;
++
++        const ggml_tensor * sm = s.node;
++        if (sm->op != GGML_OP_SOFT_MAX || sm->src[1] || sm->src[2]) continue;
++        float max_bias = 0.0f;
++        memcpy(&max_bias, &sm->op_params[1], sizeof(float));
++        if (max_bias != 0.0f) continue;
++
++        const ggml_tensor * logits = sm->src[0];
++        const ggml_tensor * probs  = sm;
++        const int64_t n_exp = probs->ne[0];
++        const int64_t nrows = ggml_nrows(probs);
++        if (n_exp != 32 && n_exp != 64 && n_exp != 128 && n_exp != 256) continue;
++        if (nrows > 64 || probs->ne[2] != 1 || probs->ne[3] != 1) continue;
++        if (!ggml_is_contiguous(logits) || !ggml_is_contiguous(probs)) continue;
++        const ggml_type T = probs->type;
++        if (T != GGML_TYPE_F16 && T != GGML_TYPE_F32) continue;
++
++        const ggml_tensor * as = a.node;
++        if (as->op != GGML_OP_ARGSORT || as->src[0] != probs || ggml_get_op_params_i32(as, 0) != GGML_SORT_ORDER_DESC) continue;
++        if (as->type != GGML_TYPE_I32 || !ggml_is_contiguous(as) || !ggml_are_same_shape(as, probs)) continue;
++
++        const ggml_tensor * gr = g.node;
++        if (gr->op != GGML_OP_GET_ROWS || !htp_view_off0(gr->src[0], probs) || gr->type != T || !ggml_is_contiguous(gr)) continue;
++        const ggml_tensor * topk = gr->src[1];
++        const int64_t k = topk->ne[0];
++        if (!htp_view_off0(topk, as) || k < 1 || k > 32 || k > n_exp || topk->ne[1] != nrows || topk->nb[1] != as->nb[1] ||
++            gr->src[0]->ne[0] != 1 || gr->src[0]->ne[1] != n_exp || gr->ne[0] != 1 || gr->ne[1] != k || gr->ne[2] != nrows) continue;
++
++        const ggml_tensor * sr = r.node;
++        if (sr->op != GGML_OP_SUM_ROWS || !htp_view_off0(sr->src[0], gr) || sr->src[0]->ne[0] != k || sr->type != T ||
++            !ggml_is_contiguous(sr->src[0]) || ggml_nelements(sr) != nrows) continue;
++
++        const ggml_tensor * cl = c.node;
++        if (cl->op != GGML_OP_CLAMP || cl->src[0] != sr || cl->type != T) continue;
++        float cmin = 0.0f, cmax = 0.0f;
++        memcpy(&cmin, &cl->op_params[0], sizeof(float));
++        memcpy(&cmax, &cl->op_params[1], sizeof(float));
++
++        const ggml_tensor * dv = d.node;
++        if (dv->op != GGML_OP_DIV || !htp_view_off0(dv->src[0], gr) || dv->src[1] != cl || dv->src[0]->ne[0] != k ||
++            !ggml_is_contiguous(dv->src[0]) || !ggml_is_contiguous(dv) || ggml_nelements(dv) != k * nrows ||
++            (dv->type != GGML_TYPE_F16 && dv->type != GGML_TYPE_F32)) continue;
++
++        // intermediates must not be read anywhere else
++        const ggml_tensor * inter[4] = { probs, gr, sr, cl };
++        bool safe = true;
++        for (const ggml_tensor * t : inter) {
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) safe = false;
++        }
++        for (size_t kk = 0; kk < nodes.size() && safe; ++kk) {
++            if (kk >= i && kk <= i + 5) continue;
++            for (const ggml_tensor * in : nodes[kk].inputs) {
++                for (const ggml_tensor * t : inter) {
++                    if (htp_tensor_is_view_of(in, t)) { safe = false; break; }
++                }
++                if (!safe) break;
++            }
++        }
++        if (!safe) continue;
++
++        htp_opnode cand = s;
++        auto * kp = cand.kparams<htp_softmax_kernel_params>();
++        if (kp->kernel_type != HTP_SOFTMAX_KERNEL_NOMASK && kp->kernel_type != HTP_SOFTMAX_KERNEL_SRC16_NOMASK) continue;
++        kp->moe_k         = (uint32_t) k;
++        kp->moe_clamp_min = cmin;
++        kp->moe_clamp_max = cmax;
++        kp->n_hvx         = (uint32_t) std::min<int64_t>(nrows, htp_session_n_hvx(sess));
++        kp->vtcm_size     = kp->n_hvx * 6 * 1024;
++        cand.outputs = { as, dv };
++        for (size_t j = i + 1; j <= i + 5; ++j) {
++            cand.fused.push_back(nodes[j].node);
++        }
++        nodes[i] = std::move(cand);
++        nodes.erase(nodes.begin() + (ptrdiff_t) (i + 1), nodes.begin() + (ptrdiff_t) (i + 6));
++    }
++}
++
+ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
+     GGML_UNUSED(graph);
+ 
+@@ -1299,4 +1404,7 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
+     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
+         htp_fuse_concat_ssm_conv(sess, nodes);
+     }
++    if (htp_fusion_enabled(HTP_FUSE_MOE_ROUTE)) {
++        htp_fuse_moe_route(sess, nodes);
++    }
+ }
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index 6a2b3919..f9420b33 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -21,6 +21,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_GDN_STATE        = (1 << 15), // 32768
+     HTP_FUSE_CONCAT_SSM_CONV  = (1 << 16), // 65536
+     HTP_FUSE_MUL_MAT_NX_GLU   = (1 << 17), // 131072
++    HTP_FUSE_MOE_ROUTE        = (1 << 18), // 262144
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
+diff --git a/ggml/src/ggml-hexagon/htp/argsort-ops.c b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+index d8560e5a..c46794b8 100644
+--- a/ggml/src/ggml-hexagon/htp/argsort-ops.c
++++ b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+@@ -18,6 +18,7 @@
+ #include "htp-ops.h"
+ #include "htp-tensor.h"
+ #include "argsort-ops.h"
++#include "softmax-ops.h"
+ 
+ #ifndef MIN
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+@@ -1698,3 +1699,155 @@ int op_argsort(struct htp_ops_context * octx) {
+ int op_top_k(struct htp_ops_context * octx) {
+     return op_sort_common(octx, true);
+ }
++
++// ---------------------------------------------------------------------------------------------
++// Fused MoE router: probs = softmax(logits); ids = argsort_desc(probs); w = probs[ids[:k]];
++// w_norm = w / clamp(sum(w), min, max). Writes the full argsort row and the normalized weights.
++// Uses the same softmax and sort kernels as the unfused ops, so the routing is bit-identical.
++// ---------------------------------------------------------------------------------------------
++void htp_softmax_row_nomask(uint8_t * work, uint8_t * dst, const uint8_t * src, uint32_t ne00, float scale, int src_f16, int dst_f16);
++
++#define MOE_ROUTE_SLOT 1024u  // bytes per buffer (256 x f32)
++
++struct htp_moe_route_ctx {
++    struct htp_ops_context *                 octx;
++    const struct htp_softmax_kernel_params * kp;
++    uint8_t *                                vtcm;
++    uint32_t                                 nrows;
++    uint32_t                                 rows_per_hvx;
++};
++
++static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
++    (void) n;
++    const struct htp_moe_route_ctx * mc = (const struct htp_moe_route_ctx *) data;
++    const struct htp_ops_context * octx = mc->octx;
++    const struct htp_softmax_kernel_params * kp = mc->kp;
++
++    const struct htp_tensor * src0  = octx->src[0];
++    const struct htp_tensor * d_ids = octx->dsts[0];
++    const struct htp_tensor * d_w   = octx->dsts[1];
++
++    const uint32_t r0 = ith * mc->rows_per_hvx;
++    const uint32_t r1 = MIN(r0 + mc->rows_per_hvx, mc->nrows);
++    if (r0 >= r1) {
++        return;
++    }
++
++    const uint32_t ne00   = src0->ne[0];
++    const uint32_t k      = kp->moe_k;
++    const int      s_f16  = kp->src0_f16;
++    const int      p_f16  = kp->dst_f16;
++    const int      w_f16  = (d_w->type == HTP_TYPE_F16);
++    const uint32_t s_row  = ne00 * (s_f16 ? 2 : 4);
++    const uint32_t p_row  = ne00 * (p_f16 ? 2 : 4);
++    const uint32_t w_row  = k * (w_f16 ? 2 : 4);
++
++    uint8_t * base  = mc->vtcm + (size_t) ith * 6 * MOE_ROUTE_SLOT;
++    uint8_t * in    = base + 0 * MOE_ROUTE_SLOT;
++    uint8_t * work  = base + 1 * MOE_ROUTE_SLOT;
++    uint8_t * probs = base + 2 * MOE_ROUTE_SLOT;
++    uint8_t * vals  = base + 3 * MOE_ROUTE_SLOT;
++    uint8_t * idx   = base + 4 * MOE_ROUTE_SLOT;
++    uint8_t * wout  = base + 5 * MOE_ROUTE_SLOT;
++
++    dma_queue * dma_q = th->dma_q;
++    struct htp_thread_trace * tr = th->trace;
++
++    const HVX_Vector nan_inf_mask = Q6_V_vsplat_R(0x7f800000);
++
++    for (uint32_t r = r0; r < r1; r++) {
++        dma_queue_push(dma_q, dma_make_data(in, src0->data + (size_t) r * src0->nb[1]), s_row, s_row, s_row, 1);
++        dma_queue_pop(dma_q);
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
++
++        htp_softmax_row_nomask(work, probs, in, ne00, kp->scale, s_f16, p_f16);
++
++        // argsort (descending) on a copy of the rounded probabilities, same path as op_argsort
++        {
++            const HVX_Vector * restrict vs = (const HVX_Vector *) probs;
++            HVX_Vector * restrict       vd = (HVX_Vector *) vals;
++            for (uint32_t i = 0; i < (p_row + 127) / 128; i++) {
++                vd[i] = vs[i];
++            }
++        }
++        if (p_f16) {
++            sort_unpack_f16_to_f32_inplace((float *) vals, ne00);
++        }
++        switch (ne00) {
++            case 32:  sort32_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
++            case 64:  sort64_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
++            case 128: sort128_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
++            default:  sort256_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
++        }
++
++        // gather top-k, sum (rounded to the intermediate type), clamp, divide
++        const int32_t * ids = (const int32_t *) idx;
++        float w[32];
++        float sum = 0.0f;
++        for (uint32_t j = 0; j < k; j++) {
++            w[j] = p_f16 ? (float) ((const __fp16 *) probs)[ids[j]] : ((const float *) probs)[ids[j]];
++            sum += w[j];
++        }
++        if (p_f16) {
++            sum = fminf(fmaxf(sum, -65504.0f), 65504.0f);
++            sum = (float) (__fp16) sum;
++        }
++        float c = fminf(fmaxf(sum, kp->moe_clamp_min), kp->moe_clamp_max);
++        if (p_f16) {
++            c = (float) (__fp16) c;
++        }
++
++        float * wv = (float *) work;  // work is free again
++        for (uint32_t j = 0; j < 32; j++) {
++            wv[j] = (j < k) ? w[j] : 0.0f;
++        }
++        HVX_Vector q = hvx_vec_mul_f32_f32(*(HVX_Vector *) wv, hvx_vec_inverse_f32_guard(hvx_vec_splat_f32(c), nan_inf_mask));
++        if (w_f16) {
++            const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
++            const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
++            const HVX_Vector inf     = hvx_vec_splat_f32(INFINITY);
++            const HVX_VectorPred finite = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(q));
++            const HVX_VectorPred high   = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(q, max_f16));
++            const HVX_VectorPred low    = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, q));
++            q = Q6_V_vmux_QVV(high, max_f16, q);
++            q = Q6_V_vmux_QVV(low,  min_f16, q);
++            *(HVX_Vector *) wout = hvx_vec_f32_to_f16(q, Q6_V_vzero());
++        } else {
++            *(HVX_Vector *) wout = q;
++        }
++
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
++
++        dma_queue_push(dma_q, dma_make_data(d_ids->data + (size_t) r * d_ids->nb[1], idx), ne00 * 4, ne00 * 4, ne00 * 4, 1);
++        dma_queue_push(dma_q, dma_make_data(d_w->data + (size_t) r * d_w->nb[1], wout), w_row, w_row, w_row, 1);
++        dma_queue_flush(dma_q);
++    }
++}
++
++int op_moe_route(struct htp_ops_context * octx) {
++    const struct htp_softmax_kernel_params * kp = (const struct htp_softmax_kernel_params *) octx->kernel_params;
++    const struct htp_tensor * src0 = octx->src[0];
++
++    if (!octx->dsts[0] || !octx->dsts[1] || kp->moe_k > 32 || src0->ne[0] > 256) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (!htp_ops_context_set_n_hvx(octx, kp->n_hvx)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint32_t nrows = src0->ne[1] * src0->ne[2] * src0->ne[3];
++    const uint32_t n_hvx = octx->n_hvx;
++    if (octx->ctx->vtcm_size < (size_t) n_hvx * 6 * MOE_ROUTE_SLOT) {
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++
++    struct htp_moe_route_ctx mc = {
++        .octx         = octx,
++        .kp           = kp,
++        .vtcm         = (uint8_t *) octx->ctx->vtcm_base,
++        .nrows        = nrows,
++        .rows_per_hvx = (nrows + n_hvx - 1) / n_hvx,
++    };
++    work_queue_run(octx->ctx->hvx_queue, htp_moe_route_job, &mc, n_hvx);
++    return HTP_STATUS_OK;
++}
+diff --git a/ggml/src/ggml-hexagon/htp/softmax-ops.c b/ggml/src/ggml-hexagon/htp/softmax-ops.c
+index 44293de0..1e9c0c3a 100644
+--- a/ggml/src/ggml-hexagon/htp/softmax-ops.c
++++ b/ggml/src/ggml-hexagon/htp/softmax-ops.c
+@@ -845,7 +845,23 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
+     return HTP_STATUS_OK;
+ }
+ 
++// Single-row softmax without mask/sink, shared with the fused MoE router (argsort-ops.c).
++void htp_softmax_row_nomask(uint8_t * work, uint8_t * dst, const uint8_t * src, uint32_t ne00, float scale, int src_f16, int dst_f16) {
++    uint8_t * w = dst_f16 ? work : dst;
++    if (src_f16) {
++        hvx_fast_softmax_prep_src16_nomask(w, src, NULL, ne00, scale, 1.0f);
++    } else {
++        hvx_fast_softmax_prep_nomask(w, src, NULL, ne00, scale, 1.0f);
++    }
++    softmax_kernels[dst_f16 ? 1 : 0][0](w, dst, (int) ne00, NULL);
++}
++
++int op_moe_route(struct htp_ops_context * octx);
++
+ int op_softmax(struct htp_ops_context * octx) {
++    if (((const struct htp_softmax_kernel_params *) octx->kernel_params)->moe_k) {
++        return op_moe_route(octx);
++    }
+     if (octx->dst->type != HTP_TYPE_F32 && octx->dst->type != HTP_TYPE_F16) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/softmax-ops.h b/ggml/src/ggml-hexagon/htp/softmax-ops.h
+index 3ca9ff31..a8d2048c 100644
+--- a/ggml/src/ggml-hexagon/htp/softmax-ops.h
++++ b/ggml/src/ggml-hexagon/htp/softmax-ops.h
+@@ -41,6 +41,11 @@ struct htp_softmax_kernel_params {
+     struct fastdiv_values div_ne02;
+     struct fastdiv_values div_ne12;
+     struct fastdiv_values div_ne13;
++
++    // fused MoE router (SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV); moe_k == 0 means plain softmax
++    uint32_t moe_k;
++    float    moe_clamp_min;
++    float    moe_clamp_max;
+ };
+ 
+ #if defined(__cplusplus)
+-- 
+2.55.0.windows.5
+

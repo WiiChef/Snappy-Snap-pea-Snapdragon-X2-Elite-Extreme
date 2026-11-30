@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:07:20 -0500
+Subject: [PATCH 16/22] hexagon: matmul-nx decode issues the activation DMA
+ asynchronously
+
+The single act row was fetched with a blocking DMA before the worker
+threads started. Queue it instead and wait for it in the fused-quant sync
+point, after each thread has queued its first weight DMAs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 31 +++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index d41a442f..f0a86a18 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -248,6 +248,8 @@ struct htp_mm_context {
+     const uint8_t *   red_w;   // MoE reduce: routing weights copied into VTCM before any thread writes the output
+     uint32_t          fq_n;
+     atomic_uint       fq_done;
++    atomic_uint       fq_act_ready; // async act DMA (pushed on ctx->dma[0]) has landed
++    bool              fq_act_async;
+ 
+     // Fields for scattered mapping & HMX support in MUL_MAT_ID
+     const uint32_t * matrix_row_counts;
+@@ -457,6 +459,16 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+ static inline void mm_fq_sync(const htp_thread_t * th, unsigned int nth, unsigned int ith, struct htp_mm_context * mmctx, bool * pending) {
+     if (!*pending) return;
+     *pending = false;
++    if (mmctx->fq_act_async) {
++        if (ith == 0) {
++            dma_queue_pop(mmctx->octx->ctx->dma[0]);
++            atomic_store_explicit(&mmctx->fq_act_ready, 1, memory_order_release);
++        } else if (ith < mmctx->fq_n) {
++            while (!atomic_load_explicit(&mmctx->fq_act_ready, memory_order_acquire)) {
++                hex_pause();
++            }
++        }
++    }
+     if (ith < mmctx->fq_n) {
+         mmctx->fq_func(th, mmctx->fq_n, ith, mmctx);
+     }
+@@ -7773,7 +7785,24 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+ 
+     if (quant_task_func) {
+-        hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
++        const size_t act_row_bytes = (size_t) act->ne[0] * act_elem_size;
++        if (use_fq && mmctx->vtcm_act_raw_stride >= act_row_bytes) {
++            // single act row: queue its DMA and let the matmul task wait for it after the weight DMAs are queued
++            dma_queue_push(octx->ctx->dma[0], dma_make_data(mmctx->vtcm_act_raw, act->data),
++                           mmctx->vtcm_act_raw_stride, act->nb[1], act_row_bytes, 1);
++            if (mmctx->vtcm_act_raw_stride > act_row_bytes) {
++                const uint32_t pad_elems = (mmctx->vtcm_act_raw_stride - act_row_bytes) / act_elem_size;
++                if (act_elem_size == sizeof(float)) {
++                    hvx_splat_f32_u(mmctx->vtcm_act_raw + act_row_bytes, 0.0f, pad_elems);
++                } else {
++                    hvx_splat_f16_u(mmctx->vtcm_act_raw + act_row_bytes, (_Float16) 0.0f, pad_elems);
++                }
++            }
++            mmctx->fq_act_async = true;
++            atomic_store_explicit(&mmctx->fq_act_ready, 0, memory_order_relaxed);
++        } else {
++            hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
++        }
+         mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
+         mmctx->n_quant_tasks = n_quant_tasks;
+         if (use_fq) {
+-- 
+2.55.0.windows.5
+

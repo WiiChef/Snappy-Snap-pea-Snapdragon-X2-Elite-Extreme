@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 07:12:52 -0500
+Subject: [PATCH 06/22] hexagon: pipeline dense NX decode matmul across weights
+
+Decode 56.22 -> 56.90 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 81 ++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index c83934ca..fc16ca4f 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -467,6 +467,80 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+     const uint32_t n_prefetch = kparams->n_prefetch;
+     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
+ 
++    // Decode fast path: one weight-tile stream over (weight, column tile) with an n_prefetch-deep DMA ring that keeps
++    // running across weight boundaries; per-weight outputs stay in VTCM slots and are written back once at the end.
++    #define NXD_MAXW 8
++    if (act_nrows == 1 && n_weights <= NXD_MAXW && octx->ctx->mdev.count <= 1) {
++        dma_queue * dma_q = th->dma_q;
++        uint32_t ct0[NXD_MAXW], ct1[NXD_MAXW], r0[NXD_MAXW], r1[NXD_MAXW];
++        size_t   elem[NXD_MAXW], slot_off[NXD_MAXW + 1];
++        size_t   max_xfer = 0;
++        bool     ok = true;
++        const uint32_t tile_size         = kparams->tile_size;
++        const uint32_t aligned_tile_size = kparams->aligned_tile_size;
++        const bool w_packed = (octx->src[0] && octx->src[0]->type == HTP_TYPE_Q4_0) && mmctx->vec_dot_32x1_packed;
++        const uint32_t w_dst_stride = w_packed ? tile_size : aligned_tile_size;
++        __typeof__(mmctx->vec_dot_32x1) vec_dot = w_packed ? mmctx->vec_dot_32x1_packed : mmctx->vec_dot_32x1;
++        slot_off[0] = 0;
++        for (uint32_t p = 0; p < n_weights; ++p) {
++            const struct htp_tensor * src_w = octx->src[p];
++            const struct htp_tensor * dw    = octx->dsts[p];
++            if (!src_w || !dw || src_w->type != octx->src[0]->type) { ok = false; break; }
++            const uint32_t ne01 = src_w->ne[1];
++            uint32_t per = fastdiv(ne01 + nth - 1, &octx->n_hvx_div);
++            per = hex_round_up(per, 32);
++            r0[p]   = per * ith;
++            r1[p]   = MIN(r0[p] + per, ne01);
++            ct0[p]  = r0[p] / 32;
++            ct1[p]  = (r0[p] < r1[p]) ? (r1[p] + 31) / 32 : ct0[p];
++            elem[p] = (dw->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++            max_xfer = hex_smax(max_xfer, (size_t) (src_w->ne[0] / htp_tensor_get_tile_k(src_w->type)) * aligned_tile_size);
++            slot_off[p + 1] = slot_off[p] + hex_round_up((size_t) (ct1[p] - ct0[p]) * 32 * elem[p], 128);
++        }
++        if (ok && (size_t) n_prefetch * max_xfer <= mmctx->vtcm_src0_size_per_hvx &&
++            slot_off[n_weights] <= mmctx->vtcm_dst_size_per_hvx) {
++            uint32_t pp = 0, pct = 0, qp = 0, qct = 0;
++            #define NXD_SKIP(p, ct) do { while (p < n_weights && ct0[p] == ct1[p]) p++; if (p < n_weights) ct = ct0[p]; } while (0)
++            #define NXD_NEXT(p, ct) do { if (++ct < ct1[p]) break; p++; NXD_SKIP(p, ct); } while (0)
++            NXD_SKIP(pp, pct);
++            qp = pp; qct = pct;
++            #define NXD_PUSH(buf) do {                 const struct htp_tensor * sw = octx->src[pp];                 const uint32_t nk = sw->ne[0] / htp_tensor_get_tile_k(sw->type);                 dma_queue_push(dma_q, dma_make_data((buf), sw->data + (dma_addr_t) pct * nk * tile_size),                                w_dst_stride, tile_size, tile_size, nk);                 NXD_NEXT(pp, pct); } while (0)
++            for (uint32_t d = 0; d < n_prefetch && pp < n_weights; d++) {
++                NXD_PUSH(vtcm_weight_ptr + d * max_xfer);
++            }
++            while (qp < n_weights) {
++                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
++                const struct htp_tensor * dw = octx->dsts[qp];
++                const hvx_tiled_store_row_fn_t store_row = resolve_hvx_tiled_store_row_fn(elem[qp], false, sizeof(float));
++                int valid_rows = (int) dw->ne[0] - (int) (qct * 32);
++                valid_rows = MIN(32, MAX(0, valid_rows));
++                uint8_t * out = vtcm_dst_ptr + slot_off[qp] + (size_t) (qct - ct0[qp]) * 32 * elem[qp];
++                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, qct);
++                vec_dot(ne10, out, w_tile, act_data, valid_rows, NULL, store_row);
++                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, qct);
++                if (pp < n_weights) {
++                    NXD_PUSH((void *) w_tile);
++                }
++                NXD_NEXT(qp, qct);
++            }
++            #undef NXD_PUSH
++            #undef NXD_NEXT
++            #undef NXD_SKIP
++            const uint32_t cap = dma_queue_capacity(dma_q);
++            for (uint32_t p = 0; p < n_weights; ++p) {
++                if (r0[p] >= r1[p]) continue;
++                const struct htp_tensor * dw = octx->dsts[p];
++                const size_t bytes = (size_t) (MIN(r1[p], (uint32_t) dw->ne[0]) - r0[p]) * elem[p];
++                if (dma_queue_depth(dma_q) + 2 >= cap) dma_queue_pop(dma_q);
++                dma_queue_push(dma_q, dma_make_data(dw->data + (dma_addr_t) r0[p] * elem[p], vtcm_dst_ptr + slot_off[p]),
++                               bytes, bytes, bytes, 1);
++            }
++            dma_queue_flush(dma_q);
++            return;
++        }
++    }
++    #undef NXD_MAXW
++
+     for (uint32_t widx = 0; widx < n_weights; widx++) {
+         const struct htp_tensor * restrict src_w = octx->src[widx];
+         const struct htp_tensor * restrict dst   = octx->dsts[widx];
+@@ -7313,6 +7387,13 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
+             if (sz > max_dst_row_size) max_dst_row_size = sz;
+         }
+     }
++    if (act_nrows == 1) {
++        size_t sum = 0;
++        for (uint32_t p = 0; p < n_weights; ++p) {
++            if (octx->dsts[p]) sum += ((size_t) octx->dsts[p]->ne[0] + 32u * octx->n_hvx) * sizeof(float);
++        }
++        max_dst_row_size = hex_smax(max_dst_row_size, sum);
++    }
+     struct htp_mm_hvx_vtcm_layout L;
+     htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
+                                  max_dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, false, true);
+-- 
+2.55.0.windows.5
+

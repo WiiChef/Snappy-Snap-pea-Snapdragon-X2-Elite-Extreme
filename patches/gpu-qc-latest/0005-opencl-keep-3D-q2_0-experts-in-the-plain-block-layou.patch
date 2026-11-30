@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:19:45 -0500
+Subject: [PATCH 05/11] opencl: keep 3D q2_0 experts in the plain block layout;
+ IQ MoE debug switch; broadcast expert tests
+
+Main splits every q2_0 tensor into scales+quants (SoA) at set_tensor, but the ported
+mul_mv_id_q2_0_f32 reads plain blocks, so Flash-Next IQ1_M produced garbage once its 9 q2_0
+expert tensors ran on the GPU. 3D q2_0 now keeps the plain layout (as main already does for
+its IQ types). GGML_OPENCL_IQMOE_OFF=<types> keeps those expert types on the CPU (debugging).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 13 +++++++++++--
+ tests/test-backend-ops.cpp           |  2 ++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 2a0a6dc3e..c17417a93 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -21797,6 +21797,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                  op->src[0]->type == GGML_TYPE_Q2_0) && op->src[1]->ne[1] > 8 && !(getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH") != nullptr && atoi(getenv("GGML_OPENCL_MOE_EXPERIMENTAL_BATCH")) == 1)) {
+                 return false;
+             }
++            {
++                // debug: GGML_OPENCL_IQMOE_OFF=iq4_nl,iq3_s,... keeps those expert types on the CPU
++                static const char * const iq_off = getenv("GGML_OPENCL_IQMOE_OFF");
++                if (iq_off && strstr(iq_off, ggml_type_name(op->src[0]->type)) != nullptr) {
++                    return false;
++                }
++            }
+             if (op->src[0]->type == GGML_TYPE_Q4_0 ||
+                 op->src[0]->type == GGML_TYPE_Q8_0 ||
+                 op->src[0]->type == GGML_TYPE_MXFP4 ||
+@@ -23036,7 +23043,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+ #ifdef GGML_OPENCL_SOA_Q
+     // q2_0 has the same 2 + 16 byte block (64 weights instead of 128), so it shares the
+     // q1_0 SOA split and its convert/restore kernels; each type has its own Adreno transpose.
+-    if (tensor->type == GGML_TYPE_Q1_0 || tensor->type == GGML_TYPE_Q2_0) {
++    // 3D q2_0 (MoE experts) stays in the plain block layout that mul_mv_id_q2_0_f32 reads
++    if (tensor->type == GGML_TYPE_Q1_0 || (tensor->type == GGML_TYPE_Q2_0 && tensor->ne[2] == 1)) {
+         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
+         GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
+ 
+@@ -25731,7 +25739,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     sync_with_other_backends(backend_ctx);
+ 
+ #ifdef GGML_OPENCL_SOA_Q
+-    if (tensor->type == GGML_TYPE_Q1_0 || tensor->type == GGML_TYPE_Q2_0) {
++    // 3D q2_0 (MoE experts) stays in the plain block layout that mul_mv_id_q2_0_f32 reads
++    if (tensor->type == GGML_TYPE_Q1_0 || (tensor->type == GGML_TYPE_Q2_0 && tensor->ne[2] == 1)) {
+         ggml_tensor_extra_cl_q1_0 * extra = (ggml_tensor_extra_cl_q1_0 *)tensor->extra;
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ebff79f1d..1570c765c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13905,6 +13905,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // Qwen3.8 expert GEMV correctness: 256 experts, 10 routed.
+     for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
+         for (int bs : {1, 8}) test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, false, 640, bs, 2560));
++        // gate/up see one activation row shared by all routed experts (broadcast)
++        for (int bs : {1, 4, 8}) test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, true, 640, bs, 2560));
+     }
+     for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+         for (int bs : {1, 8}) test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 10, false, 2560, bs, 640));
+-- 
+2.55.0.windows.5
+

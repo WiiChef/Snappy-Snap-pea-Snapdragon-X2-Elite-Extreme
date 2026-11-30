@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 05:05:43 -0500
+Subject: [PATCH 02/22] hexagon: contiguous q4_0 weight DMA in fused dense
+ matvec (hvx_mm_nx_2d_tiled)
+
+Qwen3.6-35B-A3B Q4_0 decode: 50.8 -> 53.9 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 8ef7f4ba..9622d6db 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -507,10 +507,14 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+         uint32_t ct_end   = (end_row + 31) / 32;
+ 
+         if (act_nrows == 1) {
++            const bool w_packed = (src_w->type == HTP_TYPE_Q4_0) && mmctx->vec_dot_32x1_packed;
++            const uint32_t w_dst_stride = w_packed ? tile_size : aligned_tile_size;
++            __typeof__(mmctx->vec_dot_32x1) vec_dot = w_packed ? mmctx->vec_dot_32x1_packed : mmctx->vec_dot_32x1;
++
+             uint32_t push_ct = ct_start;
+             for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
+                 dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr + d * tile_row_transfer_size_aligned,
+-                                src_w_row + (dma_addr_t) push_ct * tile_row_stride), aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
++                                src_w_row + (dma_addr_t) push_ct * tile_row_stride), w_dst_stride, tile_size, tile_size, n_k_tiles_w);
+             }
+ 
+             for (uint32_t ct = ct_start; ct < ct_end; ct++) {
+@@ -520,12 +524,12 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+ 
+                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+                 void * dst_ptr = vtcm_dst_ptr + (size_t) (ct - ct_start) * 32 * dst_elem_size;
+-                mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_data, valid_rows, NULL, store_row);
++                vec_dot(ne10, dst_ptr, w_tile, act_data, valid_rows, NULL, store_row);
+                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+ 
+                 if (push_ct < ct_end) {
+                     dma_queue_push(dma_q, dma_make_data(w_tile, src_w_row + (dma_addr_t) push_ct * tile_row_stride),
+-                                    aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
++                                    w_dst_stride, tile_size, tile_size, n_k_tiles_w);
+                     push_ct++;
+                 }
+             }
+-- 
+2.55.0.windows.5
+

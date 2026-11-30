@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:42:38 -0500
+Subject: [PATCH 09/11] opencl: fuse shared-expert gate tail (gate dot +
+ sigmoid + mul + add) into one kernel
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp        | 85 +++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/moe_combine.cl | 41 ++++++++++
+ 2 files changed, 126 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 50e3da601..2ae78465d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1752,6 +1752,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_topk_moe_late_softmax = nullptr;  // fused router top-k + late softmax
+     cl_kernel kernel_moe_combine_f32 = nullptr;   // fused router-weight mul + cross-expert sum
+     cl_kernel kernel_moe_combine_bias_f32 = nullptr;  // same, with the down-projection bias add folded in
++    cl_kernel kernel_shexp_gate_add_f32 = nullptr;    // shared-expert gate dot + sigmoid + mul + add (decode tail)
+     ggml_cl_buffer prealloc_moe_combine_w;        // small scratch copy of the router weights (avoids dst-aliasing)
+     cl_kernel kernel_ssm_scan_f32 = nullptr;
+     cl_kernel kernel_ssm_scan_f32_mamba2_d128 = nullptr;
+@@ -9851,6 +9852,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     clCreateKernel(prog, "kernel_moe_combine_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_moe_combine_bias_f32 =
+                     clCreateKernel(prog, "kernel_moe_combine_bias_f32", &err), err));
++        CL_CHECK((backend_ctx->kernel_shexp_gate_add_f32 =
++                    clCreateKernel(prog, "kernel_shexp_gate_add_f32", &err), err));
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -18236,6 +18239,80 @@ static bool ggml_cl_fused_out_overlaps(const ggml_tensor * out, std::initializer
+     return false;
+ }
+ 
++// Shared-expert gate tail: mul_mat(wg[n_embd,1] f32, x) -> sigmoid -> mul(shexp, g) -> add(moe_out, .)
++static bool ggml_opencl_can_fuse_shexp_gate_tail(const ggml_backend_opencl_context * backend_ctx,
++                                                 const struct ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FUSE_SHEXP_GATE"); return !e || atoi(e) != 0; }();
++    if (!on || backend_ctx->kernel_shexp_gate_add_f32 == nullptr || i + 3 >= cgraph->n_nodes) return false;
++    const ggml_tensor * mm  = cgraph->nodes[i];
++    const ggml_tensor * sg  = cgraph->nodes[i+1];
++    const ggml_tensor * mul = cgraph->nodes[i+2];
++    const ggml_tensor * add = cgraph->nodes[i+3];
++    if (mm->op != GGML_OP_MUL_MAT || sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
++        mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) return false;
++    const enum ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++    const int outs[] = { i + 3 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, outs, 1)) return false;
++    const ggml_tensor * wg = mm->src[0];
++    const ggml_tensor * x  = mm->src[1];
++    if (wg->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) return false;
++    const int64_t n = wg->ne[0];
++    if (wg->ne[1] != 1 || wg->ne[2] != 1 || wg->ne[3] != 1 || n % 4 != 0 || !ggml_is_contiguous(wg)) return false;
++    const int64_t nt = x->ne[1];
++    if (x->ne[0] != n || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) || nt > 8) return false;
++    if (sg->src[0] != mm || !ggml_are_same_shape(sg, mm)) return false;
++    if (mul->src[1] != sg) return false;
++    const ggml_tensor * sh = mul->src[0];
++    if (sh->type != GGML_TYPE_F32 || sh->ne[0] != n || sh->ne[1] != nt || sh->ne[2] != 1 || sh->nb[0] != sizeof(float)) return false;
++    const ggml_tensor * mo = add->src[0] == mul ? add->src[1] : add->src[0];
++    if (add->src[0] != mul && add->src[1] != mul) return false;
++    if (mo->type != GGML_TYPE_F32 || !ggml_are_same_shape(mo, sh) || mo->nb[0] != sizeof(float)) return false;
++    if (add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, sh) || add->nb[0] != sizeof(float)) return false;
++    // the dot reads x/wg from every work-group while others already write dst
++    if (ggml_cl_fused_out_overlaps(add, { x, wg })) return false;
++    // element-wise inputs may alias dst only exactly (same element read then written by one thread)
++    for (const ggml_tensor * t : { sh, mo }) {
++        if (ggml_cl_fused_out_overlaps(add, { t }) && (t->data != add->data || t->nb[1] != add->nb[1])) return false;
++    }
++    return true;
++}
++
++static void ggml_cl_shexp_gate_tail_fused(ggml_backend_t backend, const ggml_tensor * mm, const ggml_tensor * mul,
++                                          const ggml_tensor * add) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
++    const ggml_tensor * wg = mm->src[0];
++    const ggml_tensor * x  = mm->src[1];
++    const ggml_tensor * sh = mul->src[0];
++    const ggml_tensor * mo = add->src[0] == mul ? add->src[1] : add->src[0];
++    auto ex  = [](const ggml_tensor * t) { return (ggml_tensor_extra_cl *) t->extra; };
++    auto off = [&](const ggml_tensor * t) { return (cl_ulong) (ex(t)->offset + t->view_offs); };
++    cl_ulong o_wg = off(wg), o_x = off(x), o_s = off(sh), o_m = off(mo), o_d = off(add);
++    const int n4 = (int) (wg->ne[0] / 4);
++    cl_ulong nbx1 = x->nb[1], nbs1 = sh->nb[1], nbm1 = mo->nb[1], nbd1 = add->nb[1];
++    cl_kernel k = backend_ctx->kernel_shexp_gate_add_f32;
++    const size_t lsz = 64;
++    int a = 0;
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ex(wg)->data_device));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o_wg));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ex(x)->data_device));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o_x));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ex(sh)->data_device));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o_s));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ex(mo)->data_device));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o_m));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ex(add)->data_device));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o_d));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n4));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbx1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbs1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbm1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbd1));
++    CL_CHECK(clSetKernelArg(k, a++, lsz * sizeof(float), NULL));
++    size_t lws[2] = { lsz, 1 };
++    size_t gws[2] = { (size_t) ((n4 + lsz - 1) / lsz) * lsz, (size_t) x->ne[1] };
++    backend_ctx->enqueue_ndrange_kernel(k, 2, gws, lws, (ggml_tensor *) add);
++}
++
+ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     // ROPE + VIEW + SET_ROWS uses ggml_can_fuse_subgraph (the VIEW is a no-op
+     // node) instead of the contiguous ggml_can_fuse below.
+@@ -19622,6 +19699,14 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        // Shared-expert gate tail: gate dot + sigmoid + mul + add -> one kernel.
++        // Opt out GGML_OPENCL_FUSE_SHEXP_GATE=0.
++        if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse_shexp_gate_tail(backend_ctx, cgraph, i)) {
++            ggml_cl_shexp_gate_tail_fused(backend, node, cgraph->nodes[i+2], cgraph->nodes[i+3]);
++            i += 3;
++            continue;
++        }
++
+         // Fuse the MoE combine: router-weight mul + cross-expert add chain ->
+         // one weighted-sum-across-experts kernel (opt-in GGML_OPENCL_FUSE_MOE_COMBINE).
+         if (backend_ctx->fuse_moe_combine && !backend_ctx->disable_fusion) {
+diff --git a/ggml/src/ggml-opencl/kernels/moe_combine.cl b/ggml/src/ggml-opencl/kernels/moe_combine.cl
+index cae7a7f2a..6f6cfa2d3 100644
+--- a/ggml/src/ggml-opencl/kernels/moe_combine.cl
++++ b/ggml/src/ggml-opencl/kernels/moe_combine.cl
+@@ -80,3 +80,44 @@ __kernel void kernel_moe_combine_f32(
+     __global float * D = (__global float *)(d_buf + off_d) + tok*d1 + r4*4u;
+     vstore4(acc, 0, D);
+ }
++
++// Fused shared-expert gate tail (Qwen3.5/3.6 MoE, qwen3next):
++//   g      = sigmoid(dot(wg, x[:, tok]))          (MUL_MAT [n_embd,1] f32 x [n_embd,nt] + SIGMOID)
++//   dst    = moe_out + shexp * g                  (MUL broadcast + ADD)
++// Four single-wave dispatches -> one. Every work-group recomputes the (tiny) dot so no
++// cross-group sync is needed; outputs are element-wise, so in-place dst over moe_out/shexp is safe.
++__kernel void kernel_shexp_gate_add_f32(
++        __global const char * wg_buf, ulong off_wg,
++        __global const char * x_buf,  ulong off_x,
++        __global const char * s_buf,  ulong off_s,
++        __global const char * m_buf,  ulong off_m,
++        __global       char * d_buf,  ulong off_d,
++        int n_embd4,
++        ulong nbx1, ulong nbs1, ulong nbm1, ulong nbd1,
++        __local float * red)
++{
++    const uint lid = get_local_id(0);
++    const uint lsz = get_local_size(0);
++    const uint tok = get_group_id(1);
++
++    __global const float4 * W = (__global const float4 *)(wg_buf + off_wg);
++    __global const float4 * X = (__global const float4 *)(x_buf + off_x + tok*nbx1);
++
++    float4 acc = (float4)(0.0f);
++    for (uint i = lid; i < (uint)n_embd4; i += lsz) {
++        acc = mad(W[i], X[i], acc);
++    }
++    red[lid] = (acc.s0 + acc.s1) + (acc.s2 + acc.s3);
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (uint off = lsz >> 1; off > 0; off >>= 1) {
++        if (lid < off) red[lid] += red[lid + off];
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++    const float g = 1.0f / (1.0f + exp(-red[0]));
++
++    const uint r4 = get_global_id(0);
++    if (r4 >= (uint)n_embd4) return;
++    const float4 sv = vload4(r4, (__global const float *)(s_buf + off_s + tok*nbs1));
++    const float4 mv = vload4(r4, (__global const float *)(m_buf + off_m + tok*nbm1));
++    vstore4(mv + sv*g, r4, (__global float *)(d_buf + off_d + tok*nbd1));
++}
+-- 
+2.55.0.windows.5
+

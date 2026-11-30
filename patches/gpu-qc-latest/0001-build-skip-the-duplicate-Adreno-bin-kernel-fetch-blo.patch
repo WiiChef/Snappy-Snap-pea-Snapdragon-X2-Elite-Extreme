@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:57:39 -0500
+Subject: [PATCH 01/11] build: skip the duplicate Adreno bin-kernel fetch block
+ (local fix)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-opencl/CMakeLists.txt | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 3eec47ec3..a800668b2 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -110,7 +110,8 @@ if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH
+     endif ()
+ endif ()
+ 
+-if (GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH)
++# Local fix: older duplicate of the fetch block above (merge leftover on x2ue 8d032b7b6); both define the same target.
++if (FALSE AND GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH)
+     if (NOT GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
+         message(FATAL_ERROR "GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH requires GGML_OPENCL_USE_ADRENO_BIN_KERNELS")
+     elseif (NOT WIN32)
+-- 
+2.55.0.windows.5
+
