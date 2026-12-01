@@ -87,6 +87,7 @@ self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in 
 | 0024 | MoE NX decode: size the per-thread VTCM output region for the pipelined path (Flash-Next; this Q4_0 model already fit) | |
 | 0025 | Long-context flash-attention decode: merged KV heads, per-worker K/V DMA (below) | 59.3 (d0), **45.7 at 32k, 26.2 at 131k** |
 | 0026, 0027 | KV cache mapped extended (64-bit) so a 262k context no longer splits each graph into 5 batches; q8_0 KV decode on the FP16 HMX kernel (below) | server at `-c 262144`: **58.1 at d512** (was 49.7) |
+| 0028 | Prefill accuracy: the GDN (linear-attention) chunked HMX kernel kept the cumulative log-gate in f16, so the decay between tokens lost small gates once it reached the hundreds; it is now stored as f16 hi + lo. Also an HMX store/load sync in the GDN solve, a softplus fix for x < -5, and no W8A8 flash attention with ALiBi | GDN test error max **2.2e-6** over 25 random runs (was up to 1e-2, failing ~1 run in 3); pp2048 1777 → 1823 tok/s |
 
 ### Prefill (pp2048 at ub 512/1024/2048)
 
