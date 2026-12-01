@@ -86,6 +86,7 @@ self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in 
 | 0023 | IQ3_XXS/IQ3_S/IQ4_XS/IQ2_S via LUT4 tiles; packed DMA for LUT4 and Q8_0 (for Flash-Next, below; no effect on this Q4_0 model) | |
 | 0024 | MoE NX decode: size the per-thread VTCM output region for the pipelined path (Flash-Next; this Q4_0 model already fit) | |
 | 0025 | Long-context flash-attention decode: merged KV heads, per-worker K/V DMA (below) | 59.3 (d0), **45.7 at 32k, 26.2 at 131k** |
+| 0026, 0027 | KV cache mapped extended (64-bit) so a 262k context no longer splits each graph into 5 batches; q8_0 KV decode on the FP16 HMX kernel (below) | server at `-c 262144`: **58.1 at d512** (was 49.7) |
 
 ### Prefill (pp2048 at ub 512/1024/2048)
 
@@ -112,7 +113,10 @@ Decode on one llama-server at growing depth (`-c 262144 -ub 2048`, f16 KV cache,
 | Depth | 512 | 4k | 16k | 32k | 64k | 128k | 192k | 262k |
 |---|---|---|---|---|---|---|---|---|
 | Before 0025 (tok/s) | 49.4 | 46.5 | 38.9 | 32.0 | 23.5 | 15.4 | 11.4 | 9.2 |
-| **0025** | 49.7 | 48.1 | 44.2 | 40.0 | 33.8 | 25.7 | 20.7 | **17.4** |
+| 0025 | 49.7 | 48.1 | 44.2 | 40.0 | 33.8 | 25.7 | 20.7 | 17.4 |
+| **0025–0027** | **58.1** | | | **45.7** | | **27.8** | | **18.0** |
+
+Prefill also got faster with 0026: the last 98k-token chunk to 131k ran at 543 tok/s (was 479), and the last 131k-token chunk to 262k at 276 tok/s (was 242).
 
 llama-bench tg32: 38.2 → 45.7 tok/s at 32k and 17.8 → 26.2 at 131k; no change at depth 0.
 
@@ -135,7 +139,18 @@ shapes at 4k–262k (18/18 pass; `TBO_ERR=1` prints the error of passing tests).
 cases, all q8_0 KV with ALiBi (max_bias 8) on the W8A8 prefill path; the count varies run to run and the cases don't use
 these paths.
 
-A q8_0 KV cache is slower here (20.3 tok/s at 32k before 0025): its HVX path is bound by dequantization.
+**Why the server was slower than llama-bench (0026).** At `-c 8192` the server matched llama-bench; at `-c 262144` it
+lost ~15% even at depth 512. The DSP maps non-weight buffers into a 32-bit address space, and each op batch may reference
+at most 3.2 GB of them. The 5 GB f16 KV cache didn't fit, so every decode graph was split into 5 batches and the KV
+buffers were remapped each token (~3 ms per token). Weights were already mapped "extended" (64-bit, reached via DMA).
+0026 maps every non-weight buffer of 256 MiB or more the same way, read-write. With that, the whole graph is one batch
+again. The full `test-backend-ops` suite with *every* test buffer mapped extended (`GGML_HEXAGON_EXT_ANY=1`) shows no new
+failures. Greedy output with it on and off is identical. Opt out with `GGML_HEXAGON_EXT_ANY=0`.
+
+**q8_0 KV cache (0026).** q8_0 KV decode used the HVX kernel (dequantization-bound, 20 tok/s at 32k). It now runs on the
+FP16 HMX kernel, which dequantizes the rows in VTCM and also merges the heads: tg32 51.7 / 33.2 / 14.3 tok/s at
+4k / 32k / 131k. That is still slower than f16 (the dequantize costs more than the halved reads save), so f16 stays the
+default here; q8_0 halves the KV memory (2.7 GB at 262k). `GGML_HEXAGON_FA_Q8_HMX=0` restores the HVX path.
 
 ## Second model: Qwen3.8-Flash-Next IQ1_M
 

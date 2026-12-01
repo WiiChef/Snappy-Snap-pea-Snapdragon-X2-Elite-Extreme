@@ -1,0 +1,118 @@
+From 27a001f93b9b949c11a7965a37b284c865fa5e9f Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:52:59 -0500
+Subject: [PATCH 26/27] hexagon: map the KV cache extended; q8_0 KV decode on
+ the FP16 HMX kernel
+
+- Non-weight buffers of 256 MiB and up (the KV cache) are mapped like the
+  weights: extended (64-bit, read-write), outside the 3.2 GB per-batch
+  32-bit budget. With a 262k context the 5 GB f16 KV cache split each
+  decode graph into 5 op batches and remapped buffers every token.
+  Server decode at -c 262144: 49.7 -> 58.4 tok/s at depth 512, 40.0 -> 45.6
+  at 32k (now equal to llama-bench). GGML_HEXAGON_EXT_ANY=<bytes> sets the
+  threshold, 0 turns it off.
+- Q8_0 KV decode with head dim 256 and few KV heads runs on the FP16 HMX
+  kernel (rows dequantized in VTCM, merged KV heads) instead of HVX:
+  tg32 at 32k 20 -> 33 tok/s. GGML_HEXAGON_FA_Q8_HMX=0 restores HVX.
+- test-backend-ops: TBO_ERR also used for the full suite comparison.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp |  6 ++++++
+ ggml/src/ggml-hexagon/htp-kparams.cpp  | 12 ++++++++----
+ ggml/src/ggml-hexagon/htp/main.c       |  2 +-
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 2860b2d6..2a20a731 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -95,6 +95,7 @@ int    opt_verbose    = 0;
+ int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
+ bool   opt_hostbuf    = true;
+ bool   opt_dma64      = false;
++size_t opt_ext_any    = 256u << 20;  // GGML_HEXAGON_EXT_ANY: map non-weight buffers >= this many bytes (the KV cache) extended (64-bit, outside the 3.2 GB per-batch budget); 0 = off
+ int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
+ 
+ static const std::pair<const char *, int> htp_power_mode_names[] = {
+@@ -1980,6 +1981,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse)
+         }
+         if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+             sbuf->extended = opt_dma64;
++        } else if (opt_dma64 && opt_ext_any && !sbuf->mapped && !sbuf->pinned &&
++                   ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY && sbuf->size() >= opt_ext_any) {
++            sbuf->extended = true;
+         }
+         if (sbuf->sess == this) {
+             if (!sbuf->mapped) {
+@@ -3702,6 +3706,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
+     const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
+     const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
++    const char * str_ext_any  = getenv("GGML_HEXAGON_EXT_ANY");
+     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
+ 
+     // Init Arch first since it affects other defaults
+@@ -3736,6 +3741,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     // Update vmem default
+     opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+     opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
++    opt_ext_any = str_ext_any ? strtoull(str_ext_any, NULL, 0) : opt_ext_any;
+ 
+     auto RE_ICASE = std::regex_constants::icase;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index b4b54052..615a101d 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -293,9 +293,11 @@ static bool htp_flash_attn_is_hmx_eligible(
+         return true;
+     }
+ 
+-    // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for Q8_0 KV decode.
++    // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for Q8_0 KV decode. The FP16 HMX kernel (Q8_0 rows
++    // dequantized in VTCM) is faster than both for head dim 256 with few KV heads: half the DDR bytes of an f16 cache.
++    static const bool opt_fa_q8_hmx = [] { const char * e = getenv("GGML_HEXAGON_FA_Q8_HMX"); return !e || atoi(e) != 0; }();
+     if (k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0) {
+-        return false;
++        return opt_fa_q8_hmx && k->type == v->type && DK == 256 && DV == 256 && n_kv_heads < total_threads && M * n_head <= HMX_FP16_TILE_N_ROWS;
+     }
+ 
+     if (DK == 256 && n_kv_heads < total_threads) {
+@@ -415,8 +417,9 @@ static bool htp_kparams_solve_flash_attn(
+     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
+         const uint32_t DK_pad = hex_round_up(DK, 64);
+         const uint32_t DV_pad = hex_round_up(DV, 64);
++        const bool decode_q8 = (neq1 * neq2 <= HMX_FP16_TILE_N_ROWS);  // see htp_flash_attn_is_hmx_eligible
+         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+-                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
++                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768 && !decode_q8);
+         const bool has_mask       = (mask != nullptr);
+         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
+ 
+@@ -424,7 +427,8 @@ static bool htp_kparams_solve_flash_attn(
+         // read them as one head of n_kv * D so every K/V row is one contiguous DMA run instead of n_kv strided ones.
+         // Q is staged block-diagonally (zeros outside each head's columns); the extra HMX work is free at decode sizes.
+         static const bool opt_fa_merge = [] { const char * e = getenv("GGML_HEXAGON_FA_MERGE"); return !e || atoi(e) != 0; }();
+-        const bool merge_kv = opt_fa_merge && !use_w8a8 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mdev_count == 1 &&
++        const bool merge_kv = opt_fa_merge && !use_w8a8 && k->type == v->type && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) &&
++                              mdev_count == 1 &&
+                               n_kv_heads >= 2 && n_kv_heads <= 4 && G * n_kv_heads == neq2 && DK == DV && DK % 64 == 0 &&
+                               k->ne[2] == v->ne[2] && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[3] == 1 &&
+                               k->nb[2] == ggml_row_size(k->type, DK) && k->nb[1] == n_kv_heads * k->nb[2] &&
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 67bd3443..f66d676f 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -54,7 +54,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
+         memset(&payload, 0, sizeof(payload));
+         payload.request_id = HAP_MEM_MAP;
+         payload.mmap.len   = size;
+-        payload.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ;
++        payload.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ | HAP_PROT_WRITE;  // also the KV cache (GGML_HEXAGON_EXT_ANY)
+         payload.mmap.flags = HAP_MEM_FLAGS_EXTENDED_MAP;
+         payload.mmap.fd    = fd;
+ 
+-- 
+2.55.0.windows.5
+
