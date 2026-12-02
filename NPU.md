@@ -69,6 +69,13 @@ Speculative decoding verifies 2-5 tokens per step. Upstream's NPU kernels were t
   - Attention: 0.17 ms.
 - **Verify (NPU time per graph, before patch 0041):** about 34 / 40 / 55 ms for 3 / 4 / 5 rows, against 18 ms for
   1 row. The 5-row step was the outlier: the MoE expert matmuls cost about 10 ms more than at 4 rows, which 0041 fixes.
+- **Verify after 0041 (DSP cycles, 1 → 4 / 5 rows):** a 5-row verify graph costs about 2.5× a 1-row decode graph.
+  - The routed experts grow 3.8×: more distinct experts get read, so it is bandwidth.
+  - GDN grows 2×: the recurrence runs token by token.
+  - The dense Q4_0 matmuls grow 2.7× (output head 2.95M → 8.1M cycles, fused attn_qkv 160k → 435k). At 1 row
+    they are DMA-bound; at 4 rows they are bound by HVX `vrmpy`. The 4-column kernel already unpacks each weight tile
+    once, and 8 `vrmpy` per tile per column is the minimum. HMX w8a8 takes over at 5 rows, about where it breaks even.
+  - None of these has a cheap fix left; the remaining lever is acceptance.
 - **Prose limit:** prose rounds commit about 2.3 tokens against 3.3 on code, because the draft head is less sure on
   prose and the gate stops it. That is draft-head accuracy, not engine cost.
 
