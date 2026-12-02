@@ -39,6 +39,8 @@ to +91%. The patch-by-patch table, the profiles and the list of what didn't help
 | 0026, 0027 | Map the KV cache extended; Q8_0 KV decode on the FP16 HMX kernel |
 | 0028 | GDN chunked prefill precision; softplus and ALiBi W8A8 fixes |
 
+Details, long-context tables and the Flash-Next numbers: [archive/NPU-LONGCTX-FLASHNEXT.md](archive/NPU-LONGCTX-FLASHNEXT.md).
+
 ### 0029-0042: MTP speculative decoding
 
 Speculative decoding verifies 2-5 tokens per step. Upstream's NPU kernels were tuned for 1 token (decode) or hundreds
