@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 977be202a1ff7cd595688ef7b1a6d042e78da224 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:12:43 -0500
-Subject: [PATCH 11/22] hexagon: MoE int HMX pipeline: row-chunked jobs,
+Subject: [PATCH 11/42] hexagon: MoE int HMX pipeline: row-chunked jobs,
  HMX/HVX overlap set, private act staging
 
 Jobs are (expert, row-chunk, weight, col-chunk) so skewed routing (hot experts > one row chunk)
@@ -296,6 +296,3 @@ index 2826128e..81a60a5c 100644
      for (uint32_t s = 0; s < pend[0] + pend[1]; ++s) {
          dma_queue_pop(oq);
      }
--- 
-2.55.0.windows.5
-

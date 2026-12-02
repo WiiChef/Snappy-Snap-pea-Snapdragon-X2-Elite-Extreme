@@ -1,0 +1,211 @@
+From 4b140b727a8488644c1f5748e5a5d70201066138 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:37:53 -0500
+Subject: [PATCH 38/42] hexagon: plan cache also keyed by graph structure (16
+ entries); MTP adaptive draft length (LLAMA_MTP_ADAPT)
+
+A rebuilt but identical graph (llama rebuilds when the verify size changes) restores the lowered tensors and
+reuses the plan instead of re-lowering (~5 ms). LLAMA_MTP_ADAPT=<p> stops drafting at a position whose
+running acceptance product falls below p. Opt out of the hash cache: GGML_HEXAGON_PLAN_HASH=0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp                 | 35 ++++++++++-
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 85 +++++++++++++++++++++++++-
+ 2 files changed, 118 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef5..93a9d758 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -11,6 +11,7 @@
+ #include "sampling.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
+@@ -2355,7 +2356,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || !adapt_continue(seq_id, (int) result.size())) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2405,13 +2406,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             if (dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
+             }
++            if (seq_id < (llama_seq_id) adapt_len.size()) {
++                adapt_len[seq_id] = (int) dp.result->size();
++                adapt_step[seq_id]++;
++            }
++        }
++    }
++
++    // Adaptive draft length (LLAMA_MTP_ADAPT=<threshold>, e.g. 0.4): keep, per sequence and draft position k, an EMA
++    // of P(draft k accepted | draft k-1 accepted); draft position k+1 only while the product up to k+1 stays above
++    // the threshold. Every 8th step drafts to n_max so the estimates of the deeper positions stay current.
++    std::vector<std::array<float, 8>> adapt_p;
++    std::vector<int>                  adapt_len;
++    std::vector<uint32_t>             adapt_step;
++    float                             adapt_t = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? (float) atof(e) : 0.0f; }();
++
++    bool adapt_continue(llama_seq_id seq_id, int n_have) {
++        if (adapt_t <= 0.0f) return true;
++        if (adapt_p.size() < n_seq) {
++            adapt_p.resize(n_seq); adapt_len.resize(n_seq, 0); adapt_step.resize(n_seq, 0);
++            for (auto & a : adapt_p) a.fill(1.0f);
+         }
++        if (adapt_step[seq_id] % 8 == 7) return true;
++        float p = 1.0f;
++        for (int k = 0; k <= n_have && k < 8; ++k) p *= adapt_p[seq_id][k];
++        return p >= adapt_t;
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
++        if (adapt_t > 0.0f && seq_id < (llama_seq_id) adapt_len.size()) {
++            const int L = adapt_len[seq_id];
++            for (int k = 0; k < L && k < 8 && k <= (int) n_accepted; ++k) {
++                const float hit = (int) n_accepted > k ? 1.0f : 0.0f;
++                adapt_p[seq_id][k] = 0.9f * adapt_p[seq_id][k] + 0.1f * hit;
++            }
++            adapt_len[seq_id] = 0;
++        }
+ 
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 113ff311..1a391dde 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -340,11 +340,15 @@ struct ggml_hexagon_session {
+ 
+     // lowered-plan cache keyed by graph uid: several entries so alternating graphs (MTP target verify and draft
+     // contexts share this session) don't re-lower every call
+-    static constexpr int    N_PLAN_CACHE = 4;
++    static constexpr int    N_PLAN_CACHE = 16;
+     uint64_t                cached_uids[N_PLAN_CACHE] = {};
+     std::vector<htp_opnode> cached_plans[N_PLAN_CACHE];
+     uint64_t                cached_used[N_PLAN_CACHE] = {};
+     uint64_t                cached_clock = 0;
++    // structural hash of the graph before lowering, and the lowered tensors, so a rebuilt but identical graph
++    // (llama rebuilds when the batch shape changes and back) reuses the plan
++    uint64_t                cached_hash[N_PLAN_CACHE] = {};
++    std::vector<std::pair<ggml_tensor *, ggml_tensor>> cached_snap[N_PLAN_CACHE];
+ 
+     ggml_hexagon_mdev_group                mdev;
+     ggml_backend_dev_t                     dev       = nullptr;
+@@ -2641,6 +2645,61 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
+     }
+ }
+ 
++static const bool opt_plan_hash = [] { const char * e = getenv("GGML_HEXAGON_PLAN_HASH"); return !e || atoi(e) != 0; }();
++
++static inline uint64_t hex_mix(uint64_t h, uint64_t v) {
++    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++    return h;
++}
++
++static uint64_t hex_tensor_struct_hash(uint64_t h, const ggml_tensor * t) {
++    h = hex_mix(h, (uint64_t) (uintptr_t) t);
++    h = hex_mix(h, (uint64_t) t->op);
++    h = hex_mix(h, (uint64_t) t->type);
++    h = hex_mix(h, (uint64_t) t->flags);
++    h = hex_mix(h, (uint64_t) (uintptr_t) t->data);
++    h = hex_mix(h, (uint64_t) (uintptr_t) t->buffer);
++    h = hex_mix(h, (uint64_t) (uintptr_t) t->view_src);
++    h = hex_mix(h, (uint64_t) t->view_offs);
++    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++        h = hex_mix(h, (uint64_t) t->ne[d]);
++        h = hex_mix(h, (uint64_t) t->nb[d]);
++    }
++    for (int i = 0; i < GGML_MAX_OP_PARAMS / 4; ++i) {
++        h = hex_mix(h, (uint64_t) (uint32_t) t->op_params[i]);
++    }
++    for (int i = 0; i < GGML_MAX_SRC; ++i) {
++        h = hex_mix(h, (uint64_t) (uintptr_t) t->src[i]);
++    }
++    return h;
++}
++
++// every node and every src of a node (leafs, views, weights)
++static uint64_t ggml_hexagon_graph_struct_hash(const ggml_cgraph * graph) {
++    uint64_t h = hex_mix(0x1234567ull, (uint64_t) graph->n_nodes);
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * n = graph->nodes[i];
++        h = hex_tensor_struct_hash(h, n);
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (n->src[s]) h = hex_tensor_struct_hash(h, n->src[s]);
++        }
++    }
++    return h ? h : 1;
++}
++
++static void ggml_hexagon_graph_snapshot(const ggml_cgraph * graph, std::vector<std::pair<ggml_tensor *, ggml_tensor>> & snap) {
++    snap.clear();
++    std::unordered_set<const ggml_tensor *> seen;
++    auto add = [&](ggml_tensor * t) {
++        if (t && !(ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_WEIGHT) && seen.insert(t).second) snap.emplace_back(t, *t);
++    };
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        ggml_tensor * n = graph->nodes[i];
++        add(n);
++        for (int s = 0; s < GGML_MAX_SRC; ++s) add(n->src[s]);
++    }
++}
++
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+ 
+@@ -2656,13 +2715,33 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             if (sess->cached_uids[i] == graph->uid) { slot = i; break; }
+         }
+     }
++    uint64_t ghash = 0;
++    if (slot < 0 && opt_plan_hash) {
++        ghash = ggml_hexagon_graph_struct_hash(graph);
++        for (int i = 0; i < ggml_hexagon_session::N_PLAN_CACHE; ++i) {
++            if (sess->cached_hash[i] == ghash && ghash != 0 && !sess->cached_snap[i].empty()) {
++                slot = i;
++                for (auto & s : sess->cached_snap[i]) {
++                    *s.first = s.second;  // same addresses, same structure: restore the lowered state
++                }
++                sess->cached_uids[i] = graph->uid;
++                break;
++            }
++        }
++    }
+     const bool cache_hit = slot >= 0;
++    static const bool plan_dbg = getenv("GGML_HEXAGON_PLAN_DBG") != nullptr;
++    if (plan_dbg && ghash) {
++        GGML_LOG_WARN("ggml-hex: plan-hash n_nodes %d hash %016llx %s\n", graph->n_nodes, (unsigned long long) ghash, cache_hit ? "HIT" : "miss");
++    }
+     if (!cache_hit) {
+         slot = 0;  // evict the least recently used plan
+         for (int i = 1; i < ggml_hexagon_session::N_PLAN_CACHE; ++i) {
+             if (sess->cached_used[i] < sess->cached_used[slot]) slot = i;
+         }
+         sess->cached_uids[slot] = 0;
++        sess->cached_hash[slot] = 0;
++        sess->cached_snap[slot].clear();
+         ggml_hexagon_graph_repack(graph, sess);
+ 
+         htp_lower_reset_graph(graph);
+@@ -2697,6 +2776,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         htp_lower_graph(sess, graph, nodes);
+ 
+         sess->cached_uids[slot] = graph->uid;
++        if (opt_plan_hash) {
++            sess->cached_hash[slot] = ghash;
++            ggml_hexagon_graph_snapshot(graph, sess->cached_snap[slot]);
++        }
+     }
+ 
+     sess->cached_used[slot] = ++sess->cached_clock;

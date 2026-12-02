@@ -1,0 +1,161 @@
+From 7244d9c7e7cc36921055229567dff8e066dd1df3 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:39:13 -0500
+Subject: [PATCH 33/42] hexagon: fuse CONT(transpose) into SSM_CONV prefill
+ (channels-first fetch) for rs_replay
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp  | 60 +++++++++++++++++++++++++++
+ ggml/src/ggml-hexagon/htp-kparams.cpp |  7 +++-
+ ggml/src/ggml-hexagon/htp/ssm-conv.c  | 22 +++++++++-
+ 3 files changed, 85 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index b51766f2..8626a4dd 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1043,6 +1043,65 @@ static bool htp_tensor_reads_from(const ggml_tensor * in, const ggml_tensor * ta
+     return htp_tensors_overlap(in, target);
+ }
+ 
++// CONT(transpose(cols)) -> SSM_CONV, with cols channels first (rs_replay): feed SSM_CONV the
++// transposed view and drop the CONT. The prefill kernel DMAs tap-major rows and skips its gather.
++static void htp_fuse_transpose_ssm_conv(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
++    if (getenv("GGML_HEXAGON_NO_CF_CONV")) return;
++    for (size_t c = 0; c < nodes.size(); ++c) {
++        if (nodes[c].opcode != HTP_OP_SSM_CONV || nodes[c].inputs.size() != 2 || nodes[c].outputs.size() != 1) {
++            continue;
++        }
++        const ggml_tensor * conv_x   = nodes[c].src0();
++        const ggml_tensor * conv_dst = nodes[c].dst();
++        if (conv_x->type != GGML_TYPE_F32 || conv_dst->ne[1] < 2 || (conv_x->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            continue;
++        }
++        size_t p = nodes.size();
++        for (size_t i = 0; i < c; ++i) {
++            if (nodes[i].opcode == HTP_OP_CPY && nodes[i].fused.empty() && nodes[i].outputs.size() == 1 &&
++                nodes[i].dst() == conv_x && nodes[i].node->op == GGML_OP_CONT) {
++                p = i;
++            }
++        }
++        if (p == nodes.size()) {
++            continue;
++        }
++        const ggml_tensor * tsrc = nodes[p].src0();
++        if (tsrc->type != GGML_TYPE_F32 || tsrc->nb[1] != sizeof(float) || tsrc->nb[0] < (size_t) tsrc->ne[1] * sizeof(float) ||
++            !ggml_are_same_shape(tsrc, conv_x)) {
++            continue;
++        }
++        // no other node may read conv_x
++        bool other = false;
++        for (size_t k = 0; k < nodes.size() && !other; ++k) {
++            if (k == p || k == c) continue;
++            for (const ggml_tensor * in : nodes[k].inputs) {
++                if (in && (in == conv_x || htp_tensor_is_view_of(in, conv_x))) { other = true; break; }
++            }
++        }
++        // the CONT kept tsrc's data alive only up to node p: nothing from p to c may write over it
++        if (htp_tensors_overlap(conv_dst, tsrc)) {
++            other = true;
++        }
++        for (size_t k = p + 1; k < c && !other; ++k) {
++            for (const ggml_tensor * out : nodes[k].outputs) {
++                if (out && htp_tensors_overlap(out, tsrc)) { other = true; break; }
++            }
++        }
++        if (other) {
++            continue;
++        }
++        htp_opnode cand = nodes[c];
++        cand.inputs[0]  = tsrc;
++        if (!htp_kparams_solve(sess, cand)) {
++            continue;
++        }
++        nodes[c] = std::move(cand);
++        nodes.erase(nodes.begin() + (ptrdiff_t) p);
++        --c;
++    }
++}
++
+ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+     for (size_t c = 0; c < nodes.size(); ++c) {
+         if (nodes[c].opcode != HTP_OP_SSM_CONV || nodes[c].inputs.size() != 2 ||
+@@ -1589,6 +1648,7 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
+     }
+     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
+         htp_fuse_concat_ssm_conv(sess, nodes);
++        htp_fuse_transpose_ssm_conv(sess, nodes);
+     }
+     if (htp_fusion_enabled(HTP_FUSE_MOE_ROUTE)) {
+         htp_fuse_moe_route(sess, nodes);
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 3d39b932..3ddabd36 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -2658,13 +2658,16 @@ static bool htp_kparams_solve_ssm_conv(
+     const size_t src1_elem_size = ggml_type_size(src1->type);
+     const size_t dst_elem_size  = ggml_type_size(dst->type);
+ 
+-    if (src0->nb[0] != src0_elem_size || src1->nb[0] != src1_elem_size || dst->nb[0] != dst_elem_size) {
++    // channels-first src0 (transposed view, f32, n_t > 1): tap-major rows
++    const bool src0_cf = src0->type == GGML_TYPE_F32 && n_t_64 > 1 && d_inner_64 > 1 &&
++                         src0->nb[1] == sizeof(float) && src0->nb[0] >= (size_t) d_inner_64 * sizeof(float);
++    if ((src0->nb[0] != src0_elem_size && !src0_cf) || src1->nb[0] != src1_elem_size || dst->nb[0] != dst_elem_size) {
+         return false;
+     }
+     if (src1->nb[1] != (size_t) src1->ne[0] * src1_elem_size) {
+         return false;
+     }
+-    if ((d_inner_64 > 1 && src0->nb[1] < (size_t) src0->ne[0] * src0_elem_size) ||
++    if ((d_inner_64 > 1 && !src0_cf && src0->nb[1] < (size_t) src0->ne[0] * src0_elem_size) ||
+         (n_s_64 > 1 && src0->nb[2] < (size_t) d_inner_64 * src0->nb[1])) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+index a7a511ba..847cb322 100644
+--- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
++++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+@@ -1238,6 +1238,11 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
+     const uint32_t n_chunks  = n_s * n_tiles;
+     const size_t   row_bytes = (size_t) ncs * src0_elem_size;
+ 
++    // Channels-first src0 (transposed view of a [channels, ncs] tensor): fetch ncs tap rows of
++    // the tile's channels, [t][tile] in VTCM, and skip the gather transpose.
++    const bool   src0_cf       = !src0_f16 && src0->nb[1] == sizeof(float) && src0->nb[0] > sizeof(float);
++    const size_t cf_row_stride = hex_round_up((size_t) d_inner_tile * sizeof(float), 128);
++
+     uint32_t s_fetch        = 0;
+     uint32_t tile_off_fetch = 0;
+ 
+@@ -1248,6 +1253,11 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
+             const uint32_t   cur_tile_n = MIN(d_inner_tile, d_inner_per_hvx - tile_off_fetch);    \
+             const dma_addr_t fetch_ddr  = src0->data + (s_fetch * src0_stride_seq_bytes +         \
+                                           (ir0 + tile_off_fetch) * src0_stride_inner_bytes);      \
++            if (src0_cf) {                                                                        \
++                dma_queue_push(dma_q,                                                             \
++                               dma_make_data((uint8_t *) src0_tile_raw[(c) & 1], fetch_ddr),      \
++                               cf_row_stride, src0->nb[0], (size_t) cur_tile_n * sizeof(float), ncs); \
++            } else                                                                                \
+             dma_queue_push(dma_q,                                                                 \
+                            dma_make_data((uint8_t *) src0_tile_raw[(c) & 1], fetch_ddr),          \
+                            raw_stride_bytes, src0_stride_inner_bytes, row_bytes, cur_tile_n);     \
+@@ -1302,8 +1312,16 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
+             const uint32_t cb_n = MIN(C_TILE, tile_n - cb);
+ 
+             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
+-            const uint8_t * raw_ch = (const uint8_t *) raw + (size_t) cb * raw_stride_bytes;
+-            transpose_block_fn(raw_ch, src0_T, raw_stride_bytes, ncs, cb_n);
++            if (src0_cf) {
++                const uint8_t * raw_cb = (const uint8_t *) raw + (size_t) cb * sizeof(float);
++                HVX_Vector *    T_vec  = (HVX_Vector *) src0_T;
++                for (uint32_t t = 0; t < ncs; ++t) {
++                    T_vec[t] = *(const HVX_Vector *) (raw_cb + (size_t) t * cf_row_stride);
++                }
++            } else {
++                const uint8_t * raw_ch = (const uint8_t *) raw + (size_t) cb * raw_stride_bytes;
++                transpose_block_fn(raw_ch, src0_T, raw_stride_bytes, ncs, cb_n);
++            }
+             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
+ 
+             const float * restrict wp = src1_T + tile_off + cb;

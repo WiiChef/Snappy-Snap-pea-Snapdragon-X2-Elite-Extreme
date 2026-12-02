@@ -1,0 +1,617 @@
+From 16468cdb927a37ad44d860b048b37a95bf09c254 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:36:29 -0500
+Subject: [PATCH 25/42] hexagon: long-context FA decode, merged KV heads and
+ per-worker K/V DMA
+
+HMX f16 flash-attention decode (Qwen3.6-35B-A3B: 2 KV heads of 256, 16 q heads):
+- HTP_FA_FLAG_MERGE_KV: when 2-4 KV heads sit side by side in each cache row
+  (llama's KV cache view, nb[1] == n_kv * nb[2]), read them as one head of
+  n_kv * D so every K/V row is one contiguous DMA run. Q is staged
+  block-diagonally (zeros outside each head's columns) and the O store takes
+  each row's own column block. Strided 512 B rows were half as fast.
+  GGML_HEXAGON_FA_MERGE=0 turns it off.
+- Decode-fused step: softmax on thread 0 runs alongside the V and next-K
+  re-layout on the other threads, and each worker DMAs its own row slice of
+  K and V two blocks ahead on its own DMA queue.
+- HVX FA with more than FA_MAX_KV_BLOCKS blocks is rejected on the host so
+  the op falls back instead of failing on the DSP.
+- test-backend-ops: TBO_FA long-context cases (4k-262k, incl. the exact
+  model layout), TBO_ERR prints the error of passing tests.
+
+FA op at 32k (model layout): 930 -> 488 us; Qwen3.6 Q4_0 tg32 at 32k
+38.2 -> 45.7 tok/s, at 131k 17.8 -> 26.2 tok/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp      |  60 +++--
+ ggml/src/ggml-hexagon/htp/flash-attn-ops.c | 267 +++++++++++++++++++--
+ ggml/src/ggml-hexagon/htp/flash-attn-ops.h |   1 +
+ tests/test-backend-ops.cpp                 |  22 +-
+ 4 files changed, 309 insertions(+), 41 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 8b4f1e6a..b4b54052 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -420,19 +420,46 @@ static bool htp_kparams_solve_flash_attn(
+         const bool has_mask       = (mask != nullptr);
+         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
+ 
++        // Decode with a few KV heads stored side by side in each cache row (llama's KV cache view: nb[1] == n_kv * nb[2]):
++        // read them as one head of n_kv * D so every K/V row is one contiguous DMA run instead of n_kv strided ones.
++        // Q is staged block-diagonally (zeros outside each head's columns); the extra HMX work is free at decode sizes.
++        static const bool opt_fa_merge = [] { const char * e = getenv("GGML_HEXAGON_FA_MERGE"); return !e || atoi(e) != 0; }();
++        const bool merge_kv = opt_fa_merge && !use_w8a8 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mdev_count == 1 &&
++                              n_kv_heads >= 2 && n_kv_heads <= 4 && G * n_kv_heads == neq2 && DK == DV && DK % 64 == 0 &&
++                              k->ne[2] == v->ne[2] && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[3] == 1 &&
++                              k->nb[2] == ggml_row_size(k->type, DK) && k->nb[1] == n_kv_heads * k->nb[2] &&
++                              v->nb[2] == ggml_row_size(v->type, DV) && v->nb[1] == n_kv_heads * v->nb[2] &&
++                              (!has_mask || mask_broadcast) && neq1 * neq2 <= HMX_FP16_TILE_N_ROWS;
++
+         struct hmx_fa_layout_params lp = {};
+-        lp.kernel_type    = use_w8a8 ? HTP_FA_KERNEL_HMX_W8A8 : HTP_FA_KERNEL_HMX_F16;
+-        lp.q_type         = q->type;
+-        lp.gqa_factor     = G;
+-        lp.DK             = DK_pad;
+-        lp.DV             = DV_pad;
+-        lp.n_hvx          = n_hvx;
+-        lp.n_heads        = n_head;
+-        lp.has_mask       = has_mask;
+-        lp.mask_broadcast = mask_broadcast;
+-        lp.has_sinks      = (sinks != nullptr);
+-
+-        if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0) {
++        bool chunk_ok = false;
++        uint32_t n_merge = merge_kv ? n_kv_heads : 1;
++        for (;;) {
++            lp = {};
++            lp.kernel_type    = use_w8a8 ? HTP_FA_KERNEL_HMX_W8A8 : HTP_FA_KERNEL_HMX_F16;
++            lp.q_type         = q->type;
++            lp.gqa_factor     = G * n_merge;
++            lp.DK             = DK_pad * n_merge;
++            lp.DV             = DV_pad * n_merge;
++            lp.n_hvx          = n_hvx;
++            lp.n_heads        = n_head;
++            lp.has_mask       = has_mask;
++            lp.mask_broadcast = mask_broadcast;
++            lp.has_sinks      = (sinks != nullptr);
++            chunk_ok = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
++                       (n_merge == 1 || (lp.Br >= neq1 && (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS));
++            if (chunk_ok || n_merge == 1) {
++                break;
++            }
++            n_merge = 1;
++        }
++        const uint32_t Gm = G * n_merge;
++        if (n_merge > 1) {
++            kparams->flags |= HTP_FA_FLAG_MERGE_KV;
++            kparams->G      = Gm;
++        }
++
++        if (chunk_ok) {
+             kparams->kernel_type = lp.kernel_type;
+             if (logit_softcap == 0.0f) {
+                 kparams->scale         = scale * (float) M_LOG2E;
+@@ -445,14 +472,14 @@ static bool htp_kparams_solve_flash_attn(
+             kparams->Bc                   = lp.Bc;
+             kparams->n_kv_blocks          = (nek1 + lp.Bc - 1) / lp.Bc;
+             kparams->n_hvx                = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+-            kparams->u.hmx.g_br           = hex_align_up(G * lp.Br, use_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
++            kparams->u.hmx.g_br           = hex_align_up(Gm * lp.Br, use_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
+             kparams->u.hmx.mask_broadcast = mask_broadcast ? 1 : 0;
+             // vtcm_mask_buf is single-buffered for non-broadcast masks, so disable block pipelining.
+             kparams->u.hmx.pipeline       = (kparams->n_kv_blocks >= 3 && n_hvx >= 2 && (!has_mask || mask_broadcast)) ? 1 : 0;
+             lp.n_hvx                      = kparams->n_hvx;
+             lp.pipeline                   = (kparams->u.hmx.pipeline != 0);
+             kparams->vtcm_size            = hmx_fa_compute_vtcm_usage(&lp);
+-            kparams->u.hmx.div_G          = init_fastdiv_values(G);
++            kparams->u.hmx.div_G          = init_fastdiv_values(Gm);
+             if (mask) {
+                 kparams->src3_div2 = init_fastdiv_values(mask->ne[2]);
+                 kparams->src3_div3 = init_fastdiv_values(mask->ne[3]);
+@@ -466,6 +493,11 @@ static bool htp_kparams_solve_flash_attn(
+     kparams->Bc          = 64;
+     kparams->n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
+     kparams->n_hvx       = n_hvx;
++    if (kparams->n_kv_blocks > FA_MAX_KV_BLOCKS) {
++        // the HVX kernel rejects longer KV (it would fail at run time with NO-SUPPORT); leave it to the CPU
++        kparams->kernel_type = HTP_FA_KERNEL_UNSUPPORTED;
++        return false;
++    }
+ 
+     const size_t size_q_row_padded = hex_round_up(htp_tensor_get_row_size(q->type, q->ne[0]), 128);
+     const size_t size_k_row_padded = hex_round_up(k->ne[0] * 2, 128);
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index bb0cd2c9..b79ca437 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -167,6 +167,8 @@ struct hmx_fa_context {
+     __fp16 *     vtcm_o_tiles[2];      // O ping-pong [g_br, D]
+     __fp16 *     vtcm_k_fp16[2];       // K DMA double-buffer [Bc, D]
+     __fp16 *     vtcm_v_fp16[2];       // V DMA double-buffer [Bc, D]
++    uint32_t     o_go;                 // HTP_FA_FLAG_MERGE_KV: query heads per real KV head (0: not merged)
++    uint32_t     o_dv;                 // HTP_FA_FLAG_MERGE_KV: real V head dim (output row width)
+     __fp16 *     vtcm_k_tiles[2];      // K tiles (transposed, double-buffered)
+     __fp16 *     vtcm_v_tiles[2];      // V tiles (column-major, double-buffered)
+     __fp16 *     vtcm_s_tiles[2];      // S = QK^T [g_br, Bc] (double-buffered)
+@@ -1550,7 +1552,7 @@ static void fa_phase_q_load(struct hmx_fa_context *   factx,
+     args.n_rows_g = n_rows_g;
+     args.rows_per_t = rows_per_t;
+     args.n_rows_q = n_rows_q;
+-    args.q_transposed = q->nb[1] < q->nb[2];
++    args.q_transposed = factx->o_go ? false : q->nb[1] < q->nb[2];  // merged: Q staged row-major by fa_push_q_dma_merged
+     atomic_init(&args.barrier, n);
+     work_queue_run(wp, factx->is_w8a8 ? fa_w8a8_q_prep_thread : fa_q_load_thread, &args, n);
+ }
+@@ -1572,7 +1574,7 @@ static void fa_o_store_thread_f32(const htp_thread_t * th, unsigned int n, unsig
+ 
+     const size_t n_rows     = args->n_rows;
+     const size_t G          = factx->G;
+-    const size_t DV         = factx->DV;
++    const size_t DV         = factx->o_go ? factx->o_dv : factx->DV;  // output row width
+     const size_t rows_per_t = args->rows_per_t;
+     const size_t start      = (size_t) i * rows_per_t;
+     const size_t end        = hex_smin(start + rows_per_t, n_rows);
+@@ -1589,13 +1591,16 @@ static void fa_o_store_thread_f32(const htp_thread_t * th, unsigned int n, unsig
+     const size_t   row_off    = args->row_off;
+     const size_t   DV_pad     = factx->DV_pad;
+     const size_t   row_bytes  = DV * sizeof(float);
++    // merged KV heads: row r's head sits in column block (r % G) / o_go of the n_kv * DV wide O tiles
++    const size_t   grp_cols   = factx->o_go ? DV : 0;
+ 
+     for (size_t rl = start; rl < end; ++rl) {
+         const size_t   r             = row_off + rl;
+         float *        out           = (float *) (vtcm_dst + rl * row_bytes);
+         const size_t   r0            = r / HMX_FP16_TILE_N_ROWS;
+         const size_t   r1            = r % HMX_FP16_TILE_N_ROWS;
+-        const __fp16 * tile_row_base = o_tile_src + r0 * HMX_FP16_TILE_N_ROWS * DV_pad;
++        const __fp16 * tile_row_base = o_tile_src + r0 * HMX_FP16_TILE_N_ROWS * DV_pad +
++                                       (grp_cols ? ((r % G) / factx->o_go) * (grp_cols / 32) * HMX_FP16_TILE_N_ELMS : 0);
+ 
+         for (uint32_t d = 0; d < DV / 32; ++d) {
+             const HVX_Vector * in_tile = (const HVX_Vector *) (tile_row_base + d * HMX_FP16_TILE_N_ELMS);
+@@ -1625,7 +1630,7 @@ static void fa_o_store_thread_f16(const htp_thread_t * th, unsigned int n, unsig
+     const size_t n_rows     = args->n_rows;
+     const size_t rows_per_t = args->rows_per_t;
+     const size_t G          = factx->G;
+-    const size_t DV         = factx->DV;
++    const size_t DV         = factx->o_go ? factx->o_dv : factx->DV;  // output row width
+     const size_t start      = (size_t) i * rows_per_t;
+     const size_t end        = hex_smin(start + rows_per_t, n_rows);
+ 
+@@ -1641,13 +1646,16 @@ static void fa_o_store_thread_f16(const htp_thread_t * th, unsigned int n, unsig
+     const size_t   row_off    = args->row_off;
+     const size_t   DV_pad     = factx->DV_pad;
+     const size_t   row_bytes  = DV * sizeof(__fp16);
++    // merged KV heads: row r's head sits in column block (r % G) / o_go of the n_kv * DV wide O tiles
++    const size_t   grp_cols   = factx->o_go ? DV : 0;
+ 
+     for (size_t rl = start; rl < end; ++rl) {
+         const size_t   r             = row_off + rl;
+         __fp16 *       out           = (__fp16 *) (vtcm_dst + rl * row_bytes);
+         const size_t   r0            = r / HMX_FP16_TILE_N_ROWS;
+         const size_t   r1            = r % HMX_FP16_TILE_N_ROWS;
+-        const __fp16 * tile_row_base = o_tile_src + r0 * HMX_FP16_TILE_N_ROWS * DV_pad;
++        const __fp16 * tile_row_base = o_tile_src + r0 * HMX_FP16_TILE_N_ROWS * DV_pad +
++                                       (grp_cols ? ((r % G) / factx->o_go) * (grp_cols / 32) * HMX_FP16_TILE_N_ELMS : 0);
+ 
+         for (uint32_t d = 0; d < DV / 64; ++d) {
+             const __fp16 *     in_dtile = tile_row_base + d * HMX_FP16_TILE_N_ELMS * 2;
+@@ -1736,7 +1744,7 @@ static void fa_phase_o_store(struct hmx_fa_context *   factx,
+                              uint32_t                  ib3,
+                              size_t                    n_rows_g) {
+     work_queue_t      wp        = factx->octx->ctx->hvx_queue;
+-    const size_t      row_bytes = factx->DV * (factx->is_dst_fp32 ? sizeof(float) : sizeof(__fp16));
++    const size_t      row_bytes = (factx->o_go ? factx->o_dv : factx->DV) * (factx->is_dst_fp32 ? sizeof(float) : sizeof(__fp16));
+     work_queue_func_t store_fn  = factx->is_dst_fp32 ? fa_o_store_thread_f32 : fa_o_store_thread_f16;
+ 
+     size_t max_rows = factx->o_tile_bytes / row_bytes;
+@@ -2770,11 +2778,7 @@ static void fa_w8a8_softmax_thread(const htp_thread_t * th, unsigned int n, unsi
+                          args->has_alibi, factx->has_softcap);
+ }
+ 
+-static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
+-                                         fa_softmax_args_t *     sargs,
+-                                         size_t                  n_row_tiles,
+-                                         size_t                  n_row_tiles_g_br) {
+-    work_queue_t wp = factx->octx->ctx->hvx_queue;
++static work_queue_func_t fa_softmax_select(struct hmx_fa_context * factx, fa_softmax_args_t * sargs, uint32_t * n_use_out) {
+     const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
+ 
+     work_queue_func_t softmax_fn;
+@@ -2799,7 +2803,93 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
+         n_use = (uint32_t) hex_smin((size_t) factx->n_hvx, n_row_vec_cnt);
+         sargs->thread_div = init_fastdiv_values(n_use);
+     }
+-    work_queue_run(wp, softmax_fn, sargs, n_use);
++    *n_use_out = n_use;
++    return softmax_fn;
++}
++
++static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
++                                         fa_softmax_args_t *     sargs,
++                                         size_t                  n_row_tiles,
++                                         size_t                  n_row_tiles_g_br) {
++    uint32_t n_use;
++    work_queue_func_t softmax_fn = fa_softmax_select(factx, sargs, &n_use);
++    work_queue_run(factx->octx->ctx->hvx_queue, softmax_fn, sargs, n_use);
++    (void) n_row_tiles;
++    (void) n_row_tiles_g_br;
++}
++
++// Decode (few query rows): softmax fits one HVX thread, so run it on thread 0 while the other threads re-layout the
++// current block's V and the next block's K into HMX tiles (otherwise three serial phases per KV block).
++typedef struct {
++    work_queue_func_t   sm_fn;
++    fa_softmax_args_t * sargs;
++    fa_v_int_args_t *   vargs;
++    fa_k_int_args_t *   kargs;      // NULL: no next block
++    bool                k_wait;     // kargs' raw K rows were DMA'd by each worker itself (wait on its own queue first)
++    bool                v_wait;     // same for vargs' raw V rows
++    // V block after next, fetched per worker into the raw V buffer it just re-laid (v2_rows == 0: none)
++    dma_addr_t          v2_src;
++    uint32_t            v2_rows;
++    uint32_t            v2_rows_per_t;
++    size_t              v_nb1;
++    size_t              v_row;
++    size_t              v_row_pad;
++    // K block after next, fetched per worker on its own DMA queue (k2_rows == 0: none)
++    dma_addr_t          k2_src;     // DDR address of the block's first row for this kv head
++    uint8_t *           k2_dst;     // raw K buffer in VTCM
++    uint32_t            k2_rows;
++    uint32_t            k2_rows_per_t;
++    size_t              k_nb1;      // DDR row stride
++    size_t              k_row;      // bytes per row
++    size_t              k_row_pad;  // VTCM row stride
++} fa_dec_fused_args_t;
++
++// K slice [start, end) of a block that worker w (of nw) re-lays out: same split as fa_k_interleave_thread.
++static inline void fa_dec_k_slice(uint32_t rows, uint32_t rows_per_t, uint32_t w, uint32_t * start, uint32_t * end) {
++    *start = w * rows_per_t;
++    *end   = (*start < rows) ? (uint32_t) hex_smin(*start + rows_per_t, rows) : *start;
++}
++
++static void fa_dec_fused_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
++    fa_dec_fused_args_t * a = (fa_dec_fused_args_t *) data;
++    if (i == 0) {
++        a->sm_fn(th, 1, 0, a->sargs);
++        return;
++    }
++    const uint32_t nw = n - 1, w = i - 1;
++    uint32_t       s, e;
++    // per-worker queue order: each step pushes K(s+2) then V(s+2); step s pops V(s) then K(s+1)
++    if (a->v_wait) {
++        fa_dec_k_slice(a->vargs->kv_rows, a->vargs->rows_per_t, w, &s, &e);
++        if (s < e) {
++            dma_queue_pop(th->dma_q);
++        }
++    }
++    if (a->kargs && a->k_wait) {
++        fa_dec_k_slice(a->kargs->kv_rows, a->kargs->rows_per_t, w, &s, &e);
++        if (s < e) {
++            dma_queue_pop(th->dma_q);
++        }
++    }
++    if (a->k2_rows) {  // raw K buffer of block s was re-laid last step: free
++        fa_dec_k_slice(a->k2_rows, a->k2_rows_per_t, w, &s, &e);
++        if (s < e) {
++            dma_queue_push(th->dma_q, dma_make_data(a->k2_dst + (size_t) s * a->k_row_pad, a->k2_src + (dma_addr_t) s * a->k_nb1),
++                           a->k_row_pad, a->k_nb1, a->k_row, e - s);
++        }
++    }
++    fa_v_interleave_thread(th, nw, w, a->vargs);
++    if (a->v2_rows) {  // this worker's rows of the raw V buffer are free now (each worker re-lays only its own rows)
++        fa_dec_k_slice(a->v2_rows, a->v2_rows_per_t, w, &s, &e);
++        if (s < e) {
++            uint8_t * dst = (uint8_t *) a->vargs->v_src;
++            dma_queue_push(th->dma_q, dma_make_data(dst + (size_t) s * a->v_row_pad, a->v2_src + (dma_addr_t) s * a->v_nb1),
++                           a->v_row_pad, a->v_nb1, a->v_row, e - s);
++        }
++    }
++    if (a->kargs) {
++        fa_k_interleave_thread(th, nw, w, a->kargs);
++    }
+ }
+ 
+ typedef struct {
+@@ -3266,6 +3356,27 @@ static inline void fa_push_q_dma(dma_queue *               dma_q,
+     }
+ }
+ 
++// HTP_FA_FLAG_MERGE_KV: stage Q block-diagonally as rows of n_kv * DKo: query head g of real KV head j fills
++// columns [j * DKo, (j + 1) * DKo) and the rest stays zero, so Q . [K_0 | K_1 | ...] gives each head its own scores.
++static void fa_push_q_dma_merged(dma_queue * dma_q, const struct htp_tensor * q, void * vtcm_q_dma, uint32_t q_start, uint32_t ib3,
++                                 uint32_t Gm, uint32_t Go, uint32_t n_rows_q, size_t elt, uint32_t DKo, size_t row_bytes_m) {
++    hvx_splat_u8_a((char *) vtcm_q_dma, 0, hex_align_up((size_t) n_rows_q * Gm * row_bytes_m, 128));
++    const uint32_t n_grp = Gm / Go;
++    for (uint32_t t = 0; t < n_rows_q; ++t) {
++        for (uint32_t j = 0; j < n_grp; ++j) {
++            uint8_t *        d = (uint8_t *) vtcm_q_dma + (size_t) (t * Gm + j * Go) * row_bytes_m + (size_t) j * DKo * elt;
++            const dma_addr_t s = q->data + (q_start + t) * q->nb[1] + (j * Go) * q->nb[2] + ib3 * q->nb[3];
++            if (!dma_queue_push(dma_q, dma_make_data(d, s), row_bytes_m, q->nb[2], DKo * elt, Go)) {
++                dma_queue_pop(dma_q);
++                dma_queue_push(dma_q, dma_make_data(d, s), row_bytes_m, q->nb[2], DKo * elt, Go);
++            }
++        }
++    }
++    while (dma_queue_depth(dma_q) > 2) {
++        dma_queue_pop(dma_q);
++    }
++}
++
+ static void fa_push_mask_dma_gqa(
+     dma_queue *               dma_q,
+     const struct htp_tensor * mask,
+@@ -3298,15 +3409,21 @@ static void fa_pop_mask_dma_gqa(dma_queue * dma_q, uint32_t G) {
+ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor * k, const struct htp_tensor * v, const struct htp_tensor * mask,
+                                      uint32_t b, size_t Bc, size_t size_k_row_padded, size_t size_k_row, size_t size_v_row_padded, size_t size_v_row,
+                                      uint32_t ik2, uint32_t ik3, uint32_t iv2, uint32_t iv3, uint32_t q_start, uint32_t im3, uint32_t kv_head, uint32_t G,
+-                                     size_t m_line_bytes, size_t n_rows_q, size_t nek1, size_t prefetch_buf, struct hmx_fa_context * factx) {
++                                     size_t m_line_bytes, size_t n_rows_q, size_t nek1, size_t prefetch_buf, struct hmx_fa_context * factx,
++                                     bool with_k, bool with_v, bool with_m) {
+     const uint32_t  prefetch_start = b * Bc;
+     const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
+-    const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+-    dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
+-    const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+-    dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row, prefetch_rows);
++    if (with_k) {
++        const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
++        dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
++    }
++    if (with_v) {
++        const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
++        dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row,
++                      prefetch_rows);
++    }
+ 
+-    if (mask) {
++    if (mask && with_m) {
+         if (__builtin_expect(factx->mask_broadcast, true)) {
+             const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + prefetch_start * sizeof(__fp16);
+             dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], prefetch_rows * sizeof(__fp16), n_rows_q);
+@@ -3334,8 +3451,26 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
++    const struct htp_fa_kernel_params * kparams_m = (const struct htp_fa_kernel_params *) octx->kernel_params;
++    const bool                          merge_kv  = (kparams_m->flags & HTP_FA_FLAG_MERGE_KV) != 0;
++    const uint32_t                      DV_out    = v->ne[0];
++    const uint32_t                      G_out     = merge_kv ? kparams_m->G / k->ne[2] : 0;
++    struct htp_tensor                   k_m, v_m;
++    if (merge_kv) {  // adjacent KV heads -> one head of n_kv * D with contiguous rows (host checked nb[1] == n_kv * nb[2])
++        k_m       = *k;
++        k_m.ne[0] = k->ne[0] * k->ne[2];
++        k_m.ne[2] = 1;
++        k_m.nb[2] = k->nb[3];
++        v_m       = *v;
++        v_m.ne[0] = v->ne[0] * v->ne[2];
++        v_m.ne[2] = 1;
++        v_m.nb[2] = v->nb[3];
++        k         = &k_m;
++        v         = &v_m;
++    }
++
+     // Dimensions
+-    const uint32_t neq0 = q->ne[0];  // head_dim (DK)
++    const uint32_t neq0 = merge_kv ? k->ne[0] : q->ne[0];  // head_dim (DK; merged: n_kv * DK)
+     const uint32_t neq1 = q->ne[1];  // n_tokens
+     const uint32_t neq2 = q->ne[2];  // n_heads
+     const uint32_t neq3 = q->ne[3];  // n_seqs
+@@ -3407,6 +3542,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     const uint32_t Bc = factx.Bc;
+     const uint32_t g_br = factx.g_br;
+     const bool pipeline = factx.pipeline;
++    factx.o_go    = G_out;
++    factx.o_dv    = DV_out;
+     const uint32_t n_hvx = factx.n_hvx;
+     const uint32_t G = factx.G;
+ 
+@@ -3650,7 +3787,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                 // 1. Push Q and KV DMAs for the first kv_head of this q_start block.
+                 // Subsequent kv_head iterations are enqueued early at the end of the previous iteration.
+                 if (kv_head == kv_head_min) {
+-                    fa_push_q_dma(dma_q, q, factx.vtcm_q_dma, q_start, kv_head, ib3, factx.G, n_rows_q, q_elem_row_bytes, q_transposed);
++                    if (merge_kv) {
++                        fa_push_q_dma_merged(dma_q, q, factx.vtcm_q_dma, q_start, ib3, factx.G, G_out, n_rows_q, qo_element_size, q->ne[0],
++                                             q_elem_row_bytes);
++                    } else {
++                        fa_push_q_dma(dma_q, q, factx.vtcm_q_dma, q_start, kv_head, ib3, factx.G, n_rows_q, q_elem_row_bytes, q_transposed);
++                    }
+ 
+                     if (n_active_blocks > 0) {
+                         const dma_addr_t k_src = k->data + b0_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+@@ -3702,7 +3844,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                     // Prefetch second active block early if there are multiple active blocks
+                     if (n_active_blocks > 1) {
+                         fa_prefetch_block(dma_q, k, v, mask, active_blocks[1], Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+-                                          ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, 1, &factx);
++                                          ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, 1, &factx, true, true, true);
+                     }
+ 
+                     // Prep and start QK-dot(0)
+@@ -3730,15 +3872,24 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[0]));
+                     }
+ 
++                    // decode: softmax needs one thread -> overlap it with the V/K re-layout (fa_dec_fused_thread)
++                    const bool dec_fused = !factx.is_w8a8 && factx.n_hvx >= 3 && hmx_ceil_div(n_rows_g, 64) < 2;
++
+                     for (uint32_t step = 0; step < n_active_blocks; ++step) {
+                         const uint32_t kv_blk      = active_blocks[step];
+                         const uint32_t kv_start    = kv_blk * Bc;
+                         const uint32_t kv_rows     = hex_smin(Bc, nek1 - kv_start);
+                         const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
++                        void *         fused_next_k     = NULL;
++                        uint32_t       fused_next_start = 0;
++                        uint32_t       fused_next_rows  = 0;
+ 
+                         // ---- 1. Pop and run V-prep for current block ----
+-                        void * curr_v = (void *) dma_queue_pop(dma_q).dst;
+-                        fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[buf_idx], n_tiles_per_bc, kv_start, buf_idx);
++                        // decode-fused: V blocks >= 2 are fetched by the workers on their own DMA queues
++                        void * curr_v = (dec_fused && step >= 2) ? (void *) factx.vtcm_v_fp16[buf_idx] : (void *) dma_queue_pop(dma_q).dst;
++                        if (!dec_fused) {
++                            fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[buf_idx], n_tiles_per_bc, kv_start, buf_idx);
++                        }
+ 
+                         // ---- 2. Pop and run mask-prep for current block ----
+                         __fp16 * current_mask_vtcm = NULL;
+@@ -3790,7 +3941,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                             const uint32_t next_rows  = hex_smin(Bc, nek1 - next_start);
+                             const size_t   next_buf   = 1 - buf_idx;
+ 
+-                            void * next_k = (void *) dma_queue_pop(dma_q).dst;
++                            // decode-fused: K blocks >= 2 are fetched by the workers on their own DMA queues
++                            void * next_k = (dec_fused && step >= 1) ? (void *) factx.vtcm_k_fp16[next_buf] : (void *) dma_queue_pop(dma_q).dst;
++                            if (dec_fused) {
++                                fused_next_k     = next_k;
++                                fused_next_start = next_start;
++                                fused_next_rows  = next_rows;
++                            } else {
+                             fa_phase_k_interleave(&factx, next_rows, k_src_stride, next_k, next_start, next_buf);
+ 
+                             if (factx.is_w8a8) {
+@@ -3813,6 +3970,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                                 qk_job[next_buf].hmx_scales     = factx.vtcm_hmx_scales_qk;
+                                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
+                             }
++                            }
+                         }
+ 
+                         // ---- 5. Wait for current block's QK-dot to finish ----
+@@ -3842,7 +4000,63 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         sargs.slopes               = factx.vtcm_slopes;
+ 
+                         // Run Softmax on HVX (blocking call)
+-                        fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
++                        if (dec_fused) {
++                            const uint32_t      nw = factx.n_hvx - 1;
++                            uint32_t            n_sm;
++                            fa_dec_fused_args_t fargs;
++                            fargs.sm_fn = fa_softmax_select(&factx, &sargs, &n_sm);
++                            // V split by the full block size, so V(step + 2)'s per-worker slices never reach rows another worker is still re-laying
++                            const uint32_t      v_rows_per_t = hex_align_up(hmx_ceil_div((uint32_t) Bc, nw), 2);
++                            fa_v_int_args_t vargs = { &factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[buf_idx], n_tiles_per_bc,
++                                                      kv_start, v_rows_per_t, buf_idx };
++                            fa_k_int_args_t kargs = { 0 };
++                            if (fused_next_k) {
++                                const uint32_t nct = hmx_ceil_div(fused_next_rows, HMX_FP16_TILE_N_ROWS);
++                                kargs = (fa_k_int_args_t) { &factx, fused_next_rows, k_src_stride, fused_next_k, fused_next_start,
++                                                            hmx_ceil_div(nct, nw) * HMX_FP16_TILE_N_ROWS, 1 - buf_idx };
++                            }
++                            fargs.sargs   = &sargs;
++                            fargs.vargs   = &vargs;
++                            fargs.kargs   = fused_next_k ? &kargs : NULL;
++                            fargs.k_wait  = (step >= 1);
++                            fargs.v_wait  = (step >= 2);
++                            fargs.k2_rows = 0;
++                            fargs.v2_rows = 0;
++                            if (step + 2 < n_active_blocks) {
++                                const uint32_t b2_start = active_blocks[step + 2] * Bc;
++                                const uint32_t b2_rows  = hex_smin(Bc, nek1 - b2_start);
++                                const uint32_t nct2     = hmx_ceil_div(b2_rows, HMX_FP16_TILE_N_ROWS);
++                                fargs.k2_src        = k->data + b2_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
++                                fargs.k2_dst        = (uint8_t *) factx.vtcm_k_fp16[buf_idx];
++                                fargs.k2_rows       = b2_rows;
++                                fargs.k2_rows_per_t = hmx_ceil_div(nct2, nw) * HMX_FP16_TILE_N_ROWS;
++                                fargs.k_nb1         = k->nb[1];
++                                fargs.k_row         = size_k_row;
++                                fargs.k_row_pad     = size_k_row_padded;
++                                fargs.v2_src        = v->data + b2_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
++                                fargs.v2_rows       = b2_rows;
++                                fargs.v2_rows_per_t = v_rows_per_t;
++                                fargs.v_nb1         = v->nb[1];
++                                fargs.v_row         = size_v_row;
++                                fargs.v_row_pad     = size_v_row_padded;
++                            }
++                            work_queue_run(factx.octx->ctx->hvx_queue, fa_dec_fused_thread, &fargs, factx.n_hvx);
++
++                            if (fused_next_k) {  // next block's QK-dot, queued behind PV(step - 1)
++                                const size_t next_buf = 1 - buf_idx;
++                                qk_job[next_buf].q_tiles        = factx.vtcm_q_tiles;
++                                qk_job[next_buf].k_tiles        = factx.vtcm_k_tiles[next_buf];
++                                qk_job[next_buf].s_tiles        = factx.vtcm_s_tiles[next_buf];
++                                qk_job[next_buf].n_row_tiles    = n_row_tiles;
++                                qk_job[next_buf].n_col_tiles    = hmx_ceil_div(fused_next_rows, HMX_FP16_TILE_N_COLS);
++                                qk_job[next_buf].n_dot_tiles    = DK_pad / 32;
++                                qk_job[next_buf].n_tiles_per_bc = n_tiles_per_bc;
++                                qk_job[next_buf].hmx_scales     = factx.vtcm_hmx_scales_qk;
++                                hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
++                            }
++                        } else {
++                            fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
++                        }
+ 
+                         // Wait for HMX O update / PV for step - 1 to finish
+                         if (step > 0) {
+@@ -3857,7 +4071,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         // Prefetch block step + 2
+                         if (step + 2 < n_active_blocks) {
+                             fa_prefetch_block(dma_q, k, v, mask, active_blocks[step + 2], Bc, size_k_row_padded, size_k_row, size_v_row_padded, size_v_row,
+-                                              ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, buf_idx, &factx);
++                                              ik2, ik3, iv2, iv3, q_start, im3, kv_head, G, m_line_bytes, n_rows_q, nek1, buf_idx, &factx,
++                                              !dec_fused, !dec_fused, true);
+                         }
+ 
+                         buf_idx = 1 - buf_idx;
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+index 32f15dde..f2d66da2 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+@@ -42,6 +42,7 @@ enum htp_fa_kernel_type {
+ 
+ // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
+ #define HTP_FA_FLAG_TEAM_SPLIT 0x01
++#define HTP_FA_FLAG_MERGE_KV   0x02  // HMX: adjacent KV heads read as one head of n_kv*D (block-diagonal Q)
+ 
+ static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
+                                      uint32_t * n_teams, uint32_t * team_size) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 5b8004ea..97c3bc3b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1612,6 +1612,9 @@ struct test_case {
+             }
+ 
+             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
++            if (getenv("TBO_ERR")) {
++                printf("[%s] ERR = %.9f ", ggml_op_desc(t1), err);
++            }
+             if (err > ud->tc->max_err(ud->backend1)) {
+                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+                 //for (int i = 0; i < (int) f1.size(); i++) {
+@@ -12077,6 +12080,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+     std::default_random_engine rng(0);
+ 
++    if (getenv("TBO_FA")) {  // Qwen3.6-35B-A3B attention: 16 q heads / 2 kv heads, head dim 256, long-context decode
++        const int64_t kv_max = getenv("TBO_FA_MAX") ? atoll(getenv("TBO_FA_MAX")) : 262144;
++        for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++            for (int64_t kv : {4096, 32768, 131072, 262144}) {
++                if (kv > kv_max) continue;
++                // permute {0,2,1,3}: K/V rows interleaved by head, as in llama's KV cache view (512 B rows, 1024 B stride)
++                for (std::array<int32_t, 4> perm : {std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3}}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f,
++                                                                    GGML_PREC_F32, t, t, perm));
++                }
++                // exact model layout: permuted, no 2x view padding (nb1 = 1024)
++                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f,
++                                                                GGML_PREC_F32, t, t, {0, 2, 1, 3}, false));
++            }
++        }
++        return test_cases;
++    }
+     if (getenv("TBO_SK")) {  // decode GEMV split-K + balanced MoE NX (n = 1)
+         if (getenv("TBO_BW")) {  // large decode GEMVs: NPU DDR streaming ceiling
+             for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q6_K}) {
+@@ -15680,7 +15700,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+ // Test cases for performance evaluation: should be representative of real-world use cases
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+-    if (getenv("TBO_SK") || getenv("TBO_LUT")) {
++    if (getenv("TBO_SK") || getenv("TBO_LUT") || getenv("TBO_FA")) {
+         return make_test_cases_eval();  // the env-selected shape lists, timed
+     }
+     std::vector<std::unique_ptr<test_case>> test_cases;

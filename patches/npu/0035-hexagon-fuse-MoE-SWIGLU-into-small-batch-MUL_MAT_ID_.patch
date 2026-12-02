@@ -1,0 +1,114 @@
+From d3d9001f1a23969fed4c4529a7e190e6026541a5 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:02:38 -0500
+Subject: [PATCH 35/42] hexagon: fuse MoE SWIGLU into small-batch MUL_MAT_ID_NX
+ (verify batches)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp   |  6 ++-
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 60 ++++++++++++++++++++++++++
+ 2 files changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 8626a4dd..5d42caed 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1560,7 +1560,7 @@ static void htp_fuse_moe_glu(const struct ggml_hexagon_session * sess, std::vect
+         const ggml_tensor * og = m.outputs[0];
+         const ggml_tensor * ou = m.outputs[1];
+         const ggml_tensor * act = m.inputs[2];
+-        if (ggml_nrows(act) != 1) continue;  // decode: the pipelined matvec path
++        if (ggml_nrows(act) > 8) continue;  // decode and small verify batches (in-kernel epilogue)
+         if (g.inputs[0] != og || g.inputs[1] != ou || ggml_get_op_params_i32(g.node, 1) != 0) continue;
+         const ggml_tensor * out = g.outputs[0];
+         auto ok_type = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32; };
+@@ -1583,7 +1583,9 @@ static void htp_fuse_moe_glu(const struct ggml_hexagon_session * sess, std::vect
+         cand.kparams<htp_mm_kernel_params>()->glu_op = (uint8_t) HTP_OP_GLU_SWIGLU;
+         cand.outputs.push_back(out);
+         cand.fused.push_back(g.node);
+-        if (!htp_kparams_solve(sess, cand)) continue;
++        if (!htp_kparams_solve(sess, cand)) {
++            continue;
++        }
+         nodes[i] = std::move(cand);
+         nodes.erase(nodes.begin() + (ptrdiff_t) (i + 1));
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 6f74cb29..90fa75ed 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -2496,6 +2496,36 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             #undef MID_NEXT
+             #undef MID_SKIP
+             const uint32_t cap = dma_queue_capacity(dma_q);
++            if (kparams->glu_op == HTP_OP_GLU_SWIGLU && n_weights == 2 && octx->dsts[2]) {
++                // fused SWIGLU per route from the resident gate/up slices
++                const struct htp_tensor * dg = octx->dsts[2];
++                const uint32_t o_esz = (dg->type == HTP_TYPE_F16) ? 2 : 4;
++                uint8_t * scratch = vtcm_src0_ptr;  // weight ring is drained by now
++                if (r0[0] < r1[0]) {
++                    const uint32_t n_all = MIN(r1[0], (uint32_t) dg->ne[0]) - r0[0];
++                    uint32_t gbase = 0;
++                    for (uint32_t a = 0; a < n_as; ++a) {
++                        const uint32_t cne1 = matrix_row_counts[a];
++                        for (uint32_t r = 0; r < cne1; ++r) {
++                            struct mmid_row_mapping rm = MMID_MATRIX_ROW(a, r);
++                            for (uint32_t c = 0; c < n_all; c += MM_GLU_CHUNK) {
++                                const uint32_t n = MIN(MM_GLU_CHUNK, n_all - c);
++                                uint8_t * g = vtcm_dst_ptr + slot[0] + (size_t) (gbase + r) * route_bytes[0] + (size_t) c * esz[0];
++                                uint8_t * u = vtcm_dst_ptr + slot[1] + (size_t) (gbase + r) * route_bytes[1] + (size_t) c * esz[1];
++                                const uint8_t * o = mm_swiglu_chunk(scratch, g, esz[0], u, esz[1], o_esz, n);
++                                if (dma_queue_depth(dma_q) + 2 >= cap) dma_queue_pop(dma_q);
++                                dma_queue_push(dma_q, dma_make_data(dg->data + (dma_addr_t) rm.i1 * dg->nb[1] + (dma_addr_t) rm.i2 * dg->nb[2] +
++                                                                    (dma_addr_t) (r0[0] + c) * o_esz, o),
++                                               n * o_esz, n * o_esz, n * o_esz, 1);
++                                if (o != g) dma_queue_flush(dma_q);  // scratch result is reused by the next chunk
++                            }
++                        }
++                        gbase += cne1;
++                    }
++                }
++                dma_queue_flush(dma_q);
++                return;
++            }
+             uint32_t base = 0;
+             for (uint32_t a = 0; a < n_as; ++a) {
+                 const uint32_t cne1 = matrix_row_counts[a];
+@@ -2596,6 +2626,36 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             }
+         }
+     }
++
++    // fused SWIGLU fallback: from the DDR gate/up outputs this thread wrote
++    if (kparams->glu_op == HTP_OP_GLU_SWIGLU && n_weights == 2 && octx->dsts[2] && octx->ctx->mdev.count <= 1) {
++        dma_queue * dma_q = th->dma_q;
++        dma_queue_flush(dma_q);
++        const struct htp_tensor * dg = octx->dsts[2];
++        const struct htp_tensor * d0 = octx->dsts[0];
++        const struct htp_tensor * d1 = octx->dsts[1];
++        const uint32_t g_esz = (d0->type == HTP_TYPE_F16) ? 2 : 4;
++        const uint32_t u_esz = (d1->type == HTP_TYPE_F16) ? 2 : 4;
++        const uint32_t o_esz = (dg->type == HTP_TYPE_F16) ? 2 : 4;
++        const uint32_t per = hex_round_up(fastdiv(octx->src[0]->ne[1] + nth - 1, &octx->n_hvx_div), 32);
++        const uint32_t a0  = per * ith;
++        const uint32_t a1  = MIN(MIN(a0 + per, (uint32_t) octx->src[0]->ne[1]), (uint32_t) dg->ne[0]);
++        uint8_t * g = vtcm_src0_ptr;
++        uint8_t * u = g + MM_GLU_CHUNK * 4;
++        uint8_t * scratch = u + MM_GLU_CHUNK * 4;
++        for (uint32_t a = 0; a < n_as && a0 < a1; ++a) {
++            for (uint32_t r = 0; r < matrix_row_counts[a]; ++r) {
++                struct mmid_row_mapping rm = MMID_MATRIX_ROW(a, r);
++                for (uint32_t c = a0; c < a1; c += MM_GLU_CHUNK) {
++                    const uint32_t n = MIN(MM_GLU_CHUNK, a1 - c);
++                    dma_sync_read(dma_q, g, d0->data + (dma_addr_t) rm.i1 * d0->nb[1] + (dma_addr_t) rm.i2 * d0->nb[2] + (dma_addr_t) c * g_esz, n * g_esz);
++                    dma_sync_read(dma_q, u, d1->data + (dma_addr_t) rm.i1 * d1->nb[1] + (dma_addr_t) rm.i2 * d1->nb[2] + (dma_addr_t) c * u_esz, n * u_esz);
++                    const uint8_t * o = mm_swiglu_chunk(scratch, g, g_esz, u, u_esz, o_esz, n);
++                    dma_sync_write(dma_q, dg->data + (dma_addr_t) rm.i1 * dg->nb[1] + (dma_addr_t) rm.i2 * dg->nb[2] + (dma_addr_t) c * o_esz, o, n * o_esz);
++                }
++            }
++        }
++    }
+ }
+ 
+ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type) {

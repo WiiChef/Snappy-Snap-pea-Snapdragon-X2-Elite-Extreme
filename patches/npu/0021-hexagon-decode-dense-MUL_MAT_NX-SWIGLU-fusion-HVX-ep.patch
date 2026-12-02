@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 64310d4e158f5d3828c842726fe872b9f9e13f28 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 19:35:20 -0500
-Subject: [PATCH 21/22] hexagon: decode dense MUL_MAT_NX + SWIGLU fusion (HVX
+Subject: [PATCH 21/42] hexagon: decode dense MUL_MAT_NX + SWIGLU fusion (HVX
  epilogue on VTCM-resident gate/up)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -214,6 +214,3 @@ index 532c6fb0..a710d90e 100644
  static const uint8_t * mm_swiglu_chunk(uint8_t * scratch, uint8_t * g, uint32_t g_esz, const uint8_t * u, uint32_t u_esz,
                                         uint32_t o_esz, uint32_t n) {
      if (g_esz == 2 && u_esz == 2 && o_esz == 2) {
--- 
-2.55.0.windows.5
-

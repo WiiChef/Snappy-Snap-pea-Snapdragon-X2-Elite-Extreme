@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e83c672c5399f62676e24d02a9e640d5112d1660 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:51:32 -0500
-Subject: [PATCH 07/22] hexagon: fix MoE reduce race on aliased routing
+Subject: [PATCH 07/42] hexagon: fix MoE reduce race on aliased routing
  weights; fuse act quant into decode NX matmul
 
 The fused MUL_MAT_ID reduce read the routing weights inside each worker, but the
@@ -214,6 +214,3 @@ index 0d0d020f..7c1d1172 100644
      // n_used == n_mats, so every expert can be skipped
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
--- 
-2.55.0.windows.5
-

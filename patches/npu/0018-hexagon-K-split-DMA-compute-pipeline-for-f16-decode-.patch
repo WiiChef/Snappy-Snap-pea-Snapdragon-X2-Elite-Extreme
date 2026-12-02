@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 8503e9b7dfbb1a99da7f62a91ff7a104c7ff559e Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 17:25:08 -0500
-Subject: [PATCH 18/22] hexagon: K-split DMA/compute pipeline for f16 decode
+Subject: [PATCH 18/42] hexagon: K-split DMA/compute pipeline for f16 decode
  GEMV with <=2 column tiles per thread
 
 The 256-row MoE router (f32 weights tiled as f16) gave each thread a single
@@ -101,6 +101,3 @@ index 6f8dea52..532c6fb0 100644
      int copy_cnt = (int)MIN(src0_end_row, ne0) - (int)src0_start_row;
      if (copy_cnt > 0) {
          htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct_end);
--- 
-2.55.0.windows.5
-

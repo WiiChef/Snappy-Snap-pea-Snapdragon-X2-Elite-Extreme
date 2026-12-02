@@ -1,0 +1,231 @@
+From d44da421bdec56dfdb5f2700da9beb8ff3243b00 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:36:35 -0500
+Subject: [PATCH 28/42] hexagon: GDN chunked prefill precision; softplus, ALiBi
+ W8A8 fixes
+
+- GDN HMX chunked: the cumulative log-gate was kept in f16, so the decay
+  exponent gamma_t - gamma_s lost small gates once |gamma| reached the
+  hundreds (NMSE spikes up to 1e-2, input-dependent). Store it as f16
+  hi + lo; max NMSE over 25 random suite runs is now 2.2e-6.
+- GDN INV_10: syncht between the two HMX dots (the second reads the
+  first's output tile).
+- softplus (unary and ssm_scan): e*(1 - e/2) for x < -5.
+- FA: no W8A8 with ALiBi (max_bias != 0); int8 P lost precision.
+- FA profile string shows the merged-KV mode and tile sizes.
+- test-backend-ops: TBO_SEED for deterministic inputs, TBO_FA_PP prefill case.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp         |  3 +-
+ ggml/src/ggml-hexagon/htp-opnode.cpp          |  4 ++-
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 36 ++++++++++++++-----
+ .../ggml-hexagon/htp/gated-delta-net-ops.h    |  2 +-
+ ggml/src/ggml-hexagon/htp/ssm-scan-ops.c      |  7 +++-
+ ggml/src/ggml-hexagon/htp/unary-ops.c         |  4 +++
+ tests/test-backend-ops.cpp                    | 18 +++++++++-
+ 7 files changed, 61 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index d3a9f9d0..06760ef1 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -427,7 +427,8 @@ static bool htp_kparams_solve_flash_attn(
+         const uint32_t DV_pad = hex_round_up(DV, 64);
+         const bool decode_q8 = htp_flash_attn_q8_decode_hmx(sess, q, k, v);
+         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+-                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768 && !decode_q8);
++                               DK % 32 == 0 && DV % 32 == 0 && DK <= 768 && !decode_q8 &&
++                               max_bias == 0.0f);  // ALiBi's large score range does not survive int8 P (NMSE ~1e-3); the FP16 kernel dequantizes K/V instead
+         const bool has_mask       = (mask != nullptr);
+         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index f9b98cdb..c3da4c91 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -185,7 +185,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
+         } else if (type == HTP_FA_KERNEL_HVX) {
+             path = "hvx";
+         }
+-        snprintf(str, max_size, "%s nhvx %u vtcm %u", path, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
++        snprintf(str, max_size, "%s%s nhvx %u br %u bc %u G %u vtcm %u", path, (kparams->flags & HTP_FA_FLAG_MERGE_KV) ? "-merged" : "",
++                 (unsigned int) kparams->n_hvx, (unsigned int) kparams->Br, (unsigned int) kparams->Bc, (unsigned int) kparams->G,
++                 (unsigned int) kparams->vtcm_size);
+     } else if (htp_op_is_unary(node.opcode)) {
+         const auto * kparams = node.kparams<htp_unary_kernel_params>();
+         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->col_tile ? "wide-row" : "row-block",
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 268a054d..569555e7 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -2094,7 +2094,8 @@ struct htp_gdn_head_ptrs {
+     __fp16 * o_intra_tiles;
+     __fp16 * d_row_tiles;
+ 
+-    __fp16 * gamma;
++    __fp16 * gamma;     // cumulative log-gate, f16 hi part
++    __fp16 * gamma_lo;  // f16 remainder: gamma ~= gamma + gamma_lo, so gamma_t - gamma_s stays accurate
+     float *  lambda_init[2];
+     __fp16 * lambda_init_f16;
+     __fp16 * decay_m;
+@@ -2213,6 +2214,8 @@ static void gdn_hmx_inv10_worker(const htp_thread_t * th, void * data) {
+             (__fp16 *) head->vtcm_tmp,
+             1u
+         );
++        // the next dot reads vtcm_tmp: drain the HMX store first (no RAW ordering between HMX store and load)
++        asm volatile("syncht" ::: "memory");
+         hmx_fa_qk_dot_tile(
+             (const __fp16 *) head->vtcm_m + HMX_FP16_TILE_N_ELMS,
+             (const __fp16 *) head->vtcm_tmp,
+@@ -2673,8 +2676,9 @@ static inline void gdn_init_head_ptrs(
+     head->o_intra_tiles         = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_o_intra_tiles + h * L->tile_64xSv_bytes);
+     head->d_row_tiles           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_d_row_tiles + h * L->tile_64xSv_bytes);
+ 
+-    head->gamma           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz);
+-    head->lambda_init_f16 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz + 128);
++    head->gamma           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * 384);
++    head->lambda_init_f16 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * 384 + 128);
++    head->gamma_lo        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * 384 + 256);
+     head->lambda_init[0]  = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init[0] + h * dma_scalar_sz);
+     head->lambda_init[1]  = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init[1] + h * dma_scalar_sz);
+     head->decay_m         = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_m + h * decay_sz);
+@@ -2880,7 +2884,19 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
+     const HVX_Vector v_zero  = Q6_V_vzero();
+     const HVX_Vector v_neg20 = hvx_vec_splat_f32(-20.0f);
+ 
+-    hvx_vmem(head->gamma) = hvx_vec_f32_to_f16(v_gamma0, v_gamma1);
++    // gamma reaches hundreds, where one f16 ulp is ~0.25: split it into hi + lo so phase1b's gamma_t - gamma_s
++    // (the decay exponent) keeps full f16 precision instead of losing small gates to rounding.
++    {
++        // keep hi finite in f16 (only gates averaging below -1000 per token reach this; their decays are 0 anyway)
++        const HVX_Vector     v_gm = hvx_vec_splat_f32(-60000.0f);
++        const HVX_Vector     v_c0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v_gm, v_gamma0), v_gm, v_gamma0);
++        const HVX_Vector     v_c1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v_gm, v_gamma1), v_gm, v_gamma1);
++        const HVX_Vector     v_hi = hvx_vec_f32_to_f16(v_c0, v_c1);
++        const HVX_VectorPair p_hi = hvx_vec_f16_to_f32(v_hi);
++        hvx_vmem(head->gamma)    = v_hi;
++        hvx_vmem(head->gamma_lo) = hvx_vec_f32_to_f16(hvx_vec_sub_f32_f32(v_c0, Q6_V_lo_W(p_hi)),
++                                                      hvx_vec_sub_f32_f32(v_c1, Q6_V_hi_W(p_hi)));
++    }
+ 
+     HVX_Vector v_l0 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma0, v_zero, v_neg20));
+     HVX_Vector v_l1 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma1, v_zero, v_neg20));
+@@ -2927,7 +2943,8 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
+         : head->k_f16;
+     hmx_interleave_cols_to_tiles(head->k_col_tiles_64x128[curr_buf], k_f16_src, 64, S_v, S_v, 2, 0, 64);
+ 
+-    const HVX_Vector v_gamma = hvx_vmem(head->gamma);
++    const HVX_Vector v_gamma    = hvx_vmem(head->gamma);
++    const HVX_Vector v_gamma_lo = hvx_vmem(head->gamma_lo);
+ 
+     const HVX_Vector v_zero_f16  = Q6_V_vzero();
+     const HVX_Vector v_neg20_f16 = hvx_vec_splat_f16(-20.0f);
+@@ -2944,8 +2961,10 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
+         HVX_Vector v_gamma_t0  = Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma, t0));
+         HVX_Vector v_gamma_t1  = Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma, t1));
+ 
+-        HVX_Vector diff0       = hvx_vec_sub_f16_f16(v_gamma_t0, v_gamma);
+-        HVX_Vector diff1       = hvx_vec_sub_f16_f16(v_gamma_t1, v_gamma);
++        HVX_Vector diff0       = hvx_vec_add_f16_f16(hvx_vec_sub_f16_f16(v_gamma_t0, v_gamma),
++                                                     hvx_vec_sub_f16_f16(Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma_lo, t0)), v_gamma_lo));
++        HVX_Vector diff1       = hvx_vec_add_f16_f16(hvx_vec_sub_f16_f16(v_gamma_t1, v_gamma),
++                                                     hvx_vec_sub_f16_f16(Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma_lo, t1)), v_gamma_lo));
+ 
+         HVX_VectorPred p_gt0   = Q6_Q_vcmp_gt_VhfVhf(diff0, v_zero_f16);
+         HVX_VectorPred p_gt1   = Q6_Q_vcmp_gt_VhfVhf(diff1, v_zero_f16);
+@@ -2985,7 +3004,8 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
+ 
+     {
+         HVX_Vector v_gamma_t     = Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma, 63));
+-        HVX_Vector diff          = hvx_vec_sub_f16_f16(v_gamma_t, v_gamma);
++        HVX_Vector diff          = hvx_vec_add_f16_f16(hvx_vec_sub_f16_f16(v_gamma_t, v_gamma),
++                                                       hvx_vec_sub_f16_f16(Q6_Vh_vsplat_R(gdn_hvx_extract_u16(v_gamma_lo, 63)), v_gamma_lo));
+         HVX_VectorPred p_gt      = Q6_Q_vcmp_gt_VhfVhf(diff, v_zero_f16);
+         diff                     = Q6_V_vmux_QVV(p_gt, v_zero_f16, diff);
+         diff                     = Q6_Vhf_vmax_VhfVhf(v_neg20_f16, diff);
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+index 930881c1..b0ddeefc 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+@@ -229,7 +229,7 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
+     VTCM_LAYOUT_ALLOC(off, off_o_intra_tiles,         bh * tile_64xSv_sz);
+     VTCM_LAYOUT_ALLOC(off, off_d_row_tiles,           bh * tile_64xSv_sz);
+ 
+-    VTCM_LAYOUT_ALLOC(off, off_gamma,          bh * hex_round_up(chunk_size * sizeof(float), 128));
++    VTCM_LAYOUT_ALLOC(off, off_gamma,          bh * 3 * 128);  // gamma hi, lambda_init_f16, gamma lo (64 x f16 each)
+     VTCM_LAYOUT_ALLOC(off, off_lambda_init[0], bh * hex_round_up(chunk_size * sizeof(float), 128));
+     VTCM_LAYOUT_ALLOC(off, off_lambda_init[1], bh * hex_round_up(chunk_size * sizeof(float), 128));
+     VTCM_LAYOUT_ALLOC(off, off_decay_m,     bh * decay_sz);
+diff --git a/ggml/src/ggml-hexagon/htp/ssm-scan-ops.c b/ggml/src/ggml-hexagon/htp/ssm-scan-ops.c
+index 65892572..91d89aa4 100644
+--- a/ggml/src/ggml-hexagon/htp/ssm-scan-ops.c
++++ b/ggml/src/ggml-hexagon/htp/ssm-scan-ops.c
+@@ -65,7 +65,12 @@ static inline HVX_Vector ssm_scan_vec_softplus_f32(HVX_Vector vx) {
+     const HVX_Vector     v20 = hvx_vec_splat_f32(20.0f);
+     const HVX_Vector     v1  = hvx_vec_splat_f32(1.0f);
+     const HVX_VectorPred gt  = Q6_Q_vcmp_gt_VsfVsf(vx, v20);
+-    const HVX_Vector     sp  = hvx_vec_log_f32(hvx_vec_add_f32_f32(v1, hvx_vec_exp_f32(vx)));
++    const HVX_Vector     ex  = hvx_vec_exp_f32(vx);
++    HVX_Vector           sp  = hvx_vec_log_f32(hvx_vec_add_f32_f32(v1, ex));
++    // x < -5: log(1 + e) loses e's digits in 1 + e; log1p(e) ~= e * (1 - e/2) there (rel. err < e^2/3)
++    const HVX_VectorPred lt  = Q6_Q_vcmp_gt_VsfVsf(hvx_vec_splat_f32(-5.0f), vx);
++    const HVX_Vector     sm  = hvx_vec_mul_f32_f32(ex, hvx_vec_sub_f32_f32(v1, hvx_vec_mul_f32_f32(ex, hvx_vec_splat_f32(0.5f))));
++    sp = Q6_V_vmux_QVV(lt, sm, sp);
+     return Q6_V_vmux_QVV(gt, vx, sp);
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/unary-ops.c b/ggml/src/ggml-hexagon/htp/unary-ops.c
+index 258cafaf..e0042c25 100644
+--- a/ggml/src/ggml-hexagon/htp/unary-ops.c
++++ b/ggml/src/ggml-hexagon/htp/unary-ops.c
+@@ -2443,8 +2443,12 @@ static inline HVX_Vector hvx_vec_softplus_f32_inline(HVX_Vector x) {
+     const HVX_Vector one    = hvx_vec_splat_f32(1.0f);
+ 
+     HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
++    HVX_VectorPred pred_ltm5 = Q6_Q_vcmp_gt_VsfVsf(hvx_vec_splat_f32(-5.0f), x);
+     HVX_Vector     expx      = hvx_vec_exp_f32(x);
+     HVX_Vector     logv      = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
++    // x < -5: 1 + exp(x) loses exp(x) in f32 (all of it below ~-16); log1p(e) = e - e^2/2 + ..., rel. error < e^2/3
++    HVX_Vector     small     = hvx_vec_mul_f32_f32(expx, hvx_vec_sub_f32_f32(one, hvx_vec_mul_f32_f32(expx, hvx_vec_splat_f32(0.5f))));
++    logv                     = Q6_V_vmux_QVV(pred_ltm5, small, logv);
+     return Q6_V_vmux_QVV(pred_gt20, x, logv);
+ }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 97c3bc3b..78830c99 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -86,8 +86,18 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+         // parallel initialization
+         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
+ 
++        // TBO_SEED=<n>: deterministic inputs (same values every run), to tell data-dependent error from nondeterminism
++        static const char * tbo_seed = getenv("TBO_SEED");
++        // seeded from the tensor's name and shape, so the values don't depend on test scheduling (-j)
++        uint32_t call_seed = tbo_seed ? (uint32_t) atoi(tbo_seed) * 2654435761u : 0u;
++        if (tbo_seed) {
++            for (const char * p = tensor->name; *p; ++p) { call_seed = (call_seed ^ (uint8_t) *p) * 16777619u; }
++            for (int i = 0; i < GGML_MAX_DIMS; ++i) { call_seed = (call_seed ^ (uint32_t) tensor->ne[i]) * 16777619u; }
++        }
+         auto init_thread = [&](size_t start, size_t end) {
+-            thread_local std::default_random_engine gen(std::random_device{}());
++            thread_local std::default_random_engine gen_tl(std::random_device{}());
++            std::default_random_engine gen_fixed(call_seed + (uint32_t) start);
++            std::default_random_engine & gen = tbo_seed ? gen_fixed : gen_tl;
+             std::uniform_real_distribution<float> distribution(min, max);
+             for (size_t i = start; i < end; i++) {
+                 data[i] = distribution(gen);
+@@ -12090,6 +12100,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f,
+                                                                     GGML_PREC_F32, t, t, perm));
+                 }
++                // prefill chunk (ubatch 2048) at this depth, model layout
++                if (getenv("TBO_FA_PP")) {
++                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, atoi(getenv("TBO_FA_PP")), true, false, 0.0f, 0.0f,
++                                                                    GGML_PREC_F32, t, t, {0, 2, 1, 3}, false));
++                    continue;
++                }
+                 // exact model layout: permuted, no 2x view padding (nb1 = 1024)
+                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f,
+                                                                 GGML_PREC_F32, t, t, {0, 2, 1, 3}, false));

@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From d4f20f213e8213775df781463d8adc7d731a500c Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 05:05:43 -0500
-Subject: [PATCH 02/22] hexagon: contiguous q4_0 weight DMA in fused dense
+Subject: [PATCH 02/42] hexagon: contiguous q4_0 weight DMA in fused dense
  matvec (hvx_mm_nx_2d_tiled)
 
 Qwen3.6-35B-A3B Q4_0 decode: 50.8 -> 53.9 tok/s.
@@ -46,6 +46,3 @@ index 8ef7f4ba..9622d6db 100644
                      push_ct++;
                  }
              }
--- 
-2.55.0.windows.5
-

@@ -1,0 +1,306 @@
+From 726a5c1eade6c7d55aecf8f3810cc9d15c269200 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:21:46 -0500
+Subject: [PATCH 32/42] hexagon: GDN small-batch fast path handles rs_replay
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 175 +++++++++++-------
+ .../ggml-hexagon/htp/gated-delta-net-ops.h    |   1 +
+ 2 files changed, 114 insertions(+), 62 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 6327c298..ce9878e5 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -1476,6 +1476,46 @@ static __attribute__((noinline)) void gdn_replay_step_f32(
+     }
+ }
+ 
++static inline uint32_t gdn_replay_count(int32_t raw_count, uint32_t n_pend) {
++    return raw_count > 0 ? MIN((uint32_t) raw_count, n_pend) : 0;
++}
++
++static inline void gdn_dma_push_replay_inputs(
++    const struct htp_ops_context * octx, dma_queue * dma_q,
++    void * k_buf, void * v_buf, void * g_buf, void * b_buf,
++    uint32_t ik1, uint32_t iv1, uint32_t iv3, uint32_t t_base,
++    uint32_t tile_tokens, uint32_t n_pend, bool kda, uint32_t S_v
++) {
++    const struct htp_tensor * pend_k  = octx->src[6];
++    const struct htp_tensor * pend_v  = octx->src[7];
++    const struct htp_tensor * pend_gb = octx->src[8];
++    const uint32_t vec_bytes = S_v * sizeof(float);
++    const uint32_t g_bytes = (kda ? S_v : 1) * sizeof(float);
++
++    const dma_addr_t pk_dma = pend_k->data + (size_t) iv3 * pend_k->nb[3] + (size_t) ik1 * pend_k->nb[1] + (size_t) t_base * pend_k->nb[2];
++    const dma_addr_t pv_dma = pend_v->data + (size_t) iv3 * pend_v->nb[3] + (size_t) iv1 * pend_v->nb[1] + (size_t) t_base * pend_v->nb[2];
++    const dma_addr_t pgb_base = pend_gb->data + (size_t) iv3 * pend_gb->nb[3] + (size_t) iv1 * pend_gb->nb[1];
++    const dma_addr_t pg_dma = pgb_base + (size_t) t_base * pend_gb->nb[2];
++    const dma_addr_t pb_dma = pgb_base + (size_t) (n_pend + t_base) * pend_gb->nb[2];
++
++    dma_queue_push(dma_q, dma_make_data(k_buf, pk_dma), vec_bytes, pend_k->nb[2], vec_bytes, tile_tokens);
++    dma_queue_push(dma_q, dma_make_data(v_buf, pv_dma), vec_bytes, pend_v->nb[2], vec_bytes, tile_tokens);
++    dma_queue_push(dma_q, dma_make_data(g_buf, pg_dma), g_bytes, pend_gb->nb[2], g_bytes, tile_tokens);
++    dma_queue_push(dma_q, dma_make_data(b_buf, pb_dma), sizeof(float), pend_gb->nb[2], sizeof(float), tile_tokens);
++}
++
++static inline void gdn_replay_tile_f32(
++    float * restrict s_work, const float * restrict k_buf, const float * restrict v_buf,
++    const float * restrict g_buf, const float * restrict b_buf, HVX_Vector * restrict vtcm_scratch,
++    uint32_t n_steps, bool kda, uint32_t S_v
++) {
++    const uint32_t g_elems = kda ? S_v : 1;
++    for (uint32_t t = 0; t < n_steps; ++t) {
++        gdn_replay_step_f32(s_work, k_buf + (size_t) t * S_v, v_buf + (size_t) t * S_v,
++                            g_buf + (size_t) t * g_elems, b_buf + t, vtcm_scratch, kda, S_v);
++    }
++}
++
+ static void gdn_replay_f32(
+     const struct htp_ops_context * octx,
+     dma_queue * dma_q,
+@@ -1494,43 +1534,16 @@ static void gdn_replay_f32(
+     bool kda,
+     uint32_t S_v
+ ) {
+-    const struct htp_tensor * pend_k  = octx->src[6];
+-    const struct htp_tensor * pend_v  = octx->src[7];
+-    const struct htp_tensor * pend_gb = octx->src[8];
+-
+-    const uint32_t vec_bytes = S_v * sizeof(float);
+-    const uint32_t g_elems   = kda ? S_v : 1;
+-    const uint32_t g_bytes   = g_elems * sizeof(float);
+-
+-    const dma_addr_t pk_base  = pend_k->data  + (size_t) iv3 * pend_k->nb[3]  + (size_t) ik1 * pend_k->nb[1];
+-    const dma_addr_t pv_base  = pend_v->data  + (size_t) iv3 * pend_v->nb[3]  + (size_t) iv1 * pend_v->nb[1];
+-    const dma_addr_t pgb_base = pend_gb->data + (size_t) iv3 * pend_gb->nb[3] + (size_t) iv1 * pend_gb->nb[1];
+-
+     for (uint32_t t_base = 0; t_base < n_steps; t_base += tile_cap) {
+         const uint32_t tile_tokens = hex_smin(tile_cap, n_steps - t_base);
+ 
+-        const dma_addr_t pk_dma = pk_base  + (size_t) t_base * pend_k->nb[2];
+-        const dma_addr_t pv_dma = pv_base  + (size_t) t_base * pend_v->nb[2];
+-        const dma_addr_t pg_dma = pgb_base + (size_t) t_base * pend_gb->nb[2];
+-        const dma_addr_t pb_dma = pgb_base + (size_t) (n_pend + t_base) * pend_gb->nb[2];
+-
+-        dma_queue_push(dma_q, dma_make_data(k_buf, pk_dma), vec_bytes, pend_k->nb[2], vec_bytes, tile_tokens);
+-        dma_queue_push(dma_q, dma_make_data(v_buf, pv_dma), vec_bytes, pend_v->nb[2], vec_bytes, tile_tokens);
+-        dma_queue_push(dma_q, dma_make_data(g_buf, pg_dma), g_bytes, pend_gb->nb[2], g_bytes, tile_tokens);
+-        dma_queue_push(dma_q, dma_make_data(b_buf, pb_dma), sizeof(float), pend_gb->nb[2], sizeof(float), tile_tokens);
++        gdn_dma_push_replay_inputs(octx, dma_q, k_buf, v_buf, g_buf, b_buf,
++                                   ik1, iv1, iv3, t_base, tile_tokens, n_pend, kda, S_v);
+         for (int d = 0; d < 4; ++d) {
+             dma_queue_pop(dma_q);
+         }
+ 
+-        for (uint32_t t_local = 0; t_local < tile_tokens; ++t_local) {
+-            gdn_replay_step_f32(
+-                s_work,
+-                k_buf + (size_t) t_local * S_v,
+-                v_buf + (size_t) t_local * S_v,
+-                g_buf + (size_t) t_local * g_elems,
+-                b_buf + t_local,
+-                vtcm_scratch, kda, S_v);
+-        }
++        gdn_replay_tile_f32(s_work, k_buf, v_buf, g_buf, b_buf, vtcm_scratch, tile_tokens, kda, S_v);
+     }
+ }
+ 
+@@ -1625,8 +1638,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int
+         dma_queue_pop(dma_q);
+ 
+         if (replay) {
+-            const int32_t raw_n_rep = gctx->n_rep_data[iv3];
+-            const uint32_t n_steps = raw_n_rep <= 0 ? 0 : hex_smin((uint32_t) raw_n_rep, gctx->n_pend);
++            const uint32_t n_steps = gdn_replay_count(gctx->n_rep_data[iv3], gctx->n_pend);
+             if (n_steps > 0) {
+                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+                 gdn_replay_f32(octx, dma_q, s_work_curr,
+@@ -1734,6 +1746,10 @@ static inline uint32_t gdn_tg_n_snapshots(const struct htp_gdn_kernel_params * k
+     return kparams->K > 1 ? MIN(kparams->K, kparams->n_tokens) - 1 : 0;
+ }
+ 
++static inline uint32_t gdn_tg_replay_count(const struct htp_gdn_context * gctx, uint32_t seq) {
++    return gctx->replay ? gdn_replay_count(gctx->n_rep_data[seq], gctx->n_pend) : 0;
++}
++
+ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     struct htp_gdn_context * gctx = (struct htp_gdn_context *) data;
+     struct htp_ops_context * octx = gctx->octx;
+@@ -1768,6 +1784,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     const uint32_t out_row_bytes = S_v * ((dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+     const uint32_t dst_row_stride = H * out_row_bytes;
+     const uint32_t state_row_bytes = S_v * sizeof(float);
++    const size_t replay_vec_off = (size_t) n_tokens * hex_round_up(state_row_bytes, 128);
+ 
+     dma_queue * dma_q = th->dma_q;
+     const struct htp_gdn_vtcm_layout * layout = &gctx->layout;
+@@ -1825,6 +1842,12 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
+                                  q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
+                                  0, n_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
++        const uint32_t n_replay = gdn_tg_replay_count(gctx, piv3);
++        if (n_replay > 0) {
++            gdn_dma_push_replay_inputs(octx, dma_q, k_spad[spad_idx] + replay_vec_off, v_spad[spad_idx] + replay_vec_off,
++                                       g_spad[spad_idx] + replay_vec_off, beta_spad[spad_idx] + n_tokens,
++                                       pik1, piv1, piv3, 0, n_replay, gctx->n_pend, kparams->kda, S_v);
++        }
+ 
+         ir_prefetch += nth;
+         spad_idx ^= 1;
+@@ -1836,15 +1859,15 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+ 
+     int curr_spad_idx = 0;
+     for (uint32_t ir = gctx->row_start + ith; ir < row_end; ir += nth) {
++        const uint32_t iv1 = fastmodulo(ir, H, fd_H);
++        const uint32_t iv3 = fastdiv(ir, fd_H);
++        const uint32_t n_replay = gdn_tg_replay_count(gctx, iv3);
+         // A reused buffer's writebacks precede its input loads in the DMA queue.
+-        const uint32_t n_dma = 6 + (ir < prefetch_end ? 0 : 2 + n_snapshots);
++        const uint32_t n_dma = 6 + (n_replay > 0 ? 4 : 0) + (ir < prefetch_end ? 0 : 2 + n_snapshots);
+         for (uint32_t d = 0; d < n_dma; ++d) {
+             dma_queue_pop(dma_q);
+         }
+ 
+-        const uint32_t iv1 = fastmodulo(ir, H, fd_H);
+-        const uint32_t iv3 = fastdiv(ir, fd_H);
+-
+         const dma_addr_t s_out  = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_v * S_v * sizeof(float);
+         const dma_addr_t po_out = dst->data + ((size_t) iv3 * n_tokens * H + iv1) * out_row_bytes;
+ 
+@@ -1852,7 +1875,20 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         uint8_t * o_curr = o_spad[curr_spad_idx];
+         uint8_t * snap_curr = snap_spad[curr_spad_idx];
+         const uint8_t * k_curr = k_spad[curr_spad_idx];
++        uint8_t * keep_curr = snap_curr + n_snapshots * layout->state_aligned;
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
++        if (n_replay > 0) {
++            gdn_replay_tile_f32(s_curr, (const float *) (k_curr + replay_vec_off),
++                                (const float *) (v_spad[curr_spad_idx] + replay_vec_off),
++                                (const float *) (g_spad[curr_spad_idx] + replay_vec_off), beta_spad[curr_spad_idx] + n_tokens,
++                                vtcm_scratch, n_replay, kparams->kda, S_v);
++        }
++        if (gctx->keep) {
++            // Save the committed state before the new tokens update it.
++            hvx_copy_f32_aa(keep_curr, (const uint8_t *) s_curr, S_v * S_v);
++            dma_queue_push(dma_q, dma_make_data(s_out, keep_curr),
++                           state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        }
+         for (uint32_t t = 0; t < n_tokens; ++t) {
+             const void * k_next = t + 1 < n_tokens ? k_curr + (t + 1) * k_row_bytes : NULL;
+             step_fn(gctx, s_curr, o_curr + t * out_row_bytes,
+@@ -1875,8 +1911,10 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+             dma_queue_push(dma_q, dma_make_data(snap_out, snap_curr + (slot - 1) * layout->state_aligned),
+                            state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+         }
+-        dma_queue_push(dma_q, dma_make_data(s_out, s_curr),
+-                       state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        if (!gctx->keep) {
++            dma_queue_push(dma_q, dma_make_data(s_out, s_curr),
++                           state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        }
+         dma_queue_push(dma_q, dma_make_data(po_out, o_curr),
+                        dst_row_stride, out_row_bytes, out_row_bytes, n_tokens);
+ 
+@@ -1896,6 +1934,12 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+             gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
+                                      q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
+                                      0, n_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
++            const uint32_t n_replay_next = gdn_tg_replay_count(gctx, piv3);
++            if (n_replay_next > 0) {
++                gdn_dma_push_replay_inputs(octx, dma_q, k_spad[spad_idx] + replay_vec_off, v_spad[spad_idx] + replay_vec_off,
++                                           g_spad[spad_idx] + replay_vec_off, beta_spad[spad_idx] + n_tokens,
++                                           pik1, piv1, piv3, 0, n_replay_next, gctx->n_pend, kparams->kda, S_v);
++            }
+ 
+             ir_prefetch += nth;
+             spad_idx ^= 1;
+@@ -3681,20 +3725,6 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     gctx.store_out = (dst->type == HTP_TYPE_F16) ? gdn_store_vec_f16 : gdn_store_vec_f32;
+     gctx.step_fn   = kparams->kda ? gdn_step_kda_f32 : gdn_step_scalar_f32;
+ 
+-    bool short_tg = false;
+-    if (!replay && n_tokens >= 2 && n_tokens <= HTP_GDN_TG_MAX_TOKENS) {
+-        htp_gdn_vtcm_layout_build_tiled(&gctx.layout, S_v, n_hvx, n_tokens, gdn_tg_n_snapshots(kparams));
+-        short_tg = gctx.layout.total_bytes <= octx->ctx->vtcm_size;
+-    }
+-    if (!short_tg) {
+-        htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
+-    }
+-    gctx.vtcm_base = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, gctx.layout.off_state);
+-
+-    if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
+-        return HTP_STATUS_VTCM_TOO_SMALL;
+-    }
+-
+     void * aux_buf = NULL;
+     const int aux_err = gdn_prepare_aux_data(octx, replay ? n_rep : ids, &aux_buf);
+     if (aux_err != HTP_STATUS_OK) {
+@@ -3707,6 +3737,37 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     gctx.replay     = replay;
+     gctx.keep       = replay && octx->op_params[2] != 0;
+ 
++    bool has_replay_work = gctx.keep;
++    uint32_t max_replay = 0;
++    if (replay) {
++        for (uint32_t s = 0; s < kparams->n_seqs; ++s) {
++            const uint32_t count = gdn_tg_replay_count(&gctx, s);
++            max_replay = MAX(max_replay, count);
++        }
++        has_replay_work |= max_replay > 0;
++    }
++
++    const bool short_replay = replay && (n_tokens > 1 || has_replay_work) &&
++                              n_tokens > 0 && n_tokens <= HTP_GDN_TG_MAX_REPLAY_TOTAL &&
++                              max_replay <= HTP_GDN_TG_MAX_REPLAY_TOTAL - n_tokens;
++    const bool short_no_replay = !replay && n_tokens >= 2 && n_tokens <= HTP_GDN_TG_MAX_TOKENS;
++    bool short_tg = false;
++    if (short_replay || short_no_replay) {
++        htp_gdn_vtcm_layout_build_tiled(&gctx.layout, S_v, n_hvx, n_tokens + max_replay, gdn_tg_n_snapshots(kparams) + gctx.keep);
++        short_tg = gctx.layout.total_bytes <= octx->ctx->vtcm_size;
++    }
++    if (!short_tg) {
++        htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
++    }
++    gctx.vtcm_base = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, gctx.layout.off_state);
++
++    if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
++        if (aux_buf && aux_buf != octx->ctx->ddr_spad_base) {
++            free(aux_buf);
++        }
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++
+     FARF(HIGH, "gated-delta-net-f32: q(%ux%ux%ux%u) k(%ux%ux%ux%u) v(%ux%ux%ux%u) state(%ux%ux%ux%u) -> (%ux%ux%ux%u) : "
+          "vtcm-size %zu n_hvx %u\n",
+          octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
+@@ -3716,16 +3777,6 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+          gctx.layout.total_bytes, n_hvx);
+ 
+-    bool has_replay_work = gctx.keep;
+-    if (replay && !has_replay_work) {
+-        for (uint32_t s = 0; s < kparams->n_seqs; ++s) {
+-            if (gctx.n_rep_data[s] > 0) {
+-                has_replay_work = true;
+-                break;
+-            }
+-        }
+-    }
+-
+     if (n_tokens == 1 && !has_replay_work) {
+         const bool blk = !kparams->kda && (kparams->S_v % GDN_BR) == 0 && kparams->S_v / GDN_BR <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
+         work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+index d779b58a..07a5341c 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+@@ -14,6 +14,7 @@
+ #define HTP_GDN_MIN_TOKENS 8
+ #define HTP_GDN_TOKEN_TILE 16
+ #define HTP_GDN_TG_MAX_TOKENS 4
++#define HTP_GDN_TG_MAX_REPLAY_TOTAL 8
+ 
+ #ifndef HMX_FP16_TILE_SIZE
+ #define HMX_FP16_TILE_SIZE 2048

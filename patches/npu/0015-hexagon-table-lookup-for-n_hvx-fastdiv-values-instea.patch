@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 977156f346562fcc248d6643f71f20f2b8059fbc Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 16:59:33 -0500
-Subject: [PATCH 15/22] hexagon: table lookup for n_hvx fastdiv values instead
+Subject: [PATCH 15/42] hexagon: table lookup for n_hvx fastdiv values instead
  of 64-bit divide per op
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -32,6 +32,3 @@ index b514f633..d6180c18 100644
      return htp_ops_context_set_n_hvx_div(octx, n_hvx, n_hvx_div);
  }
  
--- 
-2.55.0.windows.5
-

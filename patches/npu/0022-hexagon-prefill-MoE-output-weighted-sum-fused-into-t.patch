@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From eb122b94f4fd0342862de52cddb26572445ac09c Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 21:39:54 -0500
-Subject: [PATCH 22/22] hexagon: prefill MoE output weighted sum fused into the
+Subject: [PATCH 22/42] hexagon: prefill MoE output weighted sum fused into the
  HMX MUL_MAT_ID; per-job async output scatter
 
 - htp_fuse_moe_reduce now also takes the HMX int MUL_MAT_ID (prefill): the DSP writes down as before,
@@ -277,6 +277,3 @@ index a710d90e..8fbfd540 100644
      } else {
          uint32_t src0_row_start = 0;
          uint32_t src0_row_end   = src0_nrows;
--- 
-2.55.0.windows.5
-

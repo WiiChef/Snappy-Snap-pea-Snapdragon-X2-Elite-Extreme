@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From b6bf7a4b47d0ee35c872c5fe9ff48923c67eb454 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 06:20:04 -0500
-Subject: [PATCH 03/22] hexagon: fuse MoE router chain (softmax, argsort,
+Subject: [PATCH 03/42] hexagon: fuse MoE router chain (softmax, argsort,
  get_rows, sum_rows, clamp, div) into one op
 
 Decode Qwen3.6-35B-A3B Q4_0: 53.9 -> 55.2 tok/s. Same softmax and bitonic
@@ -364,6 +364,3 @@ index 3ca9ff31..a8d2048c 100644
  };
  
  #if defined(__cplusplus)
--- 
-2.55.0.windows.5
-

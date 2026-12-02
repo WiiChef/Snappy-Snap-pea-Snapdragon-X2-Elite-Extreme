@@ -1,11 +1,11 @@
 # Adreno GPU on Qualcomm's latest fork: IQ experts and Q4_0 decode
 
 November 2026 work on Qualcomm's llama.cpp fork, **main `opencl/x2-unified-everything` @ 8d032b7b6** (2026-11-27),
-with `hq/qwen4exp-qsa-select-all-skip` merged in. This is separate from the Q6_K + MTP setup in the [README](README.md),
+with `hq/qwen4exp-qsa-select-all-skip` merged in. This is separate from the Q6_K + MTP setup in the [README](../README.md),
 which stays on the older 8085b4e base. Two models:
 
 - **Flash-Next IQ1_M** (`qwen4exp` architecture: n-gram table, QSA, hyper-connections, GDN, MTP), with experts in iq2_s, iq3_xxs, iq3_s, iq4_nl and q2_0.
-- **Qwen3.6-35B-A3B Q4_0**, the same file as the [NPU work](NPU.md).
+- **Qwen3.6-35B-A3B Q4_0**, the same file as the [NPU work](NPU-NOV-2026.md).
 
 ## Results
 
@@ -21,9 +21,9 @@ The IQ1_M figure matches the Mac mini reference (13.9 tok/s) and beats the CPU-o
 
 ## The patch series
 
-The patches are in [patches/gpu-qc-latest/](patches/gpu-qc-latest/), 11 of them. They apply with `git am` on top of
+The patches are in [patches/gpu-qc-latest/](../patches/gpu-qc-latest/), 11 of them. They apply with `git am` on top of
 Qualcomm's `8d032b7b6` after merging `hq/qwen4exp-qsa-select-all-skip` (our merge commit was 2303d12a2). Build with
-[scripts/gpu-qc-latest/build-qc-latest.cmd](scripts/gpu-qc-latest/build-qc-latest.cmd); set your vcpkg path in it.
+[scripts/gpu-qc-latest/build-qc-latest.cmd](../scripts/gpu-qc-latest/build-qc-latest.cmd); set your vcpkg path in it.
 
 | Patch | What | Effect |
 |---|---|---|
@@ -64,7 +64,7 @@ The fix follows the style of Qualcomm's `gemv_moe_*_ns` kernels:
 ### Hyper-connection matrices to Q8_0 (model-side)
 
 The remaining large cost was the bf16 hyper-connection matmuls: ~17 ms per token, reading 1.26 GB per token as f16.
-[scripts/gpu-qc-latest/gguf_hc_q8.py](scripts/gpu-qc-latest/gguf_hc_q8.py) converts `hc_{attn,ffn}_{up,down}` and
+[scripts/gpu-qc-latest/gguf_hc_q8.py](../scripts/gpu-qc-latest/gguf_hc_q8.py) converts `hc_{attn,ffn}_{up,down}` and
 `output_hc_*` to Q8_0 in the GGUF.
 
 - Decode: 12.71 → **13.96 tok/s**, measured in the same session.
@@ -84,7 +84,7 @@ The remaining large cost was the bf16 hyper-connection matmuls: ~17 ms per token
 - **Split-K M ceiling** 4096/8192/16384, **F16_PL_RB** 2/3 (router), and every `FUSE_*` / `MOE_*` env switch: neutral (50.1–50.6).
 - **MoE GEMV with 2 blocks per iteration:** worse (49.3).
 - **Deferring all 8 GDN prelude ops into the GDN node:** broke the output (KLD 0.15), because the allocator reuses alpha's buffer for the beta matmul. Patch 0011 fuses only the safe groups.
-- **One graph split across GPU and NPU:** see [NPU.md](NPU.md#running-the-gpu-and-npu-at-the-same-time). Two separate processes are the way to use both.
+- **One graph split across GPU and NPU:** see [NPU.md](NPU-NOV-2026.md#running-the-gpu-and-npu-at-the-same-time). Two separate processes are the way to use both.
 
 ## Tools
 

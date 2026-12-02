@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From bf6fb22d6bd610f0f60d36bb2fa4d6ad1270bba5 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 11:30:11 -0500
-Subject: [PATCH 08/22] hexagon: make fused MoE router safe for multi-row
+Subject: [PATCH 08/42] hexagon: make fused MoE router safe for multi-row
  batches; match SUM_ROWS reduction
 
 - multi-row batches stage all logits rows in VTCM before dispatch (the outputs may
@@ -147,6 +147,3 @@ index 7c1d1172..24ce5764 100644
                      test_cases.emplace_back(new test_topk_moe({288, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Used by StepFun 3.7
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
--- 
-2.55.0.windows.5
-

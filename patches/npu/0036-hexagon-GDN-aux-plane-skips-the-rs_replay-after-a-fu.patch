@@ -1,0 +1,229 @@
+From bae196ceea94e42b6fdf437300baee6fddeba4b4 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:15:37 -0500
+Subject: [PATCH 36/42] hexagon: GDN aux plane skips the rs_replay after a
+ fully accepted MTP verify
+
+The verify saves its after-all-tokens state to a per-state-tensor aux buffer with a fingerprint of the
+committed state; the next batch loads it instead of replaying when all pending tokens were accepted.
+Opt out: GGML_HEXAGON_GDN_AUX=0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp          | 52 +++++++++++++
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 76 ++++++++++++++++++-
+ 2 files changed, 125 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 5d42caed..759734c1 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -2,8 +2,12 @@
+ #include "htp-kparams.h"
+ #include "ggml-impl.h"
+ 
++#include "ggml-backend.h"
++#include "htp/gated-delta-net-ops.h"
+ #include <algorithm>
+ #include <cstring>
++#include <mutex>
++#include <unordered_map>
+ 
+ static inline bool htp_same_tensor_data(const ggml_tensor * a, const ggml_tensor * b) {
+     return a && b && (a == b || a->data == b->data);
+@@ -1639,6 +1643,53 @@ static void htp_fuse_dense_nx_glu(const struct ggml_hexagon_session * sess, std:
+     }
+ }
+ 
++// MTP verify (rs_replay keep batches): give GATED_DELTA_NET a persistent aux plane (3rd output) where the kernel saves
++// the state after all new tokens plus a fingerprint of the committed state. When the next batch fully accepts them,
++// the kernel loads that plane and skips the replay. One aux buffer per state tensor, allocated from its buffer type.
++static void htp_gdn_attach_aux(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
++    static const bool on = [] { const char * e = getenv("GGML_HEXAGON_GDN_AUX"); return !e || atoi(e) != 0; }();
++    if (!on || htp_session_mdev_count(sess) > 1) return;
++    static std::mutex mtx;
++    static std::unordered_map<const void *, ggml_backend_buffer_t> bufs;
++    for (auto & n : nodes) {
++        if (n.opcode != HTP_OP_GATED_DELTA_NET || !n.node || n.outputs.size() != 2 || n.inputs.size() < 10) continue;
++        const ggml_tensor * op = n.node;
++        const ggml_tensor * state = op->src[5];
++        const ggml_tensor * v     = op->src[2];
++        if (!op->src[6] || !state || !state->buffer || ggml_get_op_params_i32(op, 2) == 0) continue;  // replay + keep only
++        if (v->ne[3] != 1 || v->ne[2] > 8 || op->src[3]->ne[0] != 1) continue;                          // one seq, small batch, scalar gate
++        auto * kp = n.kparams<htp_gdn_kernel_params>();
++        if (kp->kernel_type != HTP_GDN_KERNEL_HVX_RECURRENT) continue;
++        const size_t S_v = v->ne[0], H = v->ne[1];
++        const size_t bytes = 512 + S_v * S_v * H * sizeof(float);
++        ggml_backend_buffer_t buf = nullptr;
++        {
++            std::lock_guard<std::mutex> lk(mtx);
++            auto it = bufs.find(state->data);
++            if (it != bufs.end() && ggml_backend_buffer_get_size(it->second) >= bytes) {
++                buf = it->second;
++            } else {
++                buf = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(state->buffer), bytes);
++                if (!buf) continue;
++                memset(ggml_backend_buffer_get_base(buf), 0, 512);  // header: invalid
++                bufs[state->data] = buf;
++            }
++        }
++        ggml_tensor t {};
++        t.buffer = buf;
++        t.data   = ggml_backend_buffer_get_base(buf);
++        t.type   = GGML_TYPE_F32;
++        t.ne[0]  = (int64_t) (bytes / sizeof(float));
++        t.ne[1] = t.ne[2] = t.ne[3] = 1;
++        t.nb[0]  = sizeof(float);
++        t.nb[1]  = bytes; t.nb[2] = bytes; t.nb[3] = bytes;
++        t.op     = GGML_OP_NONE;
++        snprintf(t.name, sizeof(t.name), "gdn_aux");
++        n.outputs.push_back(n.add_dummy(t));
++        kp->reserved0 = 1;
++    }
++}
++
+ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
+     GGML_UNUSED(graph);
+ 
+@@ -1662,4 +1713,5 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
+         htp_fuse_moe_glu(sess, nodes);
+         htp_fuse_dense_nx_glu(sess, nodes);
+     }
++    htp_gdn_attach_aux(sess, nodes);
+ }
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index ce9878e5..d82edf4d 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -58,6 +58,19 @@ struct htp_gdn_context {
+     gdn_load_vec_fn_t     load_v;
+     gdn_store_vec_fn_t    store_out;
+     gdn_step_fn_t         step_fn;
++    // aux plane (MTP full-accept replay skip), one sequence
++    dma_addr_t aux_plane;
++    bool aux_use;    // load the state from aux_plane, replay nothing
++    bool aux_write;  // save the after-all-tokens state to aux_plane
++};
++
++#define GDN_AUX_HDR_BYTES 512
++struct gdn_aux_hdr {
++    uint32_t valid;
++    uint32_t n_tok;
++    uint32_t row;
++    uint32_t pad[29];
++    float    fp[32];  // first 32 floats of the committed state (head 0)
+ };
+ 
+ static __attribute__((noinline)) HVX_Vector gdn_mul_dot_f32(float * restrict dst, const HVX_Vector * restrict mul, const HVX_Vector * restrict dot, uint32_t n) {
+@@ -1835,7 +1848,8 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         const uint32_t pik3 = fastdiv(piv3, fd_rk3);
+         const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);
+ 
+-        const dma_addr_t ps_in  = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
++        const dma_addr_t ps_in  = gctx->aux_use ? gctx->aux_plane + (size_t) piv1 * S_v * S_v * sizeof(float)
++                                                : state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
+ 
+         dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
+                        state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+@@ -1863,7 +1877,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         const uint32_t iv3 = fastdiv(ir, fd_H);
+         const uint32_t n_replay = gdn_tg_replay_count(gctx, iv3);
+         // A reused buffer's writebacks precede its input loads in the DMA queue.
+-        const uint32_t n_dma = 6 + (n_replay > 0 ? 4 : 0) + (ir < prefetch_end ? 0 : 2 + n_snapshots);
++        const uint32_t n_dma = 6 + (n_replay > 0 ? 4 : 0) + (ir < prefetch_end ? 0 : 2 + n_snapshots + (gctx->aux_write ? 1 : 0));
+         for (uint32_t d = 0; d < n_dma; ++d) {
+             dma_queue_pop(dma_q);
+         }
+@@ -1915,6 +1929,10 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+             dma_queue_push(dma_q, dma_make_data(s_out, s_curr),
+                            state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+         }
++        if (gctx->aux_write) {
++            dma_queue_push(dma_q, dma_make_data(gctx->aux_plane + (size_t) iv1 * S_v * S_v * sizeof(float), s_curr),
++                           state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        }
+         dma_queue_push(dma_q, dma_make_data(po_out, o_curr),
+                        dst_row_stride, out_row_bytes, out_row_bytes, n_tokens);
+ 
+@@ -1927,7 +1945,8 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+             const uint32_t pik3 = fastdiv(piv3, fd_rk3);
+             const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);
+ 
+-            const dma_addr_t ps_in = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
++            const dma_addr_t ps_in = gctx->aux_use ? gctx->aux_plane + (size_t) piv1 * S_v * S_v * sizeof(float)
++                                                   : state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
+ 
+             dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
+                            state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+@@ -3736,6 +3755,32 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     gctx.n_pend     = replay ? (uint32_t) octx->op_params[1] : 0;
+     gctx.replay     = replay;
+     gctx.keep       = replay && octx->op_params[2] != 0;
++    gctx.aux_use    = false;
++    gctx.aux_write  = false;
++    gctx.aux_plane  = 0;
++
++    // aux plane: skip the replay when the previous keep batch was fully accepted and the committed state is unchanged
++    const struct htp_tensor * aux = (kparams->reserved0 && gctx.keep && kparams->n_seqs == 1 && !kparams->kda &&
++                                     octx->ctx->mdev.count <= 1) ? octx->dsts[2] : NULL;
++    struct gdn_aux_hdr * aux_hdr = aux ? (struct gdn_aux_hdr *) (uintptr_t) aux->data : NULL;
++    const uint32_t aux_row = aux ? gdn_read_seq_idx(NULL, 0, 0) : 0;
++    int32_t saved_rep = 0;
++    if (aux) {
++        gctx.aux_plane = aux->data + GDN_AUX_HDR_BYTES;
++        hex_l2flush((void *) aux_hdr, sizeof(*aux_hdr));
++        const int32_t n_rep0 = gctx.n_rep_data[0];
++        if (aux_hdr->valid == 1 && n_rep0 > 0 && aux_hdr->n_tok == (uint32_t) n_rep0 && aux_hdr->row == aux_row) {
++            float fp[32] __attribute__((aligned(128)));
++            const uint8_t * st = (const uint8_t *) (uintptr_t) (octx->src[5]->data + (size_t) aux_row * kparams->state_seq_stride * sizeof(float));
++            hex_l2flush((void *) st, sizeof(fp));
++            memcpy(fp, st, sizeof(fp));
++            if (memcmp(fp, aux_hdr->fp, sizeof(fp)) == 0) {
++                gctx.aux_use = true;
++                saved_rep = n_rep0;
++                ((int32_t *) gctx.n_rep_data)[0] = 0;
++            }
++        }
++    }
+ 
+     bool has_replay_work = gctx.keep;
+     uint32_t max_replay = 0;
+@@ -3777,6 +3822,18 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+          gctx.layout.total_bytes, n_hvx);
+ 
++    if (aux && !short_tg && gctx.aux_use) {
++        // the pp worker reads the state tensor: undo the skip
++        gctx.aux_use = false;
++        ((int32_t *) gctx.n_rep_data)[0] = saved_rep;
++    }
++    gctx.aux_write = aux && short_tg;
++    if (aux) {
++        // the header stays invalid until the new plane and fingerprint are written
++        aux_hdr->valid = 0;
++        hex_l2flush((void *) aux_hdr, sizeof(*aux_hdr));
++    }
++
+     if (n_tokens == 1 && !has_replay_work) {
+         const bool blk = !kparams->kda && (kparams->S_v % GDN_BR) == 0 && kparams->S_v / GDN_BR <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
+         work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
+@@ -3786,6 +3843,19 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
+     }
+ 
++    if (gctx.aux_write) {
++        // fingerprint: head 0 of the committed state this batch wrote
++        const struct htp_tensor * dst_cache = octx->dsts[1];
++        const dma_addr_t s_out = dst_cache ? dst_cache->data : (dst->data + (size_t) S_v * kparams->H * n_tokens * kparams->n_seqs * sizeof(float));
++        const uint8_t * st = (const uint8_t *) (uintptr_t) s_out;
++        hex_l2flush((void *) st, 32 * sizeof(float));
++        memcpy(aux_hdr->fp, st, 32 * sizeof(float));
++        aux_hdr->n_tok = n_tokens;
++        aux_hdr->row   = aux_row;
++        aux_hdr->valid = 1;
++        hex_l2flush((void *) aux_hdr, sizeof(*aux_hdr));
++    }
++
+     if (aux_buf && aux_buf != octx->ctx->ddr_spad_base) {
+         free(aux_buf);
+     }

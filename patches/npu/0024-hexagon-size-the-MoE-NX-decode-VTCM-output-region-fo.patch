@@ -1,0 +1,61 @@
+From 8bb66a12a885cce9281ffe3ff4278cd0fd804814 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:08:51 -0500
+Subject: [PATCH 24/42] hexagon: size the MoE NX decode VTCM output region for
+ the pipelined path
+
+hvx_mv_id_nx_tiled keeps every selected expert's outputs for all weights in
+VTCM until the end, needing slot * n_aids * n_weights bytes per thread. The
+layout only gave each thread max(dst_row / n_hvx, 4 KB), so a 10-expert,
+2-weight, 640-row gate/up (Qwen3.8-Flash-Next) needed 5 KB, failed the fit
+check and silently ran the unpipelined fallback.
+
+Size the per-thread dst region for that case (decode only), and keep the old
+layout if the larger one would not fit the VTCM reservation.
+
+Flash-Next IQ1_M decode: gate/up NX 12.9 -> 10.3 ms/token; server decode
+19.5 -> 20.5 tok/s (first run), 20.2 -> 21.3 tok/s (warm).
+test-backend-ops: TBO_SK 34/34, TBO_LUT 72/72, MUL_MAT_ID 1073/1073.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 7a5b6b78..93f371c3 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -7396,9 +7396,31 @@ static int hvx_mm_matmul_id_nx(
+             if (sz > max_dst_row_size) max_dst_row_size = sz;
+         }
+     }
++    // Decode: the pipelined hvx_mv_id_nx_tiled path keeps every expert's outputs for all weights in VTCM until the end.
++    // Size the per-thread dst region for that, not for one dst row: 10 experts x 2 weights x 640 rows overflows the
++    // 4 KB default and the op silently takes the unpipelined fallback.
++    size_t dst_layout_row_size = max_dst_row_size;
++    if (act_nrows == 1) {
++        const uint32_t nth    = octx->n_hvx;
++        const uint32_t n_aids = octx->src[n_weights + 1]->ne[0];
++        uint32_t ne01 = 0;
++        size_t   elem = sizeof(__fp16);
++        for (uint32_t p = 0; p < n_weights; ++p) {
++            if (octx->src[p]) ne01 = MAX(ne01, (uint32_t) octx->src[p]->ne[1]);
++            if (octx->dsts[p] && octx->dsts[p]->type != HTP_TYPE_F16) elem = sizeof(float);
++        }
++        const size_t per  = hex_round_up((ne01 + nth - 1) / nth, 32);
++        const size_t slot = hex_round_up(per * elem, 128);
++        dst_layout_row_size = hex_smax(dst_layout_row_size, slot * n_aids * n_weights * nth);
++    }
+     struct htp_mm_hvx_vtcm_layout L;
+     htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
+-                                 max_dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, true, false);
++                                 dst_layout_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, true, false);
++    if (dst_layout_row_size != max_dst_row_size && L.total_bytes > octx->ctx->vtcm_size) {
++        // doesn't fit: keep the old layout (the kernel then takes its unpipelined path)
++        htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
++                                     max_dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, true, false);
++    }
+ 
+     const size_t vtcm_size = L.total_bytes;
+ 
