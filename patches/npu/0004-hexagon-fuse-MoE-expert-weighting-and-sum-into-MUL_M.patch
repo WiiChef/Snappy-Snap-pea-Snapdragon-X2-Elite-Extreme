@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 7f7080271182c8dc9bb3b6f4a64a4d83f4efa350 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 06:30:46 -0500
-Subject: [PATCH 04/22] hexagon: fuse MoE expert weighting and sum into
+Subject: [PATCH 04/42] hexagon: fuse MoE expert weighting and sum into
  MUL_MAT_ID (decode)
 
 MUL_MAT_ID(down) -> MUL(routing weights) -> ADD_NX(experts) becomes one op: expert
@@ -287,6 +287,3 @@ index 3e911c78..00d8904a 100644
  };
  
  #if defined(__cplusplus)
--- 
-2.55.0.windows.5
-

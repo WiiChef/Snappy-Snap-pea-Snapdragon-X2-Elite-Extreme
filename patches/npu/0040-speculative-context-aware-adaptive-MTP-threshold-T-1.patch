@@ -1,0 +1,29 @@
+From e881202f0f85ef7520bfb0de47b4ca8b5cce196a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:56:15 -0500
+Subject: [PATCH 40/42] speculative: context-aware adaptive MTP threshold
+ (T*(1+pos/32768))
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 4c452032..5b46be57 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2430,8 +2430,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (adapt_step[seq_id] % 8 == 7) return true;
+         float p = 1.0f;
+         for (int k = 0; k <= n_have && k < 8; ++k) p *= adapt_p[seq_id][k];
+-        return p >= adapt_t;
++        // verifying a longer draft costs more as the context grows (attention over n_past per row), so demand more
++        const int32_t pos = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
++        const float t = adapt_t * (1.0f + (float) std::max<int32_t>(pos, 0) / adapt_ctx_scale);
++        return p >= std::min(t, 0.95f);
+     }
++    float adapt_ctx_scale = [] { const char * e = getenv("LLAMA_MTP_ADAPT_CTX"); return e ? (float) atof(e) : 32768.0f; }();
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {

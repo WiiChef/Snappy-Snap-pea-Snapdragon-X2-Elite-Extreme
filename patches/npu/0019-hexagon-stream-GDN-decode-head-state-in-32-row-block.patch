@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 6d3c3bdb83a6dc4729620b25e5eb43f3199850ec Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 17:51:56 -0500
-Subject: [PATCH 19/22] hexagon: stream GDN decode head state in 32-row blocks
+Subject: [PATCH 19/42] hexagon: stream GDN decode head state in 32-row blocks
 
 Compute starts once the first 16 KB block lands and each block is written
 back right after its update, so the per-thread DMA fill/drain is one block
@@ -211,6 +211,3 @@ index c468ffdb..66197dc5 100644
      } else {
          work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
      }
--- 
-2.55.0.windows.5
-

@@ -1,0 +1,24 @@
+From d17f190f3561e4490f95cdf95c60d417f7b44b99 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:53:27 -0500
+Subject: [PATCH 42/42] speculative: skip adaptive MTP length when
+ --spec-draft-p-min gates drafts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 5b46be57..7e5b1afc 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2422,7 +2422,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     float                             adapt_t = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? (float) atof(e) : 0.4f; }(); // default on; LLAMA_MTP_ADAPT=0 disables
+ 
+     bool adapt_continue(llama_seq_id seq_id, int n_have) {
+-        if (adapt_t <= 0.0f) return true;
++        if (adapt_t <= 0.0f || params.p_min > 0.0f) return true; // the confidence gate (--spec-draft-p-min) does the job better
+         if (adapt_p.size() < n_seq) {
+             adapt_p.resize(n_seq); adapt_len.resize(n_seq, 0); adapt_step.resize(n_seq, 0);
+             for (auto & a : adapt_p) a.fill(1.0f);

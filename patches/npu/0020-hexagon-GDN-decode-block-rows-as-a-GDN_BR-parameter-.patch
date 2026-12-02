@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 56f6b77fb0d38daf31c338249a1a898db259d92a Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 18:07:13 -0500
-Subject: [PATCH 20/22] hexagon: GDN decode block rows as a GDN_BR parameter
+Subject: [PATCH 20/42] hexagon: GDN decode block rows as a GDN_BR parameter
  (32; 16 measured no better)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -81,6 +81,3 @@ index 66197dc5..268a054d 100644
          work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
      } else {
          work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
--- 
-2.55.0.windows.5
-

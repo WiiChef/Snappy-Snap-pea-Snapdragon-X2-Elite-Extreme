@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ff3bf2966be27c0f42ee9c19a37d135a07f7aae1 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 16:11:26 -0500
-Subject: [PATCH 14/22] hexagon: L2-prefetch op descriptors and tensor table at
+Subject: [PATCH 14/42] hexagon: L2-prefetch op descriptors and tensor table at
  batch start
 
 The op loop read each 232-byte descriptor cold after the batch cache invalidate.
@@ -34,6 +34,3 @@ index a944d7c5..67bd3443 100644
      struct htp_ops_context *octx = &ctx->octx;
      htp_ops_context_reset(octx, ctx);
  
--- 
-2.55.0.windows.5
-

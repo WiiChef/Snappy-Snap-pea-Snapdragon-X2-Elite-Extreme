@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c8a9a0239606dc4b0ab34e7f16989033e6f80c9d Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 17:14:42 -0500
-Subject: [PATCH 17/22] hexagon: fused act quant + async act DMA for decode
+Subject: [PATCH 17/42] hexagon: fused act quant + async act DMA for decode
  MUL_MAT (hvx_mv_2d_tiled)
 
 Single-row GEMV did a blocking act DMA, a separate quant dispatch, then
@@ -81,6 +81,3 @@ index f0a86a18..6f8dea52 100644
              hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
              mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
              mmctx->n_quant_tasks = n_quant_tasks;
--- 
-2.55.0.windows.5
-

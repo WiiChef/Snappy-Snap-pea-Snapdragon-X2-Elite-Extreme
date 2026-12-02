@@ -1,0 +1,104 @@
+From 434c7a46a70d9b0d22e417bd09f9c6301b997e0d Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:05:23 -0500
+Subject: [PATCH 27/42] hexagon: review fixes for extended KV mapping and q8_0
+ HMX decode
+
+- A buffer's mapping mode is fixed at its first registration, so a buffer
+  already mapped or cloned non-extended in another session never flips.
+- GGML_HEXAGON_EXT_ANY is clamped to >= 64 MiB: extended mappings are never
+  evicted and the DSP has 64 mapping slots.
+- The FA_MAX_KV_BLOCKS limit applies to every HMX candidate, merged or not.
+- One predicate (htp_flash_attn_q8_decode_hmx) decides both HMX eligibility
+  and the W8A8 override for Q8_0 decode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp |  7 ++++++-
+ ggml/src/ggml-hexagon/htp-kparams.cpp  | 16 ++++++++++++----
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 2a20a731..e0ad797c 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -470,6 +470,7 @@ struct ggml_hexagon_shared_buffer {
+     bool     mapped;
+     bool     pinned;
+     bool     extended;
++    bool     registered = false;  // mapping mode (extended or not) is fixed at the first registration
+ 
+     const char * c_name() const { return sess->c_name(); }
+     uint8_t *    base()   const { return mem ? mem->base : nullptr; }
+@@ -1981,10 +1982,11 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse)
+         }
+         if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+             sbuf->extended = opt_dma64;
+-        } else if (opt_dma64 && opt_ext_any && !sbuf->mapped && !sbuf->pinned &&
++        } else if (opt_dma64 && opt_ext_any && !sbuf->registered && !sbuf->mapped && !sbuf->pinned &&
+                    ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY && sbuf->size() >= opt_ext_any) {
+             sbuf->extended = true;
+         }
++        sbuf->registered = true;
+         if (sbuf->sess == this) {
+             if (!sbuf->mapped) {
+                 this->buffers.insert(sbuf);
+@@ -3742,6 +3744,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+     opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+     opt_ext_any = str_ext_any ? strtoull(str_ext_any, NULL, 0) : opt_ext_any;
++    if (opt_ext_any && opt_ext_any < (64u << 20)) {
++        opt_ext_any = 64u << 20;  // extended mappings are never evicted: keep them to a few big buffers (DSP has 64 mapping slots)
++    }
+ 
+     auto RE_ICASE = std::regex_constants::icase;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 615a101d..d3a9f9d0 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -248,6 +248,15 @@ bool htp_kparams_solve_allreduce(
+     }
+ }
+ 
++// Q8_0 KV decode that runs on the FP16 HMX kernel (rows dequantized in VTCM) instead of HVX or W8A8.
++static bool htp_flash_attn_q8_decode_hmx(const struct ggml_hexagon_session * sess, const struct ggml_tensor * q,
++                                         const struct ggml_tensor * k, const struct ggml_tensor * v) {
++    static const bool opt_fa_q8_hmx = [] { const char * e = getenv("GGML_HEXAGON_FA_Q8_HMX"); return !e || atoi(e) != 0; }();
++    const uint32_t total_threads = htp_session_n_hvx(sess) * htp_session_mdev_count(sess);
++    return opt_fa_q8_hmx && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && q->ne[1] == 1 && q->ne[0] == 256 &&
++           v->ne[0] == 256 && (uint32_t) k->ne[2] < total_threads && q->ne[2] <= HMX_FP16_TILE_N_ROWS;
++}
++
+ static bool htp_flash_attn_is_hmx_eligible(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * q,
+@@ -295,9 +304,8 @@ static bool htp_flash_attn_is_hmx_eligible(
+ 
+     // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for Q8_0 KV decode. The FP16 HMX kernel (Q8_0 rows
+     // dequantized in VTCM) is faster than both for head dim 256 with few KV heads: half the DDR bytes of an f16 cache.
+-    static const bool opt_fa_q8_hmx = [] { const char * e = getenv("GGML_HEXAGON_FA_Q8_HMX"); return !e || atoi(e) != 0; }();
+     if (k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0) {
+-        return opt_fa_q8_hmx && k->type == v->type && DK == 256 && DV == 256 && n_kv_heads < total_threads && M * n_head <= HMX_FP16_TILE_N_ROWS;
++        return htp_flash_attn_q8_decode_hmx(sess, q, k, v);
+     }
+ 
+     if (DK == 256 && n_kv_heads < total_threads) {
+@@ -417,7 +425,7 @@ static bool htp_kparams_solve_flash_attn(
+     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
+         const uint32_t DK_pad = hex_round_up(DK, 64);
+         const uint32_t DV_pad = hex_round_up(DV, 64);
+-        const bool decode_q8 = (neq1 * neq2 <= HMX_FP16_TILE_N_ROWS);  // see htp_flash_attn_is_hmx_eligible
++        const bool decode_q8 = htp_flash_attn_q8_decode_hmx(sess, q, k, v);
+         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768 && !decode_q8);
+         const bool has_mask       = (mask != nullptr);
+@@ -451,7 +459,7 @@ static bool htp_kparams_solve_flash_attn(
+             lp.mask_broadcast = mask_broadcast;
+             lp.has_sinks      = (sinks != nullptr);
+             chunk_ok = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
+-                       (n_merge == 1 || (lp.Br >= neq1 && (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS));
++                       (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS && (n_merge == 1 || lp.Br >= neq1);
+             if (chunk_ok || n_merge == 1) {
+                 break;
+             }

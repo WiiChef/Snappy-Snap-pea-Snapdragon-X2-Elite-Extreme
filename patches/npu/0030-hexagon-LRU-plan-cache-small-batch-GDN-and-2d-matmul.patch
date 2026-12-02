@@ -1,0 +1,433 @@
+From 94867c1d63004ec360a7a719f74317f8edfdd5c2 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:21:22 -0500
+Subject: [PATCH 30/42] hexagon: LRU plan cache, small-batch GDN and 2d matmul
+ paths; LLAMA_STEP_TIMING
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp        | 29 ++++--
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 88 +++++++++++++------
+ .../ggml-hexagon/htp/gated-delta-net-ops.h    | 17 ++--
+ ggml/src/ggml-hexagon/htp/matmul-ops.c        | 40 +++++++++
+ src/llama-context.cpp                         | 23 ++++-
+ 5 files changed, 157 insertions(+), 40 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index e0ad797c..113ff311 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -338,8 +338,13 @@ struct ggml_hexagon_session {
+     std::atomic<uint64_t> batch_rsp_seq{0};
+     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+ 
+-    uint64_t                cached_uid = 0;
+-    std::vector<htp_opnode> cached_nodes;
++    // lowered-plan cache keyed by graph uid: several entries so alternating graphs (MTP target verify and draft
++    // contexts share this session) don't re-lower every call
++    static constexpr int    N_PLAN_CACHE = 4;
++    uint64_t                cached_uids[N_PLAN_CACHE] = {};
++    std::vector<htp_opnode> cached_plans[N_PLAN_CACHE];
++    uint64_t                cached_used[N_PLAN_CACHE] = {};
++    uint64_t                cached_clock = 0;
+ 
+     ggml_hexagon_mdev_group                mdev;
+     ggml_backend_dev_t                     dev       = nullptr;
+@@ -2645,14 +2650,25 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+ 
+     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
+ 
+-    const bool cache_hit = graph->uid != 0 && sess->cached_uid == graph->uid;
++    int slot = -1;
++    if (graph->uid != 0) {
++        for (int i = 0; i < ggml_hexagon_session::N_PLAN_CACHE; ++i) {
++            if (sess->cached_uids[i] == graph->uid) { slot = i; break; }
++        }
++    }
++    const bool cache_hit = slot >= 0;
+     if (!cache_hit) {
++        slot = 0;  // evict the least recently used plan
++        for (int i = 1; i < ggml_hexagon_session::N_PLAN_CACHE; ++i) {
++            if (sess->cached_used[i] < sess->cached_used[slot]) slot = i;
++        }
++        sess->cached_uids[slot] = 0;
+         ggml_hexagon_graph_repack(graph, sess);
+ 
+         htp_lower_reset_graph(graph);
+         htp_fusion_tag_graph(graph);
+ 
+-        auto & nodes = sess->cached_nodes;
++        auto & nodes = sess->cached_plans[slot];
+         nodes.clear();
+         nodes.reserve(graph->n_nodes);
+ 
+@@ -2680,10 +2696,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+ 
+         htp_lower_graph(sess, graph, nodes);
+ 
+-        sess->cached_uid = graph->uid;
++        sess->cached_uids[slot] = graph->uid;
+     }
+ 
+-    for (const auto & node : sess->cached_nodes) {
++    sess->cached_used[slot] = ++sess->cached_clock;
++    for (const auto & node : sess->cached_plans[slot]) {
+         sess->enqueue_op(node, false);
+     }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 569555e7..6327c298 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -1730,6 +1730,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int
+     dma_queue_flush(dma_q);
+ }
+ 
++static inline uint32_t gdn_tg_n_snapshots(const struct htp_gdn_kernel_params * kparams) {
++    return kparams->K > 1 ? MIN(kparams->K, kparams->n_tokens) - 1 : 0;
++}
++
+ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     struct htp_gdn_context * gctx = (struct htp_gdn_context *) data;
+     struct htp_ops_context * octx = gctx->octx;
+@@ -1745,8 +1749,10 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+ 
+     const uint32_t S_v      = kparams->S_v;
+     const uint32_t H        = kparams->H;
++    const uint32_t n_tokens = kparams->n_tokens;
+     const uint32_t n_seqs   = kparams->n_seqs;
+     const uint32_t row_end  = gctx->row_start + gctx->nrows;
++    const uint32_t n_snapshots = gdn_tg_n_snapshots(kparams);
+ 
+     if (ith >= gctx->nrows) {
+         return;
+@@ -1760,6 +1766,8 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     const uint32_t v_row_bytes   = S_v * ((v->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
+     const uint32_t g_row_bytes   = (kparams->kda ? S_v : 1) * sizeof(float);
+     const uint32_t out_row_bytes = S_v * ((dst->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float));
++    const uint32_t dst_row_stride = H * out_row_bytes;
++    const uint32_t state_row_bytes = S_v * sizeof(float);
+ 
+     dma_queue * dma_q = th->dma_q;
+     const struct htp_gdn_vtcm_layout * layout = &gctx->layout;
+@@ -1775,6 +1783,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     uint8_t * g_spad[2];
+     uint8_t * o_spad[2];
+     float *   beta_spad[2];
++    uint8_t * snap_spad[2];
+     for (int b = 0; b < 2; ++b) {
+         uint8_t * spad = th_vtcm + layout->off_spad + (size_t) b * layout->spad_stride;
+         q_spad[b]    = spad + 0 * layout->tile_vec_bytes;
+@@ -1783,6 +1792,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         g_spad[b]    = spad + 3 * layout->tile_vec_bytes;
+         o_spad[b]    = spad + 4 * layout->tile_vec_bytes;
+         beta_spad[b] = (float *) (spad + 5 * layout->tile_vec_bytes);
++        snap_spad[b] = spad + 5 * layout->tile_vec_bytes + layout->tile_scalar_bytes;
+     }
+ 
+     const struct fastdiv_values * fd_H   = &kparams->div_H;
+@@ -1792,12 +1802,13 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+     const struct fastdiv_values * fd_rk3 = &kparams->div_rk3;
+ 
+     const uint32_t state_seq_stride = kparams->state_seq_stride;
+-    const dma_addr_t state_out_dma_base = dst_cache ? dst_cache->data : (dst->data + (size_t) S_v * H * n_seqs * sizeof(float));
++    const size_t snap_stride = (size_t) kparams->state_size_per_snap * sizeof(float);
++    const dma_addr_t state_out_dma_base = dst_cache ? dst_cache->data : (dst->data + (size_t) S_v * H * n_tokens * n_seqs * sizeof(float));
+ 
+     uint32_t ir_prefetch = gctx->row_start + ith;
+     int spad_idx = 0;
+ 
+-    // Prefetch preamble (up to 2 steps)
++    // Prefetch the first two heads.
+     for (int step = 0; step < 2 && ir_prefetch < row_end; step++) {
+         const uint32_t piv1 = fastmodulo(ir_prefetch, H, fd_H);
+         const uint32_t piv3 = fastdiv(ir_prefetch, fd_H);
+@@ -1808,21 +1819,12 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         const uint32_t pis3 = gdn_read_seq_idx(gctx->ids_data, gctx->ids_type, piv3);
+ 
+         const dma_addr_t ps_in  = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
+-        const dma_addr_t ps_out = state_out_dma_base + ((size_t) piv3 * H + piv1) * S_v * S_v * sizeof(float);
+-        const dma_addr_t po_out = dst->data + ((size_t) piv3 * H + piv1) * out_row_bytes;
+-
+-        dma_queue_push(dma_q, dma_make_data(ps_out, s_work[spad_idx]),
+-                       S_v * sizeof(float), S_v * sizeof(float),
+-                       S_v * sizeof(float), 0);
+-        dma_queue_push(dma_q, dma_make_data(po_out, o_spad[spad_idx]),
+-                       out_row_bytes, out_row_bytes, out_row_bytes, 0);
+ 
+         dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
+-                       S_v * sizeof(float), S_v * sizeof(float),
+-                       S_v * sizeof(float), S_v);
++                       state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+         gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
+                                  q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
+-                                 0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
++                                 0, n_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
+ 
+         ir_prefetch += nth;
+         spad_idx ^= 1;
+@@ -1830,10 +1832,13 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+ 
+     struct htp_thread_trace * tr = th->trace;
+     const gdn_step_fn_t step_fn  = gctx->step_fn;
++    const uint32_t prefetch_end = ir_prefetch;
+ 
+     int curr_spad_idx = 0;
+     for (uint32_t ir = gctx->row_start + ith; ir < row_end; ir += nth) {
+-        for (int d = 0; d < 8; ++d) {
++        // A reused buffer's writebacks precede its input loads in the DMA queue.
++        const uint32_t n_dma = 6 + (ir < prefetch_end ? 0 : 2 + n_snapshots);
++        for (uint32_t d = 0; d < n_dma; ++d) {
+             dma_queue_pop(dma_q);
+         }
+ 
+@@ -1841,20 +1846,39 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+         const uint32_t iv3 = fastdiv(ir, fd_H);
+ 
+         const dma_addr_t s_out  = state_out_dma_base + ((size_t) iv3 * H + iv1) * S_v * S_v * sizeof(float);
+-        const dma_addr_t po_out = dst->data + ((size_t) iv3 * H + iv1) * out_row_bytes;
++        const dma_addr_t po_out = dst->data + ((size_t) iv3 * n_tokens * H + iv1) * out_row_bytes;
+ 
++        float * s_curr = s_work[curr_spad_idx];
++        uint8_t * o_curr = o_spad[curr_spad_idx];
++        uint8_t * snap_curr = snap_spad[curr_spad_idx];
++        const uint8_t * k_curr = k_spad[curr_spad_idx];
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+-        step_fn(gctx, s_work[curr_spad_idx], o_spad[curr_spad_idx],
+-                q_spad[curr_spad_idx], k_spad[curr_spad_idx], v_spad[curr_spad_idx],
+-                (const float *) g_spad[curr_spad_idx], beta_spad[curr_spad_idx],
+-                vtcm_scratch, scale, S_v, NULL, false);
++        for (uint32_t t = 0; t < n_tokens; ++t) {
++            const void * k_next = t + 1 < n_tokens ? k_curr + (t + 1) * k_row_bytes : NULL;
++            step_fn(gctx, s_curr, o_curr + t * out_row_bytes,
++                    q_spad[curr_spad_idx] + t * q_row_bytes,
++                    k_curr + t * k_row_bytes,
++                    v_spad[curr_spad_idx] + t * v_row_bytes,
++                    (const float *) (g_spad[curr_spad_idx] + t * g_row_bytes),
++                    beta_spad[curr_spad_idx] + t,
++                    vtcm_scratch, scale, S_v, k_next, t > 0);
++
++            const uint32_t slot = n_tokens - 1 - t;
++            if (slot > 0 && slot <= n_snapshots) {
++                hvx_copy_f32_aa(snap_curr + (slot - 1) * layout->state_aligned, (const uint8_t *) s_curr, S_v * S_v);
++            }
++        }
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+ 
+-        dma_queue_push(dma_q, dma_make_data(s_out, s_work[curr_spad_idx]),
+-                       S_v * sizeof(float), S_v * sizeof(float),
+-                       S_v * sizeof(float), S_v);
+-        dma_queue_push(dma_q, dma_make_data(po_out, o_spad[curr_spad_idx]),
+-                       out_row_bytes, out_row_bytes, out_row_bytes, 1);
++        for (uint32_t slot = n_snapshots; slot > 0; --slot) {
++            const dma_addr_t snap_out = s_out + slot * snap_stride;
++            dma_queue_push(dma_q, dma_make_data(snap_out, snap_curr + (slot - 1) * layout->state_aligned),
++                           state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        }
++        dma_queue_push(dma_q, dma_make_data(s_out, s_curr),
++                       state_row_bytes, state_row_bytes, state_row_bytes, S_v);
++        dma_queue_push(dma_q, dma_make_data(po_out, o_curr),
++                       dst_row_stride, out_row_bytes, out_row_bytes, n_tokens);
+ 
+         if (ir_prefetch < row_end) {
+             const uint32_t piv1 = fastmodulo(ir_prefetch, H, fd_H);
+@@ -1868,11 +1892,10 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int
+             const dma_addr_t ps_in = state->data + ((size_t) pis3 * state_seq_stride + (size_t) piv1 * S_v * S_v) * sizeof(float);
+ 
+             dma_queue_push(dma_q, dma_make_data(s_work[spad_idx], ps_in),
+-                           S_v * sizeof(float), S_v * sizeof(float),
+-                           S_v * sizeof(float), S_v);
++                           state_row_bytes, state_row_bytes, state_row_bytes, S_v);
+             gdn_dma_push_tile_inputs(dma_q, q_spad[spad_idx], k_spad[spad_idx], v_spad[spad_idx], g_spad[spad_idx], beta_spad[spad_idx],
+                                      q, k, v, g, beta, piq3, piq1, pik3, pik1, piv3, piv1,
+-                                     0, 1, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
++                                     0, n_tokens, q_row_bytes, k_row_bytes, v_row_bytes, g_row_bytes);
+ 
+             ir_prefetch += nth;
+             spad_idx ^= 1;
+@@ -3658,7 +3681,14 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     gctx.store_out = (dst->type == HTP_TYPE_F16) ? gdn_store_vec_f16 : gdn_store_vec_f32;
+     gctx.step_fn   = kparams->kda ? gdn_step_kda_f32 : gdn_step_scalar_f32;
+ 
+-    htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
++    bool short_tg = false;
++    if (!replay && n_tokens >= 2 && n_tokens <= HTP_GDN_TG_MAX_TOKENS) {
++        htp_gdn_vtcm_layout_build_tiled(&gctx.layout, S_v, n_hvx, n_tokens, gdn_tg_n_snapshots(kparams));
++        short_tg = gctx.layout.total_bytes <= octx->ctx->vtcm_size;
++    }
++    if (!short_tg) {
++        htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
++    }
+     gctx.vtcm_base = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, gctx.layout.off_state);
+ 
+     if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
+@@ -3699,6 +3729,8 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     if (n_tokens == 1 && !has_replay_work) {
+         const bool blk = !kparams->kda && (kparams->S_v % GDN_BR) == 0 && kparams->S_v / GDN_BR <= GDN_NBLK_MAX && kparams->S_v >= 64 && kparams->S_v <= 128;
+         work_queue_run(octx->ctx->hvx_queue, blk ? gated_delta_net_f32_tg_blk_thread : gated_delta_net_f32_tg_thread, &gctx, n_hvx);
++    } else if (short_tg) {
++        work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_tg_thread, &gctx, n_hvx);
+     } else {
+         work_queue_run(octx->ctx->hvx_queue, gated_delta_net_f32_pp_thread, &gctx, n_hvx);
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+index b0ddeefc..d779b58a 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
+@@ -13,6 +13,7 @@
+ #define HTP_GDN_CHUNK_SIZE 64
+ #define HTP_GDN_MIN_TOKENS 8
+ #define HTP_GDN_TOKEN_TILE 16
++#define HTP_GDN_TG_MAX_TOKENS 4
+ 
+ #ifndef HMX_FP16_TILE_SIZE
+ #define HMX_FP16_TILE_SIZE 2048
+@@ -71,18 +72,20 @@ struct htp_gdn_vtcm_layout {
+     size_t total_bytes;
+ };
+ 
+-static inline void htp_gdn_vtcm_layout_build(
++static inline void htp_gdn_vtcm_layout_build_tiled(
+     struct htp_gdn_vtcm_layout * L,
+     uint32_t S_v,
+-    uint32_t n_hvx
++    uint32_t n_hvx,
++    uint32_t tile_tokens,
++    uint32_t n_snapshots
+ ) {
+     const size_t state_bytes  = (size_t) S_v * S_v * sizeof(float);
+     const size_t vec_aligned  = hex_round_up((size_t) S_v * sizeof(float), 128);
+     L->state_aligned          = hex_round_up(state_bytes, 128);
+     L->scratch_bytes          = 24 * 128;
+-    L->tile_vec_bytes         = HTP_GDN_TOKEN_TILE * vec_aligned;
+-    L->tile_scalar_bytes      = hex_round_up(HTP_GDN_TOKEN_TILE * sizeof(float), 128);
+-    L->spad_stride            = 5 * L->tile_vec_bytes + L->tile_scalar_bytes;
++    L->tile_vec_bytes         = tile_tokens * vec_aligned;
++    L->tile_scalar_bytes      = hex_round_up(tile_tokens * sizeof(float), 128);
++    L->spad_stride            = 5 * L->tile_vec_bytes + L->tile_scalar_bytes + n_snapshots * L->state_aligned;
+     L->off_scratch            = 2 * L->state_aligned;
+     L->off_spad               = L->off_scratch + L->scratch_bytes;
+     L->bytes_per_hvx          = L->off_spad + 2 * L->spad_stride + 128;
+@@ -91,6 +94,10 @@ static inline void htp_gdn_vtcm_layout_build(
+     L->total_bytes = off;
+ }
+ 
++static inline void htp_gdn_vtcm_layout_build(struct htp_gdn_vtcm_layout * L, uint32_t S_v, uint32_t n_hvx) {
++    htp_gdn_vtcm_layout_build_tiled(L, S_v, n_hvx, HTP_GDN_TOKEN_TILE, 0);
++}
++
+ struct htp_gdn_hmx_vtcm_layout {
+     size_t off_s_state;
+     size_t off_s_col_tiles;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index aeddd059..0dd8c54d 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -321,6 +321,46 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+         return;
+     }
+ 
++    // small batch (MTP verify): n_prefetch-deep weight ring, all columns per tile, one 2D output DMA at the end
++    const size_t sb_xfer = (size_t) n_k_tiles_w * aligned_tile_size;
++    const size_t sb_col  = hex_round_up((size_t) (ct_end - ct_start) * 32 * dst_elem_size, 128);
++    if (act_nrows <= 8 && (size_t) n_prefetch * sb_xfer <= mmctx->vtcm_src0_size_per_hvx &&
++        (size_t) act_nrows * sb_col <= mmctx->vtcm_dst_size_per_hvx) {
++        uint32_t push_ct = ct_start;
++        for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
++            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * sb_xfer, src0_row + (dma_addr_t) push_ct * tile_row_stride),
++                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
++        }
++        for (uint32_t ct = ct_start; ct < ct_end; ct++) {
++            const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
++            int valid_rows = (int)ne0 - (int)(ct * 32);
++            valid_rows = MIN(32, MAX(0, valid_rows));
++            uint8_t * out = vtcm_dst_ptr + (size_t) (ct - ct_start) * 32 * dst_elem_size;
++            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
++            uint32_t r = 0;
++            for (; r + 1 < act_nrows; r += 2) {
++                mmctx->vec_dot_32x2(ne10, out + r * sb_col, out + (r + 1) * sb_col, w_tile,
++                                    (const uint8_t *) (act_data + (r + 0) * act_stride),
++                                    (const uint8_t *) (act_data + (r + 1) * act_stride), valid_rows, NULL, NULL, mmctx->store_row);
++            }
++            if (r < act_nrows) {
++                mmctx->vec_dot_32x1(ne10, out + r * sb_col, w_tile, (const uint8_t *) (act_data + r * act_stride),
++                                    valid_rows, NULL, mmctx->store_row);
++            }
++            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
++            if (push_ct < ct_end) {
++                dma_queue_push(dma_q, dma_make_data((void *) w_tile, src0_row + (dma_addr_t) push_ct * tile_row_stride),
++                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
++                push_ct++;
++            }
++        }
++        const size_t copy_bytes = (size_t) (MIN(src0_end_row, ne0) - src0_start_row) * dst_elem_size;
++        dma_queue_push(dma_q, dma_make_data(dst->data + (dma_addr_t) cur_m_start * dst_row_size + (size_t) src0_start_row * dst_elem_size,
++                                            vtcm_dst_ptr), dst_row_size, sb_col, copy_bytes, act_nrows);
++        dma_queue_flush(dma_q);
++        return;
++    }
++
+     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
+                    aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 35308bf3..3af67712 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -962,12 +962,22 @@ void llama_context::sched_reserve() {
+             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+ }
+ 
++static bool llama_step_timing() { static int v = -1; if (v < 0) { const char * e = getenv("LLAMA_STEP_TIMING"); v = e && atoi(e) ? 1 : 0; } return v; }
++static int64_t llama_step_last_us = 0;
++
+ void llama_context::synchronize() {
+     if (!sched) {
+         return;
+     }
+ 
+-    ggml_backend_sched_synchronize(sched.get());
++    {
++        const int64_t t0 = llama_step_timing() ? ggml_time_us() : 0;
++        ggml_backend_sched_synchronize(sched.get());
++        if (t0) {
++            const int64_t t1 = ggml_time_us();
++            if (t1 - t0 > 200) LLAMA_LOG_WARN("[stt] ctx=%p sync wait %.2f ms\n", (void *) this, (t1 - t0) / 1000.0);
++        }
++    }
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+@@ -1831,6 +1841,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    const int64_t stt_t0 = llama_step_timing() ? ggml_time_us() : 0;
++    bool stt_reused = false;
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -1842,6 +1854,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
++        stt_reused = true;
+     } else {
+         gf_res_prev_active = nullptr;
+         res->reset();
+@@ -1880,7 +1893,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const int64_t stt_t1 = stt_t0 ? ggml_time_us() : 0;
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (stt_t0) {
++        const int64_t t2 = ggml_time_us();
++        LLAMA_LOG_WARN("[stt] ctx=%p n=%u out=%d idle_before %.2f setup %.2f (reuse %d) compute_call %.2f ms\n", (void *) this,
++                       ubatch.n_tokens, (int) (ubatch.output ? 1 : 0), llama_step_last_us ? (stt_t0 - llama_step_last_us) / 1000.0 : 0.0,
++                       (stt_t1 - stt_t0) / 1000.0, (int) stt_reused, (t2 - stt_t1) / 1000.0);
++        llama_step_last_us = t2;
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;

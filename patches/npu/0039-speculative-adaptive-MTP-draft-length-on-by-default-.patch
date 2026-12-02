@@ -1,0 +1,24 @@
+From 53fa4550100b0b9eaedf3afe2c89eb048c476147 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:49:48 -0500
+Subject: [PATCH 39/42] speculative: adaptive MTP draft length on by default
+ (T=0.4)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 93a9d758..4c452032 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2419,7 +2419,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<std::array<float, 8>> adapt_p;
+     std::vector<int>                  adapt_len;
+     std::vector<uint32_t>             adapt_step;
+-    float                             adapt_t = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? (float) atof(e) : 0.0f; }();
++    float                             adapt_t = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? (float) atof(e) : 0.4f; }(); // default on; LLAMA_MTP_ADAPT=0 disables
+ 
+     bool adapt_continue(llama_seq_id seq_id, int n_have) {
+         if (adapt_t <= 0.0f) return true;

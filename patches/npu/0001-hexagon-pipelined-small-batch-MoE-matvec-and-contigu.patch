@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a2467193a161e1b8a9a8c843522d7c7baae25dbb Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 04:57:40 -0500
-Subject: [PATCH 01/22] hexagon: pipelined small-batch MoE matvec and
+Subject: [PATCH 01/42] hexagon: pipelined small-batch MoE matvec and
  contiguous q4_0 weight DMA
 
 - hvx_mm_id_tiled: small-batch path (<=32 routed rows) streams weight tiles across all active experts
@@ -351,6 +351,3 @@ index e3c9569c..3e911c78 100644
  
          src0_sz    = src0_sz_per_hvx * n_hvx;
          dst_sz     = dst_per_hvx * n_hvx;
--- 
-2.55.0.windows.5
-

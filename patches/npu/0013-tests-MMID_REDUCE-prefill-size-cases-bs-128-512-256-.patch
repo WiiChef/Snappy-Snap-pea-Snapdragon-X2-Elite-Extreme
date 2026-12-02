@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 4d2287bf00cb79a92d0880ae87fe8b52808c3ce8 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 15:16:49 -0500
-Subject: [PATCH 13/22] tests: MMID_REDUCE prefill-size cases (bs 128/512, 256
+Subject: [PATCH 13/42] tests: MMID_REDUCE prefill-size cases (bs 128/512, 256
  and 16 experts)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -25,6 +25,3 @@ index 1a5ab416..9dabe7c1 100644
      // n_used == n_mats, so every expert can be skipped
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
--- 
-2.55.0.windows.5
-

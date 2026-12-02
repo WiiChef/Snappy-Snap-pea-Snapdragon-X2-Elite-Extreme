@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9c1d6e49d4578899cfc4c241e75bc69a0be6e082 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 07:12:52 -0500
-Subject: [PATCH 06/22] hexagon: pipeline dense NX decode matmul across weights
+Subject: [PATCH 06/42] hexagon: pipeline dense NX decode matmul across weights
 
 Decode 56.22 -> 56.90 tok/s.
 
@@ -109,6 +109,3 @@ index c83934ca..fc16ca4f 100644
      struct htp_mm_hvx_vtcm_layout L;
      htp_mm_hvx_vtcm_layout_build(&L, kparams->kernel_type, src0->type, act->ne[0], act_nrows, octx->n_hvx,
                                   max_dst_row_size, src0_row_size, act_elem_size, 0, kparams->n_prefetch, false, true);
--- 
-2.55.0.windows.5
-

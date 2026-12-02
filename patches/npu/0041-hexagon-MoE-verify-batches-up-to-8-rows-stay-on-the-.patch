@@ -1,0 +1,136 @@
+From 50f82468c3126b82050453986bf27ed699d77b79 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:37:18 -0500
+Subject: [PATCH 41/42] hexagon: MoE verify batches up to 8 rows stay on the
+ HVX small path
+
+MTP-4 verifies 5 rows = 40 routed slots; MUL_MAT_ID switched to HMX w8a8 above 4 rows and the HVX
+small-batch path and fused reduce were capped at 32 slots (reduce read weights from one HVX vector).
+Raise HTP_MM_ID_SMALL_NROWS to 64, read reduce weights per slot, and keep MUL_MAT_ID on HVX up to
+GGML_HEXAGON_ID_HVX_MAX (default 8) rows. MTP-4: 60.6/58.3 -> 67.1/62.8 tok/s (code/prose).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp   |  2 +-
+ ggml/src/ggml-hexagon/htp-kparams.cpp  | 10 ++++++++--
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 17 +++++++++--------
+ ggml/src/ggml-hexagon/htp/matmul-ops.h |  2 +-
+ 4 files changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index dff89637..8547b2f9 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1494,7 +1494,7 @@ static void htp_fuse_moe_reduce(const struct ggml_hexagon_session * sess, std::v
+         const int64_t n_tok = down->ne[2];
+         if (down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) || down->ne[3] != 1) continue;
+         if (n_ids < 2 || act->ne[1] * act->ne[2] * act->ne[3] < 2) continue;
+-        if (!hmx && n_ids * n_tok > 32) continue;
++        if (!hmx && n_ids * n_tok > HTP_MM_ID_SMALL_NROWS) continue;
+         if (hmx && (n_ids > 16 || down->ne[0] % 64 != 0 || (size_t) n_ids * down->nb[1] > 131072)) continue;
+         if ((int64_t) add.inputs.size() != n_ids) continue;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 3ddabd36..8fcbd7a7 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -8,6 +8,12 @@
+ #include <cmath>
+ #include <cstring>
+ 
++// MUL_MAT_ID batches up to this many token rows stay on the HVX small-batch path (MTP verify); larger go to HMX
++static int htp_mm_id_hvx_max() {
++    static const int v = getenv("GGML_HEXAGON_ID_HVX_MAX") ? atoi(getenv("GGML_HEXAGON_ID_HVX_MAX")) : 8;
++    return v;
++}
++
+ #ifndef M_LOG2E
+ #    define M_LOG2E 1.44269504088896340736
+ #endif
+@@ -745,7 +751,7 @@ static bool htp_matmul_is_hmx_eligible(
+ 
+     const int m = is_matmul_id ? ne12 : ne11;
+     static const int dense_min = getenv("GGML_HEXAGON_HMX_DENSE_MIN") ? atoi(getenv("GGML_HEXAGON_HMX_DENSE_MIN")) : HTP_MM_HMX_MIN_NROWS + 1;
+-    if (is_matmul_id ? m <= HTP_MM_HMX_MIN_NROWS : m < dense_min) {
++    if (is_matmul_id ? m <= htp_mm_id_hvx_max() : m < dense_min) {
+         return false;
+     }
+ 
+@@ -1274,7 +1280,7 @@ bool htp_kparams_solve_mmnx(
+         const size_t  src0_row_size = src0->nb[1];
+         const size_t  dst_row_size  = (size_t) src0->ne[1] * sizeof(float);
+ 
+-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
++        const uint32_t max_prefetch = (act_nrows > (uint32_t) htp_mm_id_hvx_max()) ? 2 : 16;
+         uint32_t best_n_prefetch = 2;
+         for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
+             struct htp_mm_hvx_vtcm_layout L;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 90fa75ed..83a34cb7 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1755,9 +1755,9 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+     const uint32_t w_esz   = (wt->type   == HTP_TYPE_F16) ? 2 : 4;
+     const uint32_t o_esz   = (dred->type == HTP_TYPE_F16) ? 2 : 4;
+ 
+-    float *        wv   = (float *) scratch;                       // n_slots <= 32 floats
+-    uint8_t *      wraw = scratch + 128;
+-    HVX_Vector *   acc  = (HVX_Vector *) (scratch + 256);          // MMID_REDUCE_COLS floats
++    float *        wv   = (float *) scratch;                       // n_slots <= 64 floats
++    uint8_t *      wraw = scratch + 256;
++    HVX_Vector *   acc  = (HVX_Vector *) (scratch + 512);          // MMID_REDUCE_COLS floats
+     HVX_Vector *   xbuf = acc + MMID_REDUCE_COLS / 32;             // x slice as f32
+     uint8_t *      xraw = (uint8_t *) (xbuf + MMID_REDUCE_COLS / 32);  // raw DDR slice
+     HVX_Vector *   obuf = (HVX_Vector *) (xraw + MMID_REDUCE_COLS * 4);
+@@ -1765,8 +1765,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+     (void) wv; (void) wraw; (void) wt; (void) n_slots;
+     // routing weights were staged by the driver: the output may alias the weights buffer (freed by the allocator
+     // after the fused MUL), so other threads can overwrite it while this one is still running
+-    const HVX_Vector wraw_v = *(const HVX_Vector *) mmctx->red_w;
+-    const HVX_Vector wvec = (w_esz == 2) ? Q6_V_lo_W(hvx_vec_f16_to_f32(wraw_v)) : wraw_v;
++    const uint8_t * red_w = mmctx->red_w;  // n_slots <= 64 weights
+ 
+     for (uint32_t t = 0; t < n_tok; t++) {
+         for (uint32_t cb = c0; cb < c1; cb += MMID_REDUCE_COLS) {
+@@ -1795,7 +1794,9 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+                     }
+                     x = (const uint8_t *) xbuf;
+                 }
+-                const HVX_Vector vw = Q6_V_vsplat_R(Q6_R_vextract_VR(wvec, s * 4));
++                const float wf = (w_esz == 2) ? (float) ((const __fp16 *) red_w)[s] : ((const float *) red_w)[s];
++                union { float f; int32_t i; } wu = { wf };
++                const HVX_Vector vw = Q6_V_vsplat_R(wu.i);
+                 const HVX_Vector * xv = (const HVX_Vector *) x;
+                 for (uint32_t v = 0; v < nvec; v++) {
+                     const HVX_Vector p = hvx_vec_mul_f32_f32(x ? xv[v] : Q6_V_vzero(), vw);
+@@ -1815,7 +1816,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, const struct h
+         }
+     }
+ }
+-#define MMID_REDUCE_SCRATCH (256 + MMID_REDUCE_COLS * 4 * 4)
++#define MMID_REDUCE_SCRATCH (512 + MMID_REDUCE_COLS * 4 * 4)
+ 
+ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+@@ -7437,7 +7438,7 @@ static int hvx_mm_matmul_id(
+     size_t off_red_w = 0;
+     if (kparams->mmid_reduce) {
+         off_red_w     = hex_round_up(L.total_bytes, 128);
+-        L.total_bytes = off_red_w + 128;
++        L.total_bytes = off_red_w + 256;
+     }
+     const size_t vtcm_size = L.total_bytes;
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index 28bdb014..b3c73420 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -19,7 +19,7 @@ extern "C" {
+ #define HTP_MM_HMX_TILE_SIZE          (32 * 32 * sizeof(__fp16)) // 2048 bytes
+ #define HTP_MM_HMX_TILE_N_ELMS        1024
+ #define HTP_MM_HMX_MIN_NROWS          4
+-#define HTP_MM_ID_SMALL_NROWS         32   // MUL_MAT_ID batches up to this many rows use the pipelined small-batch HVX path
++#define HTP_MM_ID_SMALL_NROWS         64   // MUL_MAT_ID batches up to this many rows use the pipelined small-batch HVX path
+ #define HTP_MM_HMX_WEIGHT_B_TILE_SIZE 1024
+ #define HTP_MM_HMX_BIAS_BANK_SIZE     256
+ #define HTP_MM_HMX_W8A8_KGROUP        2048u

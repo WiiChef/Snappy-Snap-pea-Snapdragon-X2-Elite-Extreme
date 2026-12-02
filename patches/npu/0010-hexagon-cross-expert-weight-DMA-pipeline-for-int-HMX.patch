@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 353cf50d2c7b21d180fd0979e83c139d88f5bde7 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 13:17:02 -0500
-Subject: [PATCH 10/22] hexagon: cross-expert weight DMA pipeline for int HMX
+Subject: [PATCH 10/42] hexagon: cross-expert weight DMA pipeline for int HMX
  MUL_MAT_ID; SSM_CONV fewer threads instead of CPU fallback at n_t 2048
 
 Weight chunks of all (expert, weight, chunk) jobs stream through two VTCM buffers via the DMA proxy,
@@ -300,6 +300,3 @@ index 24ce5764..1a5ab416 100644
      test_cases.emplace_back(new test_timestep_embedding());
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
--- 
-2.55.0.windows.5
-

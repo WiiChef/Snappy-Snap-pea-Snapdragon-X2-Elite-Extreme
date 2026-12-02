@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 10ba9eac660182311566a79ec3961fec2732d1f3 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 17:07:20 -0500
-Subject: [PATCH 16/22] hexagon: matmul-nx decode issues the activation DMA
+Subject: [PATCH 16/42] hexagon: matmul-nx decode issues the activation DMA
  asynchronously
 
 The single act row was fetched with a blocking DMA before the worker
@@ -69,6 +69,3 @@ index d41a442f..f0a86a18 100644
          mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
          mmctx->n_quant_tasks = n_quant_tasks;
          if (use_fq) {
--- 
-2.55.0.windows.5
-

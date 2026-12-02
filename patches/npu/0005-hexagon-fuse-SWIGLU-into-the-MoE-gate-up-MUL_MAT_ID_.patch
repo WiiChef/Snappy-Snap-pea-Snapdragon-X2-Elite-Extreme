@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 5a25a0854b7a8f085561f2d247629c1c119e9e00 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 06:55:26 -0500
-Subject: [PATCH 05/22] hexagon: fuse SWIGLU into the MoE gate/up MUL_MAT_ID_NX
+Subject: [PATCH 05/42] hexagon: fuse SWIGLU into the MoE gate/up MUL_MAT_ID_NX
  (decode)
 
 SWIGLU runs on the VTCM-resident gate/up results with the same HVX kernel.
@@ -318,6 +318,3 @@ index 97547ed2..c83934ca 100644
          for (uint32_t p = 0; p < n_weights; ++p) {
              const struct htp_tensor * restrict d = octx->dsts[p];
              if (d) {
--- 
-2.55.0.windows.5
-

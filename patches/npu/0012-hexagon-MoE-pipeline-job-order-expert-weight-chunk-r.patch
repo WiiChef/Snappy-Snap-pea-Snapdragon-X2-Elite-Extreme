@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 38d604a6b487d4556a7239c5a8dfc83d8ad98948 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:39:32 -0500
-Subject: [PATCH 12/22] hexagon: MoE pipeline job order (expert, weight, chunk,
+Subject: [PATCH 12/42] hexagon: MoE pipeline job order (expert, weight, chunk,
  rows): rescale once per weight chunk
 
 Hot experts spanning several row chunks reuse the rescaled int8 weights; only the activation gather
@@ -160,6 +160,3 @@ index 81a60a5c..d41a442f 100644
  #undef MMID_PIPE_DRAIN
  #undef MMID_PIPE_GATHER
  #undef MMID_PIPE_RESCALE
--- 
-2.55.0.windows.5
-

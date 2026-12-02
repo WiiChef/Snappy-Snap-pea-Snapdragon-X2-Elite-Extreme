@@ -1,0 +1,109 @@
+From cc742feb7d6e03c5dab52681595ec55e49649b03 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:51:56 -0500
+Subject: [PATCH 34/42] hexagon: small-batch MUL_MAT_ID streams packed tiles
+ for single-route experts, multi-column unpack for shared experts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 50 ++++++++++++++++++++------
+ 1 file changed, 39 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 598cd99b..6f74cb29 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1874,10 +1874,13 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+             while (push_a < n_as && matrix_row_counts[push_a] == 0) push_a++;
+             uint32_t pop_a = push_a, pop_ct = ct_start;
+ 
++            // experts shared by several routes keep the aligned layout and unpack once for all columns
++            #define MMID_WSTRIDE(a) ((w_packed && matrix_row_counts[a] == 1) ? tile_size : aligned_tile_size)
++            (void) w_dst_stride;
+             for (uint32_t d = 0; d < n_prefetch && push_a < n_as; d++) {
+                 dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_xfer_size,
+                                src0->data + (dma_addr_t) push_a * nb02 + (dma_addr_t) push_ct * tile_row_stride),
+-                               w_dst_stride, tile_size, tile_size, n_k_tiles_w);
++                               MMID_WSTRIDE(push_a), tile_size, tile_size, n_k_tiles_w);
+                 if (++push_ct == ct_end) { push_ct = ct_start; do { push_a++; } while (push_a < n_as && matrix_row_counts[push_a] == 0); }
+             }
+ 
+@@ -1889,20 +1892,36 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+                 valid_rows = MIN(32, MAX(0, valid_rows));
+ 
+                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, pop_ct);
+-                for (int32_t r = 0; r < cne1; ++r) {
+-                    struct mmid_row_mapping rm = MMID_MATRIX_ROW(pop_a, r);
+-                    const uint32_t ir1 = fastmodulo(rm.i1, ne11, &mmctx->mm_div_ne11);
+-                    const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm.i2 * ne11) * act_stride);
+-                    uint8_t * out = vtcm_dst_ptr + (size_t) (rm.i1 + rm.i2 * dst->ne[1]) * slot_size +
+-                                    (size_t) (pop_ct - ct_start) * 32 * dst_elem_size;
+-                    vec_dot(ne10, out, w_tile, act_col, valid_rows, NULL, mmctx->store_row);
++                if (cne1 == 1 || cne1 > 64) {
++                    __typeof__(mmctx->vec_dot_32x1) vd = cne1 == 1 ? vec_dot : mmctx->vec_dot_32x1;
++                    // one route: packed layout when available; > 64 routes: aligned layout
++                    (void) 0;  // (packed layout when > 64 is never chosen: MMID_WSTRIDE aligned)
++                    for (int32_t r = 0; r < cne1; ++r) {
++                        struct mmid_row_mapping rm = MMID_MATRIX_ROW(pop_a, r);
++                        const uint32_t ir1 = fastmodulo(rm.i1, ne11, &mmctx->mm_div_ne11);
++                        const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm.i2 * ne11) * act_stride);
++                        uint8_t * out = vtcm_dst_ptr + (size_t) (rm.i1 + rm.i2 * dst->ne[1]) * slot_size +
++                                        (size_t) (pop_ct - ct_start) * 32 * dst_elem_size;
++                        vd(ne10, out, w_tile, act_col, valid_rows, NULL, mmctx->store_row);
++                    }
++                } else {
++                    uint8_t * outs[64];
++                    const uint8_t * cols[64];
++                    for (int32_t r = 0; r < cne1; ++r) {
++                        struct mmid_row_mapping rm = MMID_MATRIX_ROW(pop_a, r);
++                        const uint32_t ir1 = fastmodulo(rm.i1, ne11, &mmctx->mm_div_ne11);
++                        cols[r] = (const uint8_t *) (act_data + (ir1 + rm.i2 * ne11) * act_stride);
++                        outs[r] = vtcm_dst_ptr + (size_t) (rm.i1 + rm.i2 * dst->ne[1]) * slot_size +
++                                  (size_t) (pop_ct - ct_start) * 32 * dst_elem_size;
++                    }
++                    mm_small_cols(mmctx, ne10, (uint32_t) cne1, outs, cols, w_tile, valid_rows, mmctx->store_row);
+                 }
+                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, pop_ct);
+ 
+                 if (push_a < n_as) {
+                     dma_queue_push(dma_q, dma_make_data((void *) w_tile,
+                                    src0->data + (dma_addr_t) push_a * nb02 + (dma_addr_t) push_ct * tile_row_stride),
+-                                   w_dst_stride, tile_size, tile_size, n_k_tiles_w);
++                                   MMID_WSTRIDE(push_a), tile_size, tile_size, n_k_tiles_w);
+                     if (++push_ct == ct_end) { push_ct = ct_start; do { push_a++; } while (push_a < n_as && matrix_row_counts[push_a] == 0); }
+                 }
+                 if (++pop_ct == ct_end) { pop_ct = ct_start; do { pop_a++; } while (pop_a < n_as && matrix_row_counts[pop_a] == 0); }
+@@ -2413,6 +2432,11 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             dma_queue * dma_q = th->dma_q;
+             const uint32_t tile_size = kparams->tile_size;
+             const uint32_t aligned_tile_size = kparams->aligned_tile_size;
++            // single-route experts (most of them) stream packed tiles like decode
++            bool w_packed = mmctx->vec_dot_32x1_packed != NULL;
++            for (uint32_t p = 0; w_packed && p < n_weights; ++p) {
++                if (octx->src[p]->type != src0->type) w_packed = false;
++            }
+             // work item cursor: expert a, weight p, column tile ct
+             uint32_t pa = 0, pp = 0, pct = 0, qa = 0, qp = 0, qct = 0, qbase = 0;
+             #define MID_SKIP(a, p, ct) do { \
+@@ -2429,7 +2453,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             #define MID_PUSH(buf) do { const struct htp_tensor * sw = octx->src[pp]; \
+                 const uint32_t nk = sw->ne[0] / htp_tensor_get_tile_k(sw->type); \
+                 dma_queue_push(dma_q, dma_make_data((buf), sw->data + (dma_addr_t) pa * sw->nb[2] + (dma_addr_t) pct * nk * tile_size), \
+-                               aligned_tile_size, tile_size, tile_size, nk); \
++                               (w_packed && matrix_row_counts[pa] == 1) ? tile_size : aligned_tile_size, tile_size, tile_size, nk); \
+                 MID_NEXT(pa, pp, pct); } while (0)
+             MID_SKIP(pa, pp, pct);
+             qa = pa; qp = pp; qct = pct;
+@@ -2455,7 +2479,11 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, qct);
+                 uint8_t * outs[64];
+                 for (uint32_t r = 0; r < cne1; ++r) { outs[r] = out + r * route_bytes[qp]; }
+-                mm_small_cols(mmctx, act->ne[0], cne1, outs, cols, w_tile, valid_rows, store_row);
++                if (w_packed && cne1 == 1) {
++                    mmctx->vec_dot_32x1_packed(act->ne[0], outs[0], w_tile, cols[0], valid_rows, NULL, store_row);
++                } else {
++                    mm_small_cols(mmctx, act->ne[0], cne1, outs, cols, w_tile, valid_rows, store_row);
++                }
+                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, qct);
+                 if (pa < n_as) {
+                     MID_PUSH((void *) w_tile);
