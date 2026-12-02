@@ -85,3 +85,6 @@ The GPU (OpenCL, Adreno X2-90) work and the first NPU write-up are kept in [arch
   kernels in [kernels/](kernels/), patches in [patches/live](patches/live) and [patches/experimental](patches/experimental).
 - [archive/GPU-QC-LATEST.md](archive/GPU-QC-LATEST.md): Qualcomm's latest GPU fork, 51.7 tok/s on Q4_0.
 - [archive/NPU-NOV-2026.md](archive/NPU-NOV-2026.md): the first 22 NPU patches (41.8 → 59.3 tok/s, prefill +91%).
+- [archive/NPU-LONGCTX-FLASHNEXT.md](archive/NPU-LONGCTX-FLASHNEXT.md): patches 0023-0028 in detail: decode to 262k
+  context (45.7 / 27.8 / 18.0 tok/s at 32k / 131k / 262k), Qwen3.8-Flash-Next IQ1_M on the NPU (6.9 → 21.3 tok/s),
+  memory-bandwidth measurements ([scripts/membw/](scripts/membw/)).
