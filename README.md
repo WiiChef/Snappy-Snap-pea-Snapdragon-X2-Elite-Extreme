@@ -22,6 +22,8 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 | Setup | Code | Prose | Code @ ~16k ctx | Prose @ ~16k ctx |
 |---|---|---|---|---|
 | *Accuracy-first: Q6_K experts on the GPU, MTP (agent bench)* | *≈47.8* | | | |
+| GPU (Qualcomm fork + our 11 patches), Q4_0, no MTP | 48.9 | 49.1 | | |
+| GPU, Q4_0, MTP-2 (its best) | 65.5 | 57.6 | | |
 | Upstream llama.cpp, NPU, no MTP | 41.8 | 41.8 | | |
 | Patched, no MTP | 59.0 | 59.0 | 51.5 | 51.7 |
 | **Patched, gated MTP-4 (this config)** | **74-76** | **64-65** | **62.9** | **55.1** |
