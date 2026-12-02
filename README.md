@@ -6,6 +6,12 @@ The fastest way we have found to run **Qwen3.6-35B-A3B** (Q4_0) on a **Snapdrago
 **Hexagon v81 NPU** with our patch series on upstream llama.cpp, plus the model's own **MTP head** as a gated, 4-token
 speculative drafter.
 
+> **Quality note.** These numbers are for an all-**Q4_0** model. The repo's original goal was the fastest
+> setup *without* giving up accuracy: experts in **Q6_K**, the rest in Q8_0, on the GPU with MTP, **≈47.8 tok/s**
+> ([archive/GPU-OPENCL.md](archive/GPU-OPENCL.md)). That is still the accuracy-first config. Q4_0 trades some
+> quality for speed (KLD 0.0135 against the CPU backend). Q6_K on the NPU is not tuned yet: upstream's Hexagon
+> backend ran it at 18.2 tok/s, and our patches target Q4_0 only.
+
 This repo is not llama.cpp. It holds the patches, scripts, measurements and the list of things that didn't help.
 
 ## Headline numbers
@@ -15,6 +21,7 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 
 | Setup | Code | Prose | Code @ ~16k ctx | Prose @ ~16k ctx |
 |---|---|---|---|---|
+| *Accuracy-first: Q6_K experts on the GPU, MTP (agent bench)* | *≈47.8* | | | |
 | Upstream llama.cpp, NPU, no MTP | 41.8 | 41.8 | | |
 | Patched, no MTP | 59.0 | 59.0 | 51.5 | 51.7 |
 | **Patched, gated MTP-4 (this config)** | **74-76** | **64-65** | **62.9** | **55.1** |
