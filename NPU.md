@@ -3,7 +3,7 @@
 Patch series for the **Hexagon v81 NPU** backend (`ggml-hexagon`) of upstream llama.cpp, and the MTP speculative
 decoding work on top of it. The model is Qwen3.6-35B-A3B, all weights **Q4_0**.
 
-The patches are in [patches/npu/](patches/npu/), 42 of them, for upstream llama.cpp **918fe468** (2026-11-28).
+The patches are in [patches/npu/](patches/npu/), 43 of them, for upstream llama.cpp **918fe468** (2026-11-28).
 Apply them with `git am`.
 
 ## Results
@@ -60,6 +60,34 @@ Speculative decoding verifies 2-5 tokens per step. Upstream's NPU kernels were t
 | 0039, 0040 | Adaptive draft length (`LLAMA_MTP_ADAPT`, threshold rising with context) for runs without a confidence gate |
 | 0041 | MoE verify batches up to 8 rows stay on the HVX small path. A 5-row verify (MTP-4) is 40 routed slots; it used to switch to HMX w8a8 and the small path and fused reduce were capped at 32 slots. MTP-4: 60.6/58.3 → 67.1/62.8 tok/s |
 | 0042 | Skip adaptive length when `--spec-draft-p-min` gates drafts: the gate alone is faster |
+
+## Q6_K: Tiel-Coder-35B-A3B (patch 0043)
+
+The accuracy-first model: Tiel-Coder-35B-A3B (a Qwen3.6-35B-A3B fine-tune via Ornith-1.5) with routed experts in
+**Q6_K** and everything else in **Q8_0**, 29.8 GB. The same quant class as the GPU's accuracy-first config.
+
+| Tiel Q6_K, short prompts | Code | Prose |
+|---|---|---|
+| GPU, plain (Q6_K experts, old fork, agent prompts) | 31.9 | |
+| GPU, MTP (same) | ≈47.8 | |
+| NPU, plain | 36.6 | 36.5 |
+| NPU, MTP-2 | 45.1 | 39.5 |
+| NPU, MTP-3, gate 0.7, 64k draft vocab, before 0043 | 53.2 | 42.3 |
+| **NPU, MTP-3, gate 0.7, 64k draft vocab, 0043** | **55.3** | **44.4** |
+| NPU, MTP-4, gate 0.7, 64k draft vocab, 0043 | 53.0 | 42.8 |
+
+Patch 0043:
+- **2 GiB weight buffers** (was 1 GiB). The DSP has 64 mapping slots and extended mappings are never evicted; the
+  30 GB model at 1 GiB per buffer left too few for the MTP draft context (`fastrpc_mmap failed`, a 4 MB buffer).
+- **3/4-column Q6_K kernels** for verify batches: each tile's 8 k-groups are unpacked once for all columns.
+  Bit-identical to the 1/2-column kernels; `test-backend-ops` q6_K MUL_MAT 55/55, MUL_MAT_ID 5/5.
+- **Q4_0 draft head** when the output head is Q8_0/F16: the 64k-row draft projection was 0.82 of 1.69 ms per draft
+  step. Only drafts use it; verify keeps the Q8_0 head. Opt out with `LLAMA_MTP_DRAFT_HEAD_Q4=0`.
+
+Where the time goes (1 token): the Q8_0 dense layers (attn_qkv, output head, ssm_out) cost about as much as the Q6_K
+experts, and both run near the DRAM rate. Tiel's acceptance is lower than stock Qwen's (code 162/180 at MTP-3 vs
+178/183 on Qwen at MTP-4): its MTP head came from Ornith, not trained on Tiel's own outputs, so self-distilling it is
+the next lever. Run with `-lm mmap`; the model must sit on internal storage.
 
 ## Where the time goes in gated MTP-4
 

@@ -22,6 +22,7 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 | Setup | Code | Prose | Code @ ~16k ctx | Prose @ ~16k ctx |
 |---|---|---|---|---|
 | *Accuracy-first: Q6_K experts on the GPU, MTP (agent bench)* | *≈47.8* | | | |
+| **Accuracy-first on the NPU: Tiel-Coder Q6_K experts + Q8_0, gated MTP-3** ([NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043)) | **55.3** | **44.4** | | |
 | GPU (Qualcomm fork + our 11 patches), Q4_0, no MTP | 48.9 | 49.1 | | |
 | GPU, Q4_0, MTP-2 (its best) | 65.5 | 57.6 | | |
 | Upstream llama.cpp, NPU, no MTP | 41.8 | 41.8 | | |

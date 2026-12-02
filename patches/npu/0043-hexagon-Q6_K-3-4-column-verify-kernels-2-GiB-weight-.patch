@@ -1,0 +1,153 @@
+From aabd92155b2e04a433ef1ee562c59256cf5a2e9d Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:11:31 -0500
+Subject: [PATCH] hexagon: Q6_K 3/4-column verify kernels, 2 GiB weight buffers
+ (MTP fits with a 30 GB model), Q4_0 MTP draft head for Q8_0 outputs
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp        |  2 +-
+ .../ggml-hexagon/htp/hvx-mm-kernels-tiled.h   | 53 +++++++++++++++++++
+ ggml/src/ggml-hexagon/htp/matmul-ops.c        |  2 +
+ src/llama-model.cpp                           | 19 ++++++-
+ 4 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 1a391dde..4bbc3e76 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -133,7 +133,7 @@ static const char * htp_power_mode_to_str(int mode) {
+ }
+ 
+ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
+-size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
++size_t opt_mbuf_static = 2ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size: 2 GiB keeps a 30 GB model to ~15 of the DSP's 64 mapping slots (1 GiB ran out once an MTP draft context was added); must stay under max_vmem (~3.1 GiB)
+ size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
+ 
+ int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+index 6d9f0df7..4d5014d5 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+@@ -1822,6 +1822,59 @@ static void tiled_vec_dot_q6_k_32x2(const uint32_t n, void * restrict s0, void *
+     store_row(s1, valid_rows, v_sum_float_c1, sz1);
+ }
+ 
++// 3- and 4-column Q6_K (MTP verify batches): unpack the 8 k-groups of each tile once for all columns. Per-column math
++// and accumulation order match tiled_vec_dot_q6_k_32x1/32x2, so results are bit-identical.
++static inline void tiled_vec_dot_q6_k_32xN(const uint32_t n, const int nc, void * restrict const * s, const void * restrict vx,
++                                           const uint8_t * restrict const * y, uint32_t valid_rows, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    HVX_Vector acc[4] = { Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero() };
++    const HVX_Vector i32 = Q6_Vb_vsplat_R(32);
++    const HVX_Vector mask_0f = Q6_Vb_vsplat_R(0x0F);
++    const HVX_Vector mask_03 = Q6_Vb_vsplat_R(0x03);
++
++    const uint32_t n_k_tiles = n / 32;
++    for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
++        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 896);
++        HVX_Vector w[8];
++        #pragma unroll
++        for (int g = 0; g < 8; g++) {
++            w[g] = unpack_q6_k_group(vptr, g, mask_0f, mask_03, i32);
++        }
++        #pragma unroll
++        for (int c = 0; c < 4; c++) {
++            if (c >= nc) break;
++            const HVX_Vector * restrict v_act = (const HVX_Vector *) (y[c] + kt * 1152);
++            HVX_Vector v_lo = Q6_V_vzero();
++            HVX_Vector v_hi = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 4; g++) {
++                v_lo = Q6_Vw_vrmpyacc_VwVbVb(v_lo, w[g],     v_act[g]);
++                v_hi = Q6_Vw_vrmpyacc_VwVbVb(v_hi, w[g + 4], v_act[g + 4]);
++            }
++            acc[c] = hvx_vec_add_f32_f32(acc[c], scale_q6_k_32x1(Q6_W_vcombine_VV(v_hi, v_lo), vptr[6], v_act[8]));
++        }
++    }
++    for (int c = 0; c < nc; c++) {
++        store_row(s[c], valid_rows, acc[c], NULL);
++    }
++}
++
++static void tiled_vec_dot_q6_k_32x3(const uint32_t n, void * restrict s0, void * restrict s1, void * restrict s2, const void * restrict vx,
++                                    const void * restrict vy0, const void * restrict vy1, const void * restrict vy2, uint32_t valid_rows,
++                                    hvx_tiled_store_row_fn_t store_row) {
++    void * s[3] = { s0, s1, s2 };
++    const uint8_t * y[3] = { vy0, vy1, vy2 };
++    tiled_vec_dot_q6_k_32xN(n, 3, s, vx, y, valid_rows, store_row);
++}
++
++static void tiled_vec_dot_q6_k_32x4(const uint32_t n, void * restrict s0, void * restrict s1, void * restrict s2, void * restrict s3,
++                                    const void * restrict vx, const void * restrict vy0, const void * restrict vy1, const void * restrict vy2,
++                                    const void * restrict vy3, uint32_t valid_rows, hvx_tiled_store_row_fn_t store_row) {
++    void * s[4] = { s0, s1, s2, s3 };
++    const uint8_t * y[4] = { vy0, vy1, vy2, vy3 };
++    tiled_vec_dot_q6_k_32xN(n, 4, s, vx, y, valid_rows, store_row);
++}
++
+ static void tiled_vec_dot_q3_k_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+     const uint8_t * restrict tile_ptr = vx;
+     const uint8_t * restrict y_q = vy;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 83a34cb7..90d1f796 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -2703,6 +2703,8 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
+             mmctx->type         = "q6_k_tiled-f32";
+             mmctx->vec_dot_32x1 = tiled_vec_dot_q6_k_32x1;
+             mmctx->vec_dot_32x2 = tiled_vec_dot_q6_k_32x2;
++            mmctx->vec_dot_32x3 = tiled_vec_dot_q6_k_32x3;
++            mmctx->vec_dot_32x4 = tiled_vec_dot_q6_k_32x4;
+             return 0;
+         case HTP_TYPE_Q3_K:
+             mmctx->type         = "q3_k_tiled-f32";
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 796c2ac2..d587b436 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2172,10 +2172,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+         if (ids.size() >= 1024 && ids.size() < (size_t) output->ne[1]) {
+             const int64_t K = (int64_t) ids.size();
++            // a Q8_0/F16 head is requantized to Q4_0 for the draft only (half the bytes per draft step; the target's
++            // verify keeps the full-precision head, so output is unchanged). Opt out with LLAMA_MTP_DRAFT_HEAD_Q4=0.
++            const char * hq = getenv("LLAMA_MTP_DRAFT_HEAD_Q4");
++            const bool to_q4 = (output->type == GGML_TYPE_Q8_0 || output->type == GGML_TYPE_F16 || output->type == GGML_TYPE_BF16) &&
++                               !(hq && atoi(hq) == 0) && output->ne[0] % 32 == 0;
++            const ggml_type dtype = to_q4 ? GGML_TYPE_Q4_0 : output->type;
+             ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+             ggml_context_ptr cw(ggml_init(ip));
+             ggml_context_ptr ci(ggml_init(ip));
+-            output_draft     = ggml_new_tensor_2d(cw.get(), output->type, output->ne[0], K);
++            output_draft     = ggml_new_tensor_2d(cw.get(), dtype, output->ne[0], K);
+             output_draft_ids = ggml_new_tensor_1d(ci.get(), GGML_TYPE_I32, K);
+             ggml_set_name(output_draft, "output_draft.weight");
+             ggml_set_name(output_draft_ids, "output_draft_ids");
+@@ -2188,13 +2194,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 for (int64_t i = 0; i < K; ++i) {
+                     ggml_backend_tensor_get(output, data.data() + (size_t) i * row, (size_t) ids[i] * output->nb[1], row);
+                 }
++                if (to_q4) {
++                    const int64_t n = output->ne[0];
++                    std::vector<float> f((size_t) K * n);
++                    ggml_get_type_traits(output->type)->to_float(data.data(), f.data(), K * n);
++                    std::vector<uint8_t> q((size_t) K * ggml_row_size(GGML_TYPE_Q4_0, n));
++                    ggml_quantize_chunk(GGML_TYPE_Q4_0, f.data(), q.data(), 0, K, n, nullptr);
++                    data.swap(q);
++                }
+                 ggml_backend_tensor_set(output_draft, data.data(), 0, data.size());
+                 ggml_backend_tensor_set(output_draft_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+                 std::vector<ggml_backend_buffer_ptr> vw; vw.emplace_back(std::move(bw));
+                 std::vector<ggml_backend_buffer_ptr> vi; vi.emplace_back(std::move(bi));
+                 pimpl->ctxs_bufs.emplace_back(std::move(cw), std::move(vw));
+                 pimpl->ctxs_bufs.emplace_back(std::move(ci), std::move(vi));
+-                LLAMA_LOG_INFO("%s: MTP draft head: %lld of %lld vocab rows from %s\n", __func__, (long long) K, (long long) output->ne[1], dv);
++                LLAMA_LOG_INFO("%s: MTP draft head: %lld of %lld vocab rows from %s (%s)\n", __func__, (long long) K, (long long) output->ne[1], dv,
++                               ggml_type_name(dtype));
+             } else {
+                 output_draft = output_draft_ids = nullptr;
+             }
+-- 
+2.55.0.windows.5
+
