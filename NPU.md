@@ -3,7 +3,7 @@
 Patch series for the **Hexagon v81 NPU** backend (`ggml-hexagon`) of upstream llama.cpp, and the MTP speculative
 decoding work on top of it. The model is Qwen3.6-35B-A3B, all weights **Q4_0**.
 
-The patches are in [patches/npu/](patches/npu/), 43 of them, for upstream llama.cpp **918fe468** (2026-11-28).
+The patches are in [patches/npu/](patches/npu/), 44 of them, for upstream llama.cpp **918fe468** (2026-11-28).
 Apply them with `git am`.
 
 ## Results
@@ -88,6 +88,22 @@ Where the time goes (1 token): the Q8_0 dense layers (attn_qkv, output head, ssm
 experts, and both run near the DRAM rate. Tiel's acceptance is lower than stock Qwen's (code 162/180 at MTP-3 vs
 178/183 on Qwen at MTP-4): its MTP head came from Ornith, not trained on Tiel's own outputs, so self-distilling it is
 the next lever. Run with `-lm mmap`; the model must sit on internal storage.
+
+### Long context (patch 0044)
+
+Tiel Q6_K, gated MTP-3, decode on code filler ([ctx-sweep.ps1](scripts/npu/ctx-sweep.ps1)), F16 KV cache:
+
+| Context | 4k | 16k | 32k | 64k | 131k | 196k | 262k |
+|---|---|---|---|---|---|---|---|
+| Decode tok/s | 65.3 | 54.9 | **39.2** (36.1 before 0044) | 27.7 | 21.6 | 20.8 | 15.7 |
+| Prefill tok/s | 820 | 708 | 602 | 477 | 337 | 250 | 195 |
+
+- **Verify rows make attention compute-bound.** Attention over a 32k cache, 10 layers: 5.1 / 6.3 / 11.5 ms for a
+  1 / 2 / 4-row batch. One and two rows run near the DRAM rate; four rows do not. So past
+  `LLAMA_MTP_LONG_CTX` (default 24576 tokens) patch 0044 drafts at most 2 tokens. By 131k, plain decode and every
+  draft length land at about 21.5 tok/s.
+- **Q8_0 KV cache is slower:** 27.4 / 12.3 / 7.7 tok/s at 32k / 131k / 262k vs 36.1 / 21.6 / 15.7 with F16.
+- **Merging both KV heads for 4-row verify** (`GGML_HEXAGON_FA_MERGE_ROWS=128`): 11.6 vs 11.3 ms, no gain.
 
 ## Where the time goes in gated MTP-4
 
