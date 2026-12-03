@@ -8,9 +8,10 @@ speculative drafter.
 
 > **Quality note.** These numbers are for an all-**Q4_0** model. The repo's original goal was the fastest
 > setup *without* giving up accuracy: experts in **Q6_K**, the rest in Q8_0, on the GPU with MTP, **≈47.8 tok/s**
-> ([archive/GPU-OPENCL.md](archive/GPU-OPENCL.md)). That is still the accuracy-first config. Q4_0 trades some
-> quality for speed (KLD 0.0135 against the CPU backend). Q6_K on the NPU is not tuned yet: upstream's Hexagon
-> backend ran it at 18.2 tok/s, and our patches target Q4_0 only.
+> ([archive/GPU-OPENCL.md](archive/GPU-OPENCL.md)). Q4_0 trades some quality for speed (KLD 0.0135 against the
+> CPU backend). The same Q6_K class now runs faster on the NPU: **Tiel-Coder-35B-A3B** with Q6_K experts and Q8_0
+> elsewhere, gated MTP-3, **55.3 / 44.4 tok/s** (patch 0043), and to 262k context (patch 0044). See
+> [NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043).
 
 This repo is not llama.cpp. It holds the patches, scripts, measurements and the list of things that didn't help.
 
@@ -56,6 +57,9 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
    llama-server -m Qwen3.6-35B-A3B-Q4_0.gguf -ngl 99 -t 8 -fa on -lm mmap -c 32768 -np 1 `
      --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0.7 --backend-sampling
    ```
+
+   For the accuracy-first Tiel-Coder Q6_K model: `start-npu-mtp.ps1 -Model Tiel-Coder-35B-A3B-MTP-q6kexp.gguf -NMax 3`.
+   Past 24k tokens of context, drafts are capped at 2 (`LLAMA_MTP_LONG_CTX`, 0 turns it off); measured on Tiel only.
 
 ### What each setting does
 
