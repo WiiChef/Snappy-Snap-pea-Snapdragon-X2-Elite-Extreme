@@ -141,6 +141,8 @@ Tiel Q6_K, gated MTP-3, decode on code filler ([ctx-sweep.ps1](scripts/npu/ctx-s
 | MTP-5 / MTP-6 with gates 0.75-0.9 | No better than MTP-4 at 0.7 |
 | Raising the GDN replay cap 8 → 10 tokens | No change |
 | Keeping MoE verify on HVX above 4 rows without raising the 32-slot cap | Slower (falls to the generic loop) |
+| NPU + CPU expert split (Tiel Q6_K): 2 of the 8 routed experts per layer on 12 host threads, NEON kernel reading the NPU's own tiled Q6_K weights, shared-memory handoff | Plain decode +3-4% (37.9 vs 36.2-36.8 tok/s), but gated MTP-3 is slower (49.0 / 40.7 vs 53.3 / 42.5): verify batches stay on the NPU and the spinning host threads cost more than the 1-row steps gain. The CPU share has ~100 µs of fixed cost per layer, and its int8 activations change the greedy text after a few dozen tokens. Kept off. |
+| Batching the expert-path DMA (paired 2-tile reads; one output DMA per gate/up op) | Paired reads slower; batched output 36.9 vs 36.6 tok/s (noise). The 120 vs 148 GB/s gap is fixed per-op cost (~15-20 µs), not DMA shape |
 
 ## Ideas not done
 
