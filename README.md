@@ -108,6 +108,16 @@ Tiel-Coder Q6_K, one 1024-token code generation, read from the SoC's energy mete
   the NPU), the next lever for efficiency.
 - "Laptop W" is the system meter, including the display; treat it as rough.
 
+Sustained, 4096 tokens after a 2-minute cool-down (hottest live thermal zone; `tz37` reads a constant 89.1 °C and
+is skipped):
+
+| Setup | tok/s | SoC W | tok per joule | Start | Peak | End |
+|---|---|---|---|---|---|---|
+| **NPU, gated MTP-3** | 54.8 | 13.4 | **4.08** | 33.4 °C | 66.7 °C | **50.4 °C** |
+| GPU, MTP | 45.6 | 26.3 | 1.73 | 32.8 °C | 68.9 °C | 57.4 °C |
+
+The peaks are short spikes and close; at the end of the run the GPU sits 7 °C hotter at twice the SoC power.
+
 ## Older work
 
 The GPU (OpenCL, Adreno X2-90) work and the first NPU write-up are kept in [archive/](archive/):
