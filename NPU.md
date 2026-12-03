@@ -143,6 +143,8 @@ Tiel Q6_K, gated MTP-3, decode on code filler ([ctx-sweep.ps1](scripts/npu/ctx-s
 | Keeping MoE verify on HVX above 4 rows without raising the 32-slot cap | Slower (falls to the generic loop) |
 | NPU + CPU expert split (Tiel Q6_K): 2 of the 8 routed experts per layer on 12 host threads, NEON kernel reading the NPU's own tiled Q6_K weights, shared-memory handoff | Plain decode +3-4% (37.9 vs 36.2-36.8 tok/s), but gated MTP-3 is slower (49.0 / 40.7 vs 53.3 / 42.5): verify batches stay on the NPU and the spinning host threads cost more than the 1-row steps gain. The CPU share has ~100 µs of fixed cost per layer, and its int8 activations change the greedy text after a few dozen tokens. Kept off. |
 | Batching the expert-path DMA (paired 2-tile reads; one output DMA per gate/up op) | Paired reads slower; batched output 36.9 vs 36.6 tok/s (noise). The 120 vs 148 GB/s gap is fixed per-op cost (~15-20 µs), not DMA shape |
+| Tiel gated MTP-3, gate 0.6 / 0.8, MTP-4 at 0.8 (code / prose / file-rewrite prompt) | 0.6: 54.1 / 40.2 / 55.1; 0.8: 50.3 / 39.7 / 55.5; MTP-4 0.8: 46.5 / 38.6 / 47.7, vs 0.7: 52.0-52.3 / 41.8-42.2 / 55.3-55.8. Gate 0.6 helps code only, so 0.7 stays |
+| MTP plus n-gram drafting (`--spec-type draft-mtp,ngram-mod`) | Code 47.6 vs 52.3 (n-gram drafts 51 more tokens, most rejected), prose 41.8 vs 42.2, file rewrite 54.9 vs 55.3. Same text as MTP alone |
 
 ## Ideas not done
 
