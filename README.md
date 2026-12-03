@@ -91,6 +91,23 @@ series, profiles and the list of what didn't help.
 | Decode, no MTP | 59.0-59.3 tok/s | 51.7 tok/s |
 | Prefill pp2048 | 1867 tok/s (ub 2048) | 808 tok/s (pp512) |
 
+### Power
+
+Tiel-Coder Q6_K, one 1024-token code generation, read from the SoC's energy meters
+([scripts/npu/power-bench.ps1](scripts/npu/power-bench.ps1)), on AC, Balanced plan:
+
+| Setup | tok/s | SoC W | Engine W | CPU W | Memory W | Laptop W | tok per joule (SoC) |
+|---|---|---|---|---|---|---|---|
+| **NPU, gated MTP-3** | 55.2 | **12.0** | NPU 2.8 | 6.2 | 1.8 | 29.3 | **4.59** |
+| NPU, plain | 39.0 | 14.4 | NPU 3.4 | 6.5 | 2.7 | 30.1 | 2.71 |
+| GPU, MTP ([original GPU config](archive/GPU-OPENCL.md)) | 43.3 | 24.7 | GPU 15.6 | 3.4 | 3.1 | 48.0 | 1.75 |
+| GPU, plain | 30.8 | 26.8 | GPU 15.2 | 5.2 | 3.6 | 48.5 | 1.15 |
+
+- The NPU with MTP gives **2.6× the tokens per joule** of the GPU with MTP, at half the SoC power.
+- The NPU itself draws under 3 W. About half the SoC power on the NPU runs is the CPU (host threads waiting on
+  the NPU), the next lever for efficiency.
+- "Laptop W" is the system meter, including the display; treat it as rough.
+
 ## Older work
 
 The GPU (OpenCL, Adreno X2-90) work and the first NPU write-up are kept in [archive/](archive/):
