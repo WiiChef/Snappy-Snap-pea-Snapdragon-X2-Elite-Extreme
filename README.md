@@ -116,6 +116,9 @@ is skipped):
 | **NPU, gated MTP-3** | 54.8 | 13.4 | **4.08** | 33.4 °C | 66.7 °C | **50.4 °C** |
 | GPU, MTP | 45.6 | 26.3 | 1.73 | 32.8 °C | 68.9 °C | 57.4 °C |
 
+Power-saver option: `GGML_HEXAGON_OPPOLL=5` (5 ms host spin before blocking, default 50) gives 47.3 tok/s at
+8.2 W SoC, +9% tokens per joule for -10% speed. Blocking (`=0`) or `-t 2` save the same ~2 W but lose more speed.
+
 The peaks are short spikes and close; at the end of the run the GPU sits 7 °C hotter at twice the SoC power.
 
 ## Older work
