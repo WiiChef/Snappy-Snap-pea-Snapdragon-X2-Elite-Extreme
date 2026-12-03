@@ -89,6 +89,12 @@ experts, and both run near the DRAM rate. Tiel's acceptance is lower than stock 
 178/183 on Qwen at MTP-4): its MTP head came from Ornith, not trained on Tiel's own outputs, so self-distilling it is
 the next lever. Run with `-lm mmap`; the model must sit on internal storage.
 
+Verify cost by rows (Tiel, profiled, ms per target graph, 1 → 4 rows): routed gate/up experts 4.9 → 13.5,
+down experts 2.6 → 7.1, attn_qkv (Q8_0) 5.5 → 7.6, output head (Q8_0) 3.6 → 4.5, GDN 2.5 → 4.2; total 28.5 → 50.7.
+At 1 row the experts read at about 112 GB/s and at 4 rows about 120 GB/s (more distinct experts): both are DRAM-bound,
+so the Q6_K kernels are no longer the limit. The remaining lever is bytes: the Q8_0 dense layers (attn_qkv, output,
+ssm_out: 11 of 28.5 ms) in Q6_K would read about 23% less.
+
 ### Long context (patch 0044)
 
 Tiel Q6_K, gated MTP-3, decode on code filler ([ctx-sweep.ps1](scripts/npu/ctx-sweep.ps1)), F16 KV cache:
