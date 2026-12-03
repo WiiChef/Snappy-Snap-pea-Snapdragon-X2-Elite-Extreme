@@ -1,0 +1,60 @@
+From f2c463180fc0ce5349ea84bd778486cada5c7297 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:46:40 -0500
+Subject: [PATCH] spec: cap MTP drafts at 2 past 24k context; hexagon: FA merge
+ row cap knob
+
+Attention over the KV cache is DRAM-bound up to a 2-row verify but compute-bound at
+4 rows (32k ctx, 10 layers: 5.1 / 6.3 / 11.5 ms for 1 / 2 / 4 rows), so past
+LLAMA_MTP_LONG_CTX (default 24576) draft at most 2 tokens. GGML_HEXAGON_FA_MERGE_ROWS
+raises the merged-KV row cap (measured no faster for 4-row verify).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp                | 7 +++++++
+ ggml/src/ggml-hexagon/htp-kparams.cpp | 4 +++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 7e5b1afc..9a8c090e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2421,7 +2421,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<uint32_t>             adapt_step;
+     float                             adapt_t = [] { const char * e = getenv("LLAMA_MTP_ADAPT"); return e ? (float) atof(e) : 0.4f; }(); // default on; LLAMA_MTP_ADAPT=0 disables
+ 
++    // Long-context draft cap (LLAMA_MTP_LONG_CTX=<tokens>, 0 = off): past this depth draft at most 2 tokens. Attention
++    // over the KV cache is DRAM-bound up to a 3-row verify but compute-bound at 4+ rows (NPU, 32k ctx: 5.1 / 6.3 /
++    // 11.5 ms for 1 / 2 / 4 rows), so MTP-3 loses to MTP-2 there (36.1 vs 42.9 tok/s at 32k).
++    int32_t long_ctx = [] { const char * e = getenv("LLAMA_MTP_LONG_CTX"); return e ? atoi(e) : 24576; }();
++
+     bool adapt_continue(llama_seq_id seq_id, int n_have) {
++        if (long_ctx > 0 && n_have >= 2 &&
++            llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id) >= long_ctx) return false;
+         if (adapt_t <= 0.0f || params.p_min > 0.0f) return true; // the confidence gate (--spec-draft-p-min) does the job better
+         if (adapt_p.size() < n_seq) {
+             adapt_p.resize(n_seq); adapt_len.resize(n_seq, 0); adapt_step.resize(n_seq, 0);
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 8fcbd7a7..418fa67d 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -442,13 +442,15 @@ static bool htp_kparams_solve_flash_attn(
+         // read them as one head of n_kv * D so every K/V row is one contiguous DMA run instead of n_kv strided ones.
+         // Q is staged block-diagonally (zeros outside each head's columns); the extra HMX work is free at decode sizes.
+         static const bool opt_fa_merge = [] { const char * e = getenv("GGML_HEXAGON_FA_MERGE"); return !e || atoi(e) != 0; }();
++        // merging larger (verify) batches measured no faster at 32k context; GGML_HEXAGON_FA_MERGE_ROWS raises the cap
++        static const uint32_t opt_fa_merge_rows = [] { const char * e = getenv("GGML_HEXAGON_FA_MERGE_ROWS"); return e ? (uint32_t) atoi(e) : (uint32_t) HMX_FP16_TILE_N_ROWS; }();
+         const bool merge_kv = opt_fa_merge && !use_w8a8 && k->type == v->type && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) &&
+                               mdev_count == 1 &&
+                               n_kv_heads >= 2 && n_kv_heads <= 4 && G * n_kv_heads == neq2 && DK == DV && DK % 64 == 0 &&
+                               k->ne[2] == v->ne[2] && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[3] == 1 &&
+                               k->nb[2] == ggml_row_size(k->type, DK) && k->nb[1] == n_kv_heads * k->nb[2] &&
+                               v->nb[2] == ggml_row_size(v->type, DV) && v->nb[1] == n_kv_heads * v->nb[2] &&
+-                              (!has_mask || mask_broadcast) && neq1 * neq2 <= HMX_FP16_TILE_N_ROWS;
++                              (!has_mask || mask_broadcast) && neq1 * neq2 <= opt_fa_merge_rows;
+ 
+         struct hmx_fa_layout_params lp = {};
+         bool chunk_ok = false;
+-- 
+2.55.0.windows.5
+
