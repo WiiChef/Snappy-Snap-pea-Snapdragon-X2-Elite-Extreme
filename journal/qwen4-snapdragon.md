@@ -245,3 +245,25 @@ The qwen3.6 reference (`Tiel-Coder-35B-A3B-MTP-q6kexp.gguf`, 27.8 GB) uses Q6_K 
 - qwen4 adds 4 BF16 HC projections per layer, about 680 MB per token.
 - That makes about 3.2 GB read per token for qwen4 against about 2.5 GB for qwen3.6 (estimated): 48 / 1.27 = about 38 tok/s, which matches the measured 40.
 - **Lever:** cut the HC bytes without Q8 activations, for example a faster Q8_0 weight / F16 activation kernel.
+
+### 2026-12-04 (evening): fused Q8_0 HC kernel, split layout
+
+Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new split-fused / tiled w8a8):
+
+| shape | BF16 | old flat Q8 | split fused | tiled W8A8 |
+|---|---|---|---|---|
+| hc_down m=260 k=8192 N=1 | 32 | 60 | **28.8** | 19 |
+| hc_down N=2 | 35 | 72 | 41 | 30 |
+| hc_up m=8192 k=256 N=1 | 29 | 120 | 62 | 16 |
+| hc_up N=2 | 30 | 550 | 79 | 21 |
+
+- **Split layout.** At load, rows become k int8 quants followed by k/32 fp16 scales: same size, a byte permutation. The scales broadcast with one vdelta each; controls come from `C:\NInfer\src\vdelta_solve.py`.
+- **Scalar scale loads were the big trap.** Reading the scales as scalars from VTCM made the kernel about 500 us. Vector loads plus vdelta fixed it.
+- **Still compute-bound.** hc_up (k=256) loses to BF16: 8192 short rows, each with a reduction.
+- **Build gotcha.** Run `C:\NInfer\q4-build.ps1`, which wraps `build-npu-wt.cmd`. It signs libggml-htp.cat and copies the .so files to bin. Without it the old libraries run, and new unsigned ones fail with 0x80000406.
+- **Upstream (fetched 12-04, 157 commits newer than our 11-28 base):**
+  - c2d2fc6a: online FWHT-32 rotation for HMX W8A8, quant-scale tensors, rms_norm+matmul fusion, and a matmul-ops.c split into 3 files (13.5k lines).
+  - bd9a15f6: W8A8 rescale and GLU epilogue.
+  - 74e7f446: official qwen4 model.
+  - 7dca4a8d: simpler qwen4exp PLE conv.
+  - The FWHT rotation could make the fast tiled W8A8 path accurate for HC weights.
