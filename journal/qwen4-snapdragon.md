@@ -236,3 +236,12 @@ At about 1.9 tokens per step, stock Q6_K tops out near 43 tok/s. Matching qwen3.
   - A new flat Q8_0 kernel with F16 activations (opt-in, `GGML_HEXAGON_HC_Q8_FLAT=1`) reaches KLD 0.057, but it is slower than BF16. Unpacking the 34-byte blocks and DMAing pairs of K=256 rows costs more than the bytes saved.
 - **Q5_K experts:** KLD 0.094 at 40.0 / 37.1. Not worth it.
 - **Op batch size** (256 / 512 / 4096) makes no difference.
+
+### Correction (2026-12-04): qwen3.6 is Q6 too
+
+The qwen3.6 reference (`Tiel-Coder-35B-A3B-MTP-q6kexp.gguf`, 27.8 GB) uses Q6_K experts, so the gap to qwen4 is not bit width.
+
+- **The real gap is the hyper-connection weights.** Both models use 8 of 256 experts per token, with a 2048 hidden size and 40 layers, so expert and attention reads are about the same.
+- qwen4 adds 4 BF16 HC projections per layer, about 680 MB per token.
+- That makes about 3.2 GB read per token for qwen4 against about 2.5 GB for qwen3.6 (estimated): 48 / 1.27 = about 38 tok/s, which matches the measured 40.
+- **Lever:** cut the HC bytes without Q8 activations, for example a faster Q8_0 weight / F16 activation kernel.
