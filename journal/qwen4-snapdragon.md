@@ -126,3 +126,102 @@ token" seen early on, not the model.
    multi-row quant kernels) after a KLD check.
 2. QSA: below 2048 tokens the indexer selects everything; skip it there (exact).
 3. `ple_conv1d` BF16 conv and the n-gram gather still bounce to the CPU once per token (3 extra NPU batches).
+
+### Pushing toward Qwen3.6 speed: a lean Q4_0 build
+
+Goal set by the user: get Qwen4 close to Qwen3.6-35B-A3B on this machine (Q4_0: ~59 tok/s plain, 74 / 64 with MTP-4).
+
+`Q4_0-hcq8.gguf` (41.7 GB), requantized from Q6_K: `--pure` Q4_0, with the n-gram table and the hyper-connection
+weights at Q8_0 (`--tensor-type per_layer_token_embd=q8_0 --tensor-type "hc_=q8_0"`) and `ple_conv1d` at F32 (so its
+conv runs on the NPU too). Routers stay F32. Only the n-gram `GET_ROWS` is left on the CPU: 2 graph splits per token.
+
+| tok/s, code / prose (256 tokens, greedy) | Q4_0-hcq8 |
+|---|---|
+| Plain (llama-bench tg64 39.7) | 39.6 / 39.5 |
+| MTP-3, Q8_0 sidecar | 36.2 / 32.6 |
+| MTP-3, sidecar requantized to Q4_0 (`--pure`) | **43.5-44.1 / 40.9-41.4** |
+| MTP-4, Q4_0 sidecar | 42.5 / 40.7 |
+
+One-token NPU profile: 22.3 ms of ops per token (wall ~25 ms). Experts gate+up 3.9, `attn_qkv_gate` 3.2, experts
+down 2.1, output head 1.9, `ssm_out` 1.2, the four HC matmuls 3.9 in total, router (F32) 0.5.
+
+Where the bytes go per token: the dense weights (read every token) are ~1.5 GB, the 8 routed experts only ~0.57 GB.
+Unlike the file size, which the experts dominate, decode speed is set by the dense layers.
+
+**Why MTP gains so little here.** With 85% acceptance a step yields ~2.1 tokens but takes ~47 ms against 25 ms for
+one plain token. By row count (MTP profile), a Q4_0 matmul costs +35% per extra row: `attn_qkv_gate` 100 / 134 / 173
+/ 205 us for 1 / 2 / 3 / 4 rows, the output head 1.9 / 2.5 / 3.3 ms; Q8_0 HC the same. One row is bandwidth-bound
+(~140 GB/s); 2-4 rows are compute-bound in the HVX kernel, whose 4-column variant already unpacks each weight tile
+once: per 32x32 tile and column it needs 8 `vrmpy` plus ~5 ops of scaling, the HVX int8 floor.
+
+**Host overhead.** `LLAMA_STEP_TIMING` + per-input timing: `set_inputs` cost 0.75-1.9 ms per step, nearly all in the
+n-gram input, all of it `PrefetchVirtualMemory` on the n-gram rows. Moving the prefetch to a worker thread
+removed it from the step, but end-to-end speed did not change (A/B, alternating runs: 43.5/40.9 and 44.1/41.4 async,
+43.6/40.9 and 43.8/41.2 sync). Skipping the prefetch entirely made a short run slower. Kept async, not a lever.
+
+**Quality check (bad news).** New eval: 18 KB of mixed prose and C++ (4608 tokens, 9 chunks of 512), Q6_K as the
+base logits:
+
+| vs Q6_K | KLD mean | 99% KLD | same top | PPL ratio |
+|---|---|---|---|---|
+| Q4_K_M (repo) | 0.177 | 2.21 | 89.8% | 1.033 |
+| Q4_0-hcq8 (pure Q4_0, no imatrix) | **0.306** | 3.45 | 84.3% | 1.073 |
+
+The fast build loses clearly more than Q4_K_M. Next: an importance matrix (computed on Q6_K, NPU) for the Q4_0
+requant, and keeping the small sensitive tensors at Q8_0, both of which cost no decode speed.
+
+### Correction: the NPU itself was the biggest "quant error" (a prefill bug, not chat)
+
+The KLD numbers above used NPU logits on both sides. Q6_K on the CPU against Q6_K on the NPU gave **KLD 0.31, and
+CPU perplexity 5.6% lower** (2.556 vs 2.712), larger than any quant step. New reference: Q6_K logits computed on the
+CPU (`--device none`), all NPU runs measured against it.
+
+Bisect (3 chunks, KLD vs CPU; baseline 0.332):
+
+| Change | KLD |
+|---|---|
+| `GGML_HEXAGON_OPLOWER=0` (no F16 lowering), `OPFUSION=0`, `OPQUEUE=1` | 0.33, 0.32, 0.33 |
+| Any of GDN / FA+indexer / SSM_CONV / norms moved to the CPU (graph splits) | 0.085-0.09 |
+| `GGML_HEXAGON_OPBATCH=1` (one op per DSP batch) | 0.090 |
+| Per-op full dcache clean+invalidate, DMA drain, HMX queue drain, HMX suspend/wake, VTCM zero or 0x7f fill (new debug bits in `GGML_HEXAGON_DBG_FLAGS`) | 0.332 (bit-identical) |
+| `GGML_HEXAGON_MM_SELECT=1` (no HMX matmuls at all) | **0.053** |
+| `GGML_HEXAGON_HMX_DENSE_MIN=100000` (dense matmuls off HMX) | 0.331 |
+| `GGML_HEXAGON_ID_HVX_MAX=100000` (MUL_MAT_ID off HMX) | **0.072** |
+| `GGML_HEXAGON_HMX_MOE_REDUCE=0` | 0.332 |
+| one chunk (one sequence per batch) | 0.066 |
+| `-b 512` (one sequence per batch, 3 chunks) | **0.080** |
+
+So: **prefill batches that pack several sequences, run through the HMX `MUL_MAT_ID` (expert) path, come out wrong.**
+The error is deterministic and depends on how ops are grouped into DSP batches, yet a per-op dump of every op
+descriptor the host sends (`GGML_HEXAGON_DESC_DUMP`) is byte-identical between a bad and a good grouping, and no
+per-op DSP-side reset changes a bit. Not found yet. Codex (gpt-6.2-sol, read-only) audited the path; its leads (DMA
+publish asm without a memory clobber, leftover worker DMA completions, a 32-bit mapping-reuse mask over 64 slots) were
+checked: no leftover completions were detected, and the clobber and the 64-bit mask (both real issues, now fixed) did
+not change the result.
+
+What it means in practice: `llama-perplexity` (4 sequences per batch) and multi-slot servers hit it; llama-server with
+one slot (`-np 1`, our setup) and MTP verify never put two sequences in a batch, and decode runs on HVX
+(`-ub 1` run: KLD 0.077). Chat is not affected. All quant comparisons from here on use the CPU base and `-b 512`.
+
+The residual ~0.07 KLD of NPU Q6_K against CPU Q6_K is the NPU numerics (Q8 activations, F16 paths); with HMX off
+entirely it drops to 0.053, so HMX fp16 costs a little too.
+
+## Stock Q6_K: MTP with one draft token (2026-12-04)
+
+Q6_K weights are unchanged, and the KLD against the CPU stays at 0.0510.
+
+- **No CPU round trips in decode.** The `unsup SSM_CONV/CONT/CPY bf16` lines appear only during load-time probes. Decode already runs the GatedDeltaNet conv fused on the NPU.
+- **Kernels are at the bandwidth wall at N=1.** Q6_K and BF16 matmuls run at 112-136 GB/s, against a ceiling of about 145.
+- **Verify cost is the lever.** At N=4 (MTP-3) the dense ops cost about 1.9x their N=1 time, and the MoE about 2.6x. At N=2 the dense ops cost only about 1.1x, so `--spec-draft-n-max 1` wins.
+- **Flat-kernel ring prefetch.** The flat HVX matmul (BF16 K=8192 hyper-connection `down_inject`) fetched weight rows only after computing the previous pair. At N=2 it cost 1.7x N=1. It now ring-prefetches the rows and stages outputs for a single DMA: 59.6 -> 38.5 us.
+- **Deferred conv-history store.** The rs_replay store ran before SSM_CONV. That freed `cols` early, and allocator reuse blocked the CONT(transpose)->SSM_CONV fusion in 24 of 30 layers. The store now runs after SSM_CONV+SILU, cutting the conv path from 66 to 14 us per layer.
+- **What is left in the N=2 verify.** It takes about 41 ms of NPU time against 31 ms at N=1. Half of the extra is the MoE expert union (about 13-14 distinct experts per 2 tokens), which is pure bandwidth.
+
+| Build (KLD vs CPU Q6_K) | MTP-1, Q4_0 head, p-min 0.3 (tok/s, code / prose) |
+|---|---|
+| Q6_K (0.051), no MTP | 28.2 / 28.5 |
+| Q6_K (0.051) | **38.5 / 36.5** |
+| C6-x6-iq4 (0.162) | 45.5 / 42.1 |
+| IQ4_NL-imx (0.210) | 49.5 / 45.2 |
+
+At about 1.9 tokens per step, stock Q6_K tops out near 43 tok/s. Matching qwen3.6 (about 48 tok/s) needs fewer weight bytes, and so a lower-accuracy mix.
