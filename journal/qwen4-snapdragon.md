@@ -225,3 +225,14 @@ Q6_K weights are unchanged, and the KLD against the CPU stays at 0.0510.
 | IQ4_NL-imx (0.210) | 49.5 / 45.2 |
 
 At about 1.9 tokens per step, stock Q6_K tops out near 43 tok/s. Matching qwen3.6 (about 48 tok/s) needs fewer weight bytes, and so a lower-accuracy mix.
+
+### Later on 2026-12-04: merged MTP draft pass, p-min, and Q8_0 HC attempts
+
+- **Merged draft pass.** The MTP catch-up decode now runs in the same draft-model pass as the draft token (device rows, one head): 36.8/34.5 -> 38.7/35.4 tok/s back to back, with the same acceptance. `LLAMA_MTP_NO_MERGE=1` restores the separate passes.
+- **p-min sweep** with 1 draft token: 0.1 -> **40.4 / 36.9**, 0.3 -> 38.7 / 35.4, 0.5 -> 38.1 / 35.7, 0.7 -> 37.0 / 34.3. This is stock Q6_K weights, KLD 0.051.
+- **HC weights at Q8_0.**
+  - On the tiled w8a8 path, KLD is 0.086 and speed 43.2 / 39.2.
+  - Rounding only the weights through Q8_0 and back to F16 gives KLD 0.055, so the loss comes from the Q8 activations.
+  - A new flat Q8_0 kernel with F16 activations (opt-in, `GGML_HEXAGON_HC_Q8_FLAT=1`) reaches KLD 0.057, but it is slower than BF16. Unpacking the 34-byte blocks and DMAing pairs of K=256 rows costs more than the bytes saved.
+- **Q5_K experts:** KLD 0.094 at 40.0 / 37.1. Not worth it.
+- **Op batch size** (256 / 512 / 4096) makes no difference.
