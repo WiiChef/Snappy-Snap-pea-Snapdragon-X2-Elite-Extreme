@@ -37,6 +37,26 @@ llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 --reasoning
   [scripts/npu/draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance.
 - Needs llama.cpp with qwen4exp support and our Hexagon patches.
 
+## Where the remaining KLD comes from
+
+KLD of the NPU against the same file on the CPU (the CPU against its own baseline gives 0.000):
+
+| Path | KLD |
+|---|---|
+| Prompt processing (HMX, int8 activations), default | 0.051 |
+| Prompt processing, `GGML_HEXAGON_MM_SELECT=2` (FP16 activations) | **0.031** |
+| Decode (HVX, one token at a time) | 0.053 |
+| Decode, router on the CPU | 0.034 |
+
+- **Prompt processing:** int8 activations are ~40% of the error. `GGML_HEXAGON_MM_SELECT=2` removes it at 37% less
+  prefill speed; decode speed is unchanged. Use it when prompt accuracy matters more than time to first token.
+- **Decode:** int8 activations are not the cause (a ~15-bit activation kernel changed nothing). About 0.02 comes
+  from the MoE router choosing 8 of 256 experts: near-ties flip whenever the sum is computed in a different order,
+  even with an exact F32 kernel. A CPU router is bit-identical to the CPU reference, which is why it scores better;
+  that is a match to one arithmetic order, not extra precision.
+- Moving other op groups (norms, HC mixers, attention, GDN, routing softmax/top-k, elementwise) to the CPU does not
+  lower it: the rest is spread across the NPU's F16 arithmetic.
+
 ## Why it stops near 40 tok/s
 
 Decode reads about **3.2 GB of weights per token**, and the NPU already reads at **120-140 GB/s**, close to the
