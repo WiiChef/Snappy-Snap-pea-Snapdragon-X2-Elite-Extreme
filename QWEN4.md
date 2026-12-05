@@ -28,7 +28,7 @@ settings, and each row is two rounds.
 
 ```powershell
 $env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
-llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 `
+llama-server -m Q6_K.gguf --mmproj mmproj-BF16.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 `
   --spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0 --backend-sampling
 ```
 
@@ -51,6 +51,22 @@ alternating rounds:
 
 Reasoning text is harder for the MTP head to predict, which costs 2-3% on code and about 8% on prose. The 64k draft
 vocab is not the cause: the full head accepts the same share and is slower.
+
+## Vision
+
+The model takes images through the repo's `mmproj` file (`mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf`, 903 MB,
+projector `qwen3vl_merger`). The vision encoder runs on the NPU. A 640x400 test image (240 image tokens) was described
+correctly: shapes, colors and the text in it.
+
+| | Time |
+|---|---|
+| Image encode (NPU) | 1.25 s |
+| Whole request (275-token prompt incl. image + answer) | 7.7-8.1 s |
+| Encoder on the CPU (`--no-mmproj-offload`) | about 2x slower |
+
+- Don't start the server with `--no-warmup` when using images: the first image then pays a one-time ~50 s setup.
+- Text generation after the image runs at the usual speed.
+- An F16 copy of the projector was no faster than the BF16 original.
 
 ## Where the remaining KLD comes from
 

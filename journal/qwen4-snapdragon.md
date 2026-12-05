@@ -436,3 +436,6 @@ Small gain with thinking on (+2-3%), neutral to slightly lower with thinking off
 few hundred tokens because a different accept pattern changes which steps run 1 vs 2 rows on the NPU.
 Other upstream items not taken: the Hexagon GLU/W8A8-rescale and FA rewrites (conflict with our kernel patches; small
 share of decode), `model: qwen4` (different arch from our qwen4exp GGUF), last-layer token crop (prefill only).
+
+## 2026-12-05 — Vision
+mmproj BF16 (qwen3vl_merger) works: encoder on HTP0, 1.25 s for a 640x400 image (240 tokens), whole request 7.7-8.1 s. Encoder on the CPU about 2x slower. `--no-warmup` makes the first image take ~57 s (one-time setup). F16 projector copy no faster than BF16.
