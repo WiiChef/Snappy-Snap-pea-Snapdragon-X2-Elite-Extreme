@@ -299,3 +299,14 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 - Verdict: +1–4% speed for +0.007 KLD. HC bandwidth saving is mostly eaten by the extra Hadamard ops and act quant.
   Marginal; stock Q6_K stays the default unless we take the gain.
 - Decision (user, 2026-12-04): dropped. Experiment code reverted (quant rotation, prism allowlist, graph rotation), Q6K-hc8rot.gguf deleted, binaries rebuilt stock. Stock Q6_K + MTP-1 remains the NPU config.
+
+## 2026-12-04 — Stock Q6_K decode profile: kernels are at the DRAM roof
+- `GGML_HEXAGON_PROFILE=1` + `-v` (profile lines are debug level); aggregator `C:\NInfer\src\prof_tok1.py`.
+- One decode token: NPU ops 28.4 ms inside a 29.4 ms batch (no gaps on the NPU). Wall ~34 ms plain.
+  MUL_MAT 16.0, expert gate+up 4.4, expert down 2.4, q/k/v + shexp NX 1.9, GDN 1.0, everything else < 0.5.
+- Bandwidth per op: attn_qkv_gate 137 GB/s, output head 142, q/k/v 135, BF16 HC 135, ssm_out 125, experts 122,
+  GDN state 127. Peak ~140 GB/s. No kernel headroom left for single-token decode.
+- Remaining gap: ~5 ms/token host time + three tiny batches from the layer-1 PLE conv split.
+- Tried upstream 7dca4a8d (PLE conv simplification): slower on the NPU. Alternating MTP-1 A/B:
+  new 34.9/32.6, 34.9/33.0 vs stock 37.4/33.9, 39.7/36.1. Reverted.
+- Conclusion: NPU tuning for stock Q6_K is done; next lever is the custom model mix (at Q6 accuracy).
