@@ -283,3 +283,7 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   - MTP built in at Q8_0.
 - **Unsloth NPU speed:** plain 29.6 / 29.8 tok/s against our 28.2 / 28.5. With its built-in Q8_0 MTP head, 35.7 / 35.1 against our 40.6 / 37.0 (Q4_0 head).
 - **Plan (user):** exhaust NPU optimizations first, then tune a custom mix at Q6 accuracy.
+- **Unsloth UD-Q6_K, NPU against a CPU run of the same file:** KLD **0.081** (99% 1.17, top 93.1%, PPL ratio 0.999). Our stock Q6_K, NPU against CPU of the same file, is 0.051.
+  - Both numbers are backend error only: the NPU quantizes activations to int8 for all tiled matmuls (Q6_K and Q8_0).
+  - Unsloth's extra Q8_0 tensors (HC, attention, output) add about 0.03 on the NPU.
+  - So an online FWHT on W8A8 activations could improve accuracy for every tiled matmul, Q6_K included. Upstream enables FWHT on Q6_K and Q8_0 by default in HMX for this reason.
