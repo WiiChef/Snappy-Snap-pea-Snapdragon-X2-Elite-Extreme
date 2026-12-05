@@ -28,7 +28,7 @@ settings, and each row is two rounds.
 
 ```powershell
 $env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
-llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 --reasoning off `
+llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 `
   --spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0 --backend-sampling
 ```
 
@@ -36,6 +36,21 @@ llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 --reasoning
 - `LLAMA_MTP_DRAFT_VOCAB`: the draft head scores only the 64k listed tokens (built by
   [scripts/npu/draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance.
 - Needs llama.cpp with qwen4exp support and our Hexagon patches.
+
+## Thinking on
+
+Thinking defaults to `high` (`reasoning_effort`: `low`, `high`, `xhigh`, or `off`; pass it as
+`chat_template_kwargs` in the request or `--chat-template-kwargs` on the server). Same config, 512 tokens, two
+alternating rounds:
+
+| Setup | Code | Prose | Draft acceptance (code / prose) |
+|---|---|---|---|
+| Thinking off | 38.4-39.2 | 35.9-37.1 | 92% / 81% |
+| **Thinking high** | **37.5-37.9** | **33.2-33.5** | 88% / 69% |
+| Thinking high, full draft head (no 64k vocab) | 36.9 | 32.7 | 88% / 71% |
+
+Reasoning text is harder for the MTP head to predict, which costs 2-3% on code and about 8% on prose. The 64k draft
+vocab is not the cause: the full head accepts the same share and is slower.
 
 ## Where the remaining KLD comes from
 
