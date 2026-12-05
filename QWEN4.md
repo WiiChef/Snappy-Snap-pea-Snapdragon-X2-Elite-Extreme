@@ -1,0 +1,75 @@
+# Qwen4-35B-A3B on the Hexagon NPU
+
+**~40 tok/s on code and ~36 on prose at full Q6_K accuracy**, using the model's MTP head as a 1-token drafter with
+a 64k-token draft vocabulary.
+
+Model: [OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF)
+`Q6_K.gguf` (47.5 GB, of which 21.8 GB is the Q8_0 per-layer embedding table that is read a few rows at a time),
+with the repo's `mtp` sidecar requantized to Q4_0. Full notes: [journal/qwen4-snapdragon.md](journal/qwen4-snapdragon.md).
+
+## Numbers
+
+Greedy decode, 256 tokens, one code prompt and one prose prompt, NPU, `-fa on -lm mmap`. Runs alternate between
+settings, and each row is two rounds.
+
+| Setup | Code | Prose | KLD vs CPU Q6_K |
+|---|---|---|---|
+| Q6_K, no MTP | 28.2-29.5 | 28.5-29.6 | 0.051 |
+| Q6_K, MTP-1, full draft head | 37.7-38.1 | 34.2-34.4 | 0.051 |
+| **Q6_K, MTP-1, 64k draft vocab (this config)** | **39.4-39.5** | **36.0-36.3** | **0.051** |
+
+- **Acceptance:** about 93% of drafts accepted on code, about 80% on prose.
+- **Output:** the target verifies every draft with its full head, so the text is the target's own greedy output.
+  The 64k draft head gave byte-identical text to the full one.
+- **KLD:** NPU logits against the same file on the CPU. Most of the 0.051 comes from the NPU's int8 activation
+  quantization in the W8A8 matmuls, not from the weights.
+
+## Run it
+
+```powershell
+$env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
+llama-server -m Q6_K.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 --reasoning off `
+  --spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0 --backend-sampling
+```
+
+- `--spec-draft-n-max 1`: one draft token per step. 2-4 were slower on this model.
+- `LLAMA_MTP_DRAFT_VOCAB`: the draft head scores only the 64k listed tokens (built by
+  [scripts/npu/draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance.
+- Needs llama.cpp with qwen4exp support and our Hexagon patches.
+
+## Why it stops near 40 tok/s
+
+Decode reads about **3.2 GB of weights per token**, and the NPU already reads at **120-140 GB/s**, close to the
+~140 GB/s DRAM limit. Single-token profile: 28.4 ms of NPU ops in a ~34 ms token, no gaps between ops.
+
+| Per token | GB | Op bandwidth |
+|---|---|---|
+| 8 routed experts | 0.83 | 122 GB/s |
+| HC projections (4 per layer, BF16) | 0.68 | 135 GB/s |
+| `attn_qkv_gate` | 0.62 | 137 GB/s |
+| Output head | 0.42 | 142 GB/s |
+| `ssm_out` | 0.21 | 125 GB/s |
+| Everything else | ~0.4 | |
+
+**Versus Qwen3.6 (~48-55 tok/s at the same Q6_K class):** same shape (40 layers, 2048 hidden, 8 of 256 experts), but
+Qwen4 adds the hyper-connection (HC) weights, ~0.68 GB more per token: about 3.2 GB against 2.5 GB. That ratio
+predicts ~38 tok/s, which matches what we measure.
+
+An MTP step costs ~45 ms of NPU time against ~31 ms for a plain token. The 2-row dense matmuls cost only +10%
+(Q6_K: 148 us at 1 row, 163 at 2), so most of the extra is the second token's own experts.
+
+## What didn't help (at Q6 accuracy)
+
+| Tried | Result |
+|---|---|
+| HC weights Q8_0, Hadamard-32 rotation (one `MUL_MAT_HADAMARD` op) | KLD 0.058, +1-4% |
+| HC weights Q6_K, no rotation | KLD 0.075, +5-9% |
+| HC weights Q6_K + Hadamard-32 rotation | KLD 0.069, +5-15%. Fastest, but loses accuracy |
+| `attn_qkv_gate` + output head Q5_K | KLD 0.068 |
+| Fused split-layout Q8_0 HC kernel | slower than the tiled W8A8 path |
+| HMX for 2-row matmuls (`GGML_HEXAGON_HMX_DENSE_MIN=2`) | about half the speed |
+| Upstream PLE conv simplification (7dca4a8d) | 5-10% slower on the NPU |
+| Unsloth UD-Q6_K (base Qwen4, built-in MTP) | 35.7 / 35.1 with MTP; KLD 0.081 vs its own CPU run |
+
+Requantizing with `llama-quantize ... Q6_K` silently converts the BF16 HC, `ssm_beta_alpha` and `ple_conv1d`
+tensors. Pin them with `--tensor-type` or the control alone loses ~0.027 KLD.
