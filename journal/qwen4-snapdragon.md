@@ -398,3 +398,10 @@ MTP-1 + 64k draft vocab, two alternating rounds:
 
 - The 40 extra graph splits per token cost 31% of decode speed. The router stays on the NPU.
 - Prompt KLD gets slightly worse, so the decode gain is a match to the CPU's summation order, not more precision.
+
+## 2026-12-05 — CPU-fallback KLD-10 bug narrowed
+Prefill KLD with one op type on the CPU (`GGML_HEXAGON_OPFILTER`): SSM_CONV 0.042, SOFTPLUS 0.041, SILU 0.042,
+**SIGMOID 3.67**. Splitting SIGMOID by tensor name (`NAMEFILTER`): `gate_sigmoid` 0.040, `beta_sigmoid` 0.039,
+`shared_expert_gate_sigmoid` 0.039, all other sigmoids (HC gates, PLE) 0.043. Each group is fine alone; only all of
+them on the CPU at once breaks the model. That points at graph splitting with many CPU/NPU switches per layer, not
+at a wrong op. It only affects debug fallback; the NPU config never takes this path.
