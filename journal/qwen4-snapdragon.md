@@ -386,3 +386,15 @@ KLD vs CPU Q6_K logits (CPU vs its own base: 0.000, top 100%).
 End-to-end MTP-1 + 64k vocab, alternating: dense16 38.9/36.4, 39.1/35.5 vs all-W8A8 38.6/35.3, 39.3/35.3 —
 same speed. Committed locally in the llama tree (default regex `attn_|ssm_out|shexp`; empty env = old behavior).
 The remaining ~0.01 to the all-FP16 0.031 sits in the routed experts, where FP16 costs 37% of prefill.
+
+## 2026-12-05 — Router on the CPU: measured cost
+`GGML_HEXAGON_NAMEFILTER='MUL_MAT:ffn_moe_logits.*'` (the regex must match the whole name, layer suffix included),
+MTP-1 + 64k draft vocab, two alternating rounds:
+
+| Setup | Code | Prose | Prompt KLD | Decode KLD |
+|---|---|---|---|---|
+| Router on NPU (default) | 38.3-38.7 | 34.9-35.6 | 0.041 | 0.053 |
+| Router on CPU | 26.6-26.8 | 24.8-24.9 | 0.045 | 0.034 |
+
+- The 40 extra graph splits per token cost 31% of decode speed. The router stays on the NPU.
+- Prompt KLD gets slightly worse, so the decode gain is a match to the CPU's summation order, not more precision.
