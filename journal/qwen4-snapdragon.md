@@ -326,3 +326,16 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 - MTP-1 alternating A/B: rotated 41.3/38.8, 41.2/38.8 vs stock 37.8/33.8, 39.3/35.8 (+5–15%).
 - Fastest Q6-family result so far, but +0.018 KLD over stock: misses the Q6 target. Not adopted pending decision.
 - Decision (user, 2026-12-05): dropped, it loses accuracy. Code reverted, model deleted, binaries rebuilt stock. Stock Q6_K + MTP-1 stays.
+
+## 2026-12-05 — MTP step cost: where the extra time goes, and the draft-vocab win
+- Q6_K HVX matmul by rows (attn_qkv_gate shape, test-backend-ops): 1 row 148 us, 2 rows 163 (+10%), 3 rows 223,
+  4 rows 289. MTP-1's 2-row verify is cheap on the dense side.
+- HMX for small batches (`GGML_HEXAGON_HMX_DENSE_MIN=2`, `GGML_HEXAGON_ID_HVX_MAX=1`): about half the speed
+  (20.0/19.3 and 17.7/17.4 vs 37.9/33.9). HVX stays.
+- MTP profile per step: main pass 2 rows ~41 ms NPU (plain ~31; the extra is mostly the second token's experts),
+  draft ~3.4 ms of which its full 248k Q4_0 output head is ~2 ms.
+- `LLAMA_MTP_DRAFT_VOCAB=D:\llm\snappy-gh\scripts\npu\qwen4-draft-vocab-64k.txt` with MTP-1, alternating A/B:
+  base 37.7/34.4, 38.1/34.2; v64 39.4/36.0, 39.5/36.3 (+4–6%), acceptance identical, generated text byte-identical.
+  32k (Qwen3.6 list) similar speed but lost acceptance on prose. **Adopt v64.**
+- Recommended config: Q6_K + `--spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0
+  --backend-sampling` + LLAMA_MTP_DRAFT_VOCAB (64k).
