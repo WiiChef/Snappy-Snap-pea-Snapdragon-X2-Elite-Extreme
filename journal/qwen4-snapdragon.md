@@ -325,3 +325,4 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 - KLD 0.069 (99% 0.93, top 93.6%). Unrotated HC Q6_K 0.075, pinned control 0.054, stock 0.051.
 - MTP-1 alternating A/B: rotated 41.3/38.8, 41.2/38.8 vs stock 37.8/33.8, 39.3/35.8 (+5–15%).
 - Fastest Q6-family result so far, but +0.018 KLD over stock: misses the Q6 target. Not adopted pending decision.
+- Decision (user, 2026-12-05): dropped, it loses accuracy. Code reverted, model deleted, binaries rebuilt stock. Stock Q6_K + MTP-1 stays.
