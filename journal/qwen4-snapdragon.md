@@ -310,3 +310,12 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 - Tried upstream 7dca4a8d (PLE conv simplification): slower on the NPU. Alternating MTP-1 A/B:
   new 34.9/32.6, 34.9/33.0 vs stock 37.4/33.9, 39.7/36.1. Reverted.
 - Conclusion: NPU tuning for stock Q6_K is done; next lever is the custom model mix (at Q6 accuracy).
+
+## 2026-12-05 — Custom mix: sensitivity sweep (requant from Q6_K, imatrix-q6k, NPU KLD vs CPU Q6_K)
+- Trap: `llama-quantize ... Q6_K` without pins converts BF16 HC, ssm_beta_alpha and ple_conv1d too. Pin them
+  (`--tensor-type hc_*=bf16 ssm_beta_alpha=bf16 indexer.q_proj=bf16 ple_conv1d=f32`). Control with pins: KLD 0.054.
+- Unpinned first sweep (baseline 0.078–0.080): qkv_gate Q5_K +0.002, output Q5_K +0.001, experts gate/up Q5_K +0.008,
+  down Q5_K +0.008. Router to F16 was not applied.
+- Pinned: qkv_gate + output Q5_K together KLD 0.068 (+0.015) — rejected.
+- HC at Q6_K (unrotated): KLD 0.075, MTP-1 alternating A/B 41.3/38.4, 41.3/38.2 vs stock 39.9/35.6, 38.7/34.7
+  (+5–9%). Biggest lever so far, but fails Q6 accuracy without a fix (Hadamard rotation took Q8_0 HC 0.086 → 0.058).
