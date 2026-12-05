@@ -339,3 +339,31 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   32k (Qwen3.6 list) similar speed but lost acceptance on prose. **Adopt v64.**
 - Recommended config: Q6_K + `--spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0
   --backend-sampling` + LLAMA_MTP_DRAFT_VOCAB (64k).
+
+## 2026-12-05 — Where the NPU's KLD comes from (stock Q6_K)
+KLD vs CPU Q6_K logits (CPU vs its own base: 0.000, top 100%).
+
+| Run | KLD |
+|---|---|
+| Prefill path (512 batches, HMX W8A8), stock | 0.051 |
+| Prefill, `GGML_HEXAGON_MM_SELECT=2` (FP16 HMX, no int8 activations) | **0.031** |
+| Decode path (`-ub 1`, HVX), stock | 0.053 |
+| Decode, `MM_SELECT=2` | 0.053 (HVX ignores it) |
+| Decode, `GGML_HEXAGON_OPLOWER=0` | 0.057 |
+| Decode, all matmuls on CPU | 0.035 |
+| Decode, only the router (`ffn_moe_logits`) on CPU | **0.034** |
+| Decode, router untiled F32 kernel on NPU (+/- OPLOWER=0) | 0.053 / 0.055 |
+| Decode, x2 activations (int8 + int8 residual, ~15-bit) for Q6_K HVX | 0.053, +12% matmul time |
+| Prefill, ops to CPU one group at a time (indexer/top-k, HC pre/post, RMS_NORM, routing softmax/argsort, MUL/ADD/SCALE, FA, GDN) | 0.051-0.057, none helps |
+
+- **Prefill:** int8 activations in the HMX W8A8 kernels are ~40% of the prompt-path error. FP16 HMX removes it
+  but costs 37% of prefill speed (512-token batch 0.82 s -> 1.30 s). Decode speed unchanged (41.0/37.3 vs 39.7/36.4).
+- **Decode:** int8 activations are *not* the error source (x2 activations changed nothing). The whole matmul share
+  (0.018) disappears only when the router runs on the CPU, and no NPU router kernel recovers it, even an exact F32
+  one. Reading: top-8-of-256 routing flips on near-ties; a CPU router is bit-identical to the CPU reference, any
+  other summation order is not. That part is mismatch with one arithmetic order, not lost precision, and can't be
+  fixed on the NPU without running the router on the CPU (40 extra graph splits per token).
+- `OPFILTER` with `SSM_CONV|SOFTPLUS|SIGMOID|SILU` breaks the model (KLD 10): a CPU-fallback bug, not followed up.
+- All experiment code reverted; stock binaries rebuilt.
+- **Final config stays:** stock Q6_K + MTP-1 + 64k draft vocab. Optional accuracy-first prompt processing:
+  `GGML_HEXAGON_MM_SELECT=2` (prompt KLD 0.051 -> 0.031, prefill -37%, decode unchanged).
