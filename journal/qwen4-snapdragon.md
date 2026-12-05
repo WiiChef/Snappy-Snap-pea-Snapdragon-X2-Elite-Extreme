@@ -420,3 +420,19 @@ alternating rounds:
 
 Reasoning text is harder for the MTP head to predict, which costs 2-3% on code and about 8% on prose. The 64k draft
 vocab is not the cause: the full head accepts the same share and is slower.
+
+## 2026-12-05 — Upstream MTP fixes (a105b192, 0a069810)
+Cherry-picked two upstream qwen4exp MTP commits (one RMSNorm over the full hc*n_embd MTP hidden input, matching
+vLLM/SGLang; eh_proj as one matmul). 512 tokens, two rounds, same config:
+
+| | Code | Prose | Accepted (code / prose) |
+|---|---|---|---|
+| Thinking high, before | 37.5-37.9 | 33.2-33.5 | 239/271 / 208/302 |
+| **Thinking high, after** | **38.3-38.9** | **33.4-34.7** | 242/269 / 214/296 |
+| Thinking off, before | 38.4-39.2 | 35.9-37.1 | 245/265 / 229/281 |
+| Thinking off, after | 37.6-37.9 | 35.3-35.9 | 241/270 / 230/280 |
+
+Small gain with thinking on (+2-3%), neutral to slightly lower with thinking off. Kept. Output text diverges after a
+few hundred tokens because a different accept pattern changes which steps run 1 vs 2 rows on the NPU.
+Other upstream items not taken: the Hexagon GLU/W8A8-rescale and FA rewrites (conflict with our kernel patches; small
+share of decode), `model: qwen4` (different arch from our qwen4exp GGUF), last-layer token crop (prefill only).
