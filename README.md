@@ -13,6 +13,9 @@ speculative drafter.
 > elsewhere, gated MTP-3, **55.3 / 44.4 tok/s** (patch 0043), and to 262k context (patch 0044). See
 > [NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043).
 
+**Qwen4-35B-A3B:** ~40 tok/s on code and ~36 on prose at full Q6_K accuracy (MTP-1 with a 64k draft vocab). See
+[QWEN4.md](QWEN4.md).
+
 This repo is not llama.cpp. It holds the patches, scripts, measurements and the list of things that didn't help.
 
 ## Headline numbers
