@@ -267,3 +267,19 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   - 74e7f446: official qwen4 model.
   - 7dca4a8d: simpler qwen4exp PLE conv.
   - The FWHT rotation could make the fast tiled W8A8 path accurate for HC weights.
+
+### 2026-12-04 (night): HC rotation and Unsloth UD-Q6_K
+
+- **Hadamard-32 rotation of the HC weights.**
+  - Rotated at quantize time with `LLAMA_QUANT_HC_ROT=1` in COPY mode; the activations get the same rotation in the graph via `LLAMA_HC_ROT=1`.
+  - HC Q8_0 on the tiled W8A8 path: KLD **0.059**. That compares with 0.086-0.103 unrotated, 0.055 weight-only Q8_0 and 0.051 for stock Q6_K.
+  - Speed 2.8 tok/s for now: the graph-op rotation falls back to the CPU, and the MTP head isn't rotated. It needs a fused NPU FWHT on the HC activations.
+  - First run gave KLD 3.0: output_hc_* weights weren't rotated, so the head HC mix must skip the rotation (il < 0).
+- **Unsloth UD-Q6_K (original model, not Uncensored; 50.9 GB), tensor types from the header:**
+  - HC weights at Q8_0.
+  - Attention, qkv_gate, ssm_out, shared experts and output at Q8_0.
+  - Expert gate/up at Q5_K in 16 layers, the rest Q6_K; down at Q6_K.
+  - PLE key/value at BF16.
+  - MTP built in at Q8_0.
+- **Unsloth NPU speed:** plain 29.6 / 29.8 tok/s against our 28.2 / 28.5. With its built-in Q8_0 MTP head, 35.7 / 35.1 against our 40.6 / 37.0 (Q4_0 head).
+- **Plan (user):** exhaust NPU optimizations first, then tune a custom mix at Q6 accuracy.
