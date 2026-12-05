@@ -405,3 +405,18 @@ Prefill KLD with one op type on the CPU (`GGML_HEXAGON_OPFILTER`): SSM_CONV 0.04
 `shared_expert_gate_sigmoid` 0.039, all other sigmoids (HC gates, PLE) 0.043. Each group is fine alone; only all of
 them on the CPU at once breaks the model. That points at graph splitting with many CPU/NPU switches per layer, not
 at a wrong op. It only affects debug fallback; the NPU config never takes this path.
+
+## 2026-12-05 — Thinking on (reasoning_effort high)
+
+Thinking defaults to `high` (`reasoning_effort`: `low`, `high`, `xhigh`, or `off`; pass it as
+`chat_template_kwargs` in the request or `--chat-template-kwargs` on the server). Same config, 512 tokens, two
+alternating rounds:
+
+| Setup | Code | Prose | Draft acceptance (code / prose) |
+|---|---|---|---|
+| Thinking off | 38.4-39.2 | 35.9-37.1 | 92% / 81% |
+| **Thinking high** | **37.5-37.9** | **33.2-33.5** | 88% / 69% |
+| Thinking high, full draft head (no 64k vocab) | 36.9 | 32.7 | 88% / 71% |
+
+Reasoning text is harder for the MTP head to predict, which costs 2-3% on code and about 8% on prose. The 64k draft
+vocab is not the cause: the full head accepts the same share and is slower.
