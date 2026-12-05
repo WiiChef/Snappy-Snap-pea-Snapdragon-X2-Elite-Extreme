@@ -298,3 +298,4 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   - MTP-1: stock 38.0 / 34.5, hcrot 38.4 / 35.4 (acceptance unchanged: 123/131, 114/140)
 - Verdict: +1–4% speed for +0.007 KLD. HC bandwidth saving is mostly eaten by the extra Hadamard ops and act quant.
   Marginal; stock Q6_K stays the default unless we take the gain.
+- Decision (user, 2026-12-04): dropped. Experiment code reverted (quant rotation, prism allowlist, graph rotation), Q6K-hc8rot.gguf deleted, binaries rebuilt stock. Stock Q6_K + MTP-1 remains the NPU config.
