@@ -16,7 +16,7 @@ settings, and each row is two rounds.
 |---|---|---|---|
 | Q6_K, no MTP | 28.2-29.5 | 28.5-29.6 | 0.051 |
 | Q6_K, MTP-1, full draft head | 37.7-38.1 | 34.2-34.4 | 0.051 |
-| **Q6_K, MTP-1, 64k draft vocab (this config)** | **39.4-39.5** | **36.0-36.3** | **0.051** |
+| **Q6_K, MTP-1, 64k draft vocab (this config)** | **38.3-39.5** | **34.9-36.3** | **0.041 prompt / 0.053 decode** |
 
 - **Acceptance:** about 93% of drafts accepted on code, about 80% on prose.
 - **Output:** the target verifies every draft with its full head, so the text is the target's own greedy output.
@@ -47,7 +47,7 @@ KLD of the NPU against the same file on the CPU (the CPU against its own baselin
 | **Prompt processing, dense matmuls FP16 (new default)** | **0.041** |
 | Prompt processing, `GGML_HEXAGON_MM_SELECT=2` (FP16 activations) | **0.031** |
 | Decode (HVX, one token at a time) | 0.053 |
-| Decode, router on the CPU | 0.034 |
+| Decode, router on the CPU (31% slower decode) | 0.034 |
 
 - **Prompt processing:** int8 activations are ~40% of the error, mostly in the dense attention, `ssm_out` and
   shared-expert matmuls. Those now run on FP16 HMX by default (KLD 0.051 -> 0.041, same speed). The rest sits in
@@ -92,6 +92,17 @@ An MTP step costs ~45 ms of NPU time against ~31 ms for a plain token. The 2-row
 | HMX for 2-row matmuls (`GGML_HEXAGON_HMX_DENSE_MIN=2`) | about half the speed |
 | Upstream PLE conv simplification (7dca4a8d) | 5-10% slower on the NPU |
 | Unsloth UD-Q6_K (base Qwen4, built-in MTP) | 35.7 / 35.1 with MTP; KLD 0.081 vs its own CPU run |
+| Router on the CPU (`GGML_HEXAGON_NAMEFILTER=MUL_MAT:ffn_moe_logits.*`) | decode KLD 0.034, but 26.7 / 24.9 tok/s (-31%); prompt KLD 0.045 |
 
 Requantizing with `llama-quantize ... Q6_K` silently converts the BF16 HC, `ssm_beta_alpha` and `ple_conv1d`
 tensors. Pin them with `--tensor-type` or the control alone loses ~0.027 KLD.
+
+## Chosen default
+
+Fastest config with dense prefill matmuls on FP16 HMX: ~39 / 36 tok/s, prompt KLD 0.041, decode KLD 0.053. Every
+remaining accuracy gain costs speed:
+- `GGML_HEXAGON_MM_SELECT=2`: prompt KLD 0.031, 37% slower prompt processing.
+- Router on the CPU: decode KLD 0.034, 31% slower decode.
+
+Known debug-only issue: forcing every `SIGMOID` op to the CPU (`GGML_HEXAGON_OPFILTER=SIGMOID`) breaks the model
+(KLD 3.7), while each sigmoid group alone is fine. The NPU config never takes this path.
