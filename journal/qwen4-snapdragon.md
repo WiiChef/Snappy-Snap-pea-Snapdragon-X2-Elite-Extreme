@@ -287,3 +287,14 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   - Both numbers are backend error only: the NPU quantizes activations to int8 for all tiled matmuls (Q6_K and Q8_0).
   - Unsloth's extra Q8_0 tensors (HC, attention, output) add about 0.03 on the NPU.
   - So an online FWHT on W8A8 activations could improve accuracy for every tiled matmul, Q6_K included. Upstream enables FWHT on Q6_K and Q8_0 by default in HMX for this reason.
+
+## 2026-12-04 — HC Q8_0 + Hadamard via prism.hadamard metadata (one NPU op)
+- Quantizer (LLAMA_QUANT_HC_ROT=1, COPY 8) now writes prism.hadamard v1 metadata (block 32, identity signs) listing
+  blk.N.hc_{attn,ffn}_{down_inject,up}; llama-model allowlist gained QWEN4EXP + those kinds; graph hc_had32 removed —
+  build_lora_mm inserts MUL_MAT_HADAMARD (HTP_OP_HADAMARD) automatically. MTP draft gguf is untouched (own hdmd, empty).
+- KLD Q6K-hc8rot vs CPU Q6_K: 0.0578 (99% 0.97, top 94.5%, PPL ratio 0.979). Stock Q6_K: 0.051.
+- Speed, back-to-back A/B (same thermal state):
+  - plain: hcrot 29.4 / 29.6 (earlier stock 28.2 / 28.5)
+  - MTP-1: stock 38.0 / 34.5, hcrot 38.4 / 35.4 (acceptance unchanged: 123/131, 114/140)
+- Verdict: +1–4% speed for +0.007 KLD. HC bandwidth saving is mostly eaten by the extra Hadamard ops and act quant.
+  Marginal; stock Q6_K stays the default unless we take the gain.
