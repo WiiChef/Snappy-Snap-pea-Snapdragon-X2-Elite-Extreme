@@ -43,13 +43,15 @@ KLD of the NPU against the same file on the CPU (the CPU against its own baselin
 
 | Path | KLD |
 |---|---|
-| Prompt processing (HMX, int8 activations), default | 0.051 |
+| Prompt processing, all int8 activations (old default) | 0.051 |
+| **Prompt processing, dense matmuls FP16 (new default)** | **0.041** |
 | Prompt processing, `GGML_HEXAGON_MM_SELECT=2` (FP16 activations) | **0.031** |
 | Decode (HVX, one token at a time) | 0.053 |
 | Decode, router on the CPU | 0.034 |
 
-- **Prompt processing:** int8 activations are ~40% of the error. `GGML_HEXAGON_MM_SELECT=2` removes it at 37% less
-  prefill speed; decode speed is unchanged. Use it when prompt accuracy matters more than time to first token.
+- **Prompt processing:** int8 activations are ~40% of the error, mostly in the dense attention, `ssm_out` and
+  shared-expert matmuls. Those now run on FP16 HMX by default (KLD 0.051 -> 0.041, same speed). The rest sits in
+  the routed experts: `GGML_HEXAGON_MM_SELECT=2` moves everything to FP16 (0.031) at 37% less prefill speed.
 - **Decode:** int8 activations are not the cause (a ~15-bit activation kernel changed nothing). About 0.02 comes
   from the MoE router choosing 8 of 256 experts: near-ties flip whenever the sum is computed in a different order,
   even with an exact F32 kernel. A CPU router is bit-identical to the CPU reference, which is why it scores better;

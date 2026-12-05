@@ -367,3 +367,22 @@ KLD vs CPU Q6_K logits (CPU vs its own base: 0.000, top 100%).
 - All experiment code reverted; stock binaries rebuilt.
 - **Final config stays:** stock Q6_K + MTP-1 + 64k draft vocab. Optional accuracy-first prompt processing:
   `GGML_HEXAGON_MM_SELECT=2` (prompt KLD 0.051 -> 0.031, prefill -37%, decode unchanged).
+
+## 2026-12-05 — Dense prefill matmuls on FP16 HMX: prompt KLD 0.051 -> 0.041 for free
+`GGML_HEXAGON_W8A8_SKIP=<regex on weight name>` keeps matching weights on FP16 HMX. KLD (512 batches) / seconds per
+512-token pass:
+
+| FP16 for | KLD | s/pass |
+|---|---|---|
+| nothing (all W8A8) | 0.051 | 0.82 |
+| everything (`MM_SELECT=2`) | 0.031 | 1.30 |
+| routed experts | 0.050 | 1.28 |
+| attention only | 0.047 | 0.82 |
+| ssm_out + shexp | 0.048 | 0.80 |
+| attention + ssm_out | 0.042 | 0.89 |
+| **attention + ssm_out + shexp (new default)** | **0.041** | **0.83** |
+| + output head | 0.041 | 0.88 |
+
+End-to-end MTP-1 + 64k vocab, alternating: dense16 38.9/36.4, 39.1/35.5 vs all-W8A8 38.6/35.3, 39.3/35.3 —
+same speed. Committed locally in the llama tree (default regex `attn_|ssm_out|shexp`; empty env = old behavior).
+The remaining ~0.01 to the all-FP16 0.031 sits in the routed experts, where FP16 costs 37% of prefill.
