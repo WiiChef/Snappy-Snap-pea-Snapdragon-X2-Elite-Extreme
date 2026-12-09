@@ -439,3 +439,17 @@ share of decode), `model: qwen4` (different arch from our qwen4exp GGUF), last-l
 
 ## 2026-12-05 — Vision
 mmproj BF16 (qwen3vl_merger) works: encoder on HTP0, 1.25 s for a 640x400 image (240 tokens), whole request 7.7-8.1 s. Encoder on the CPU about 2x slower. `--no-warmup` makes the first image take ~57 s (one-time setup). F16 projector copy no faster than BF16.
+
+## 2026-12-09 — New MTP head (Qwen 2026-12-07) and DFlash2
+Thinking high, 512 tokens, our uncensored Q6_K, AC power (Simmer off: its 5 W SoC cap halves every number).
+
+| Drafter | Code | Prose | Accepted (code / prose) |
+|---|---|---|---|
+| **Our MTP Q4_0, n=1 (default)** | **37.9-38.5** | **34.1-35.7** | 90% / 72% |
+| Qwen 2026-12-07 MTP (ggml-org Q4_0), n=1 | 35.6-36.4 | 31.8-32.8 | 85% / 65% |
+| Qwen 2026-12-07 MTP, n=2 | 39.1 | 33.2 | 78% / 63% |
+| DFlash2 (foobarbif Q8_0), n=2 | 28.5 | 23.0 | 48% / 29% |
+| DFlash2, n=3 | 25.8 | 19.7 | 40% / 22% |
+
+Both new drafters were trained for the original Qwen4; on the abliterated model they accept far fewer drafts. Kept our
+MTP head. They would need a test on the official model.
