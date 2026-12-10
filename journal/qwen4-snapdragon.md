@@ -453,3 +453,36 @@ Thinking high, 512 tokens, our uncensored Q6_K, AC power (Simmer off: its 5 W So
 
 Both new drafters were trained for the original Qwen4; on the abliterated model they accept far fewer drafts. Kept our
 MTP head. They would need a test on the official model.
+
+## 2026-12-09 — Long prompts lost content: a host/NPU input race (patch 0045)
+Symptom: with 20 tools in a 3k-token system prompt, the model failed to list some of them at `-ub 512`. It listed
+them all at `-ub 4096`.
+- A 12k-token KLD test against a pure-CPU run (4096-token chunks, `-b 2048 -ub 2048`) gave KLD 0.234 and
+  perplexity +5%. With attention on the CPU it was 0.049, so attention looked guilty.
+- It wasn't the attention kernel. Replaying real Q/K/V/mask inputs through `test-backend-ops` matches the CPU at
+  NMSE ~6e-7. Injecting 0.3% random noise into CPU attention leaves KLD at the 0.04 floor.
+- It was batching. Ending the NPU op batch after every op (`GGML_HEXAGON_BREAK_AFTER='.*'`) gave 0.048. These
+  changed nothing, bit for bit:
+  - every DSP-side sync, per op: cache clean, DMA drain, HMX drain, and a full DSP state reset;
+  - OPFUSION=0 and OPLOWER=0.
+  The op descriptors were identical with and without the breaks, so the host was handing the NPU the same work.
+- Root cause, which Codex gpt-6.2-astra pointed at:
+  - llama.cpp writes some inputs for the next ubatch (KV slot indices, masks, indexer and pool inputs) straight
+    through `tensor->data` of the host-visible `HTP0-HOST` buffer.
+  - That bypasses `set_tensor`'s `flush_sync`, while the previous graph's op batches are still queued on the NPU.
+  - Its last layers then read the new indices and write K/V into the wrong slots.
+  - Attention on the CPU only hid this: the CPU splits drain the NPU queue ten times per graph.
+- Fix: `flush_sync()` at the end of `graph_compute`, as patch 0045. `GGML_HEXAGON_GRAPH_SYNC=0` disables it.
+
+| | KLD vs CPU | pp2048 (@ 8k) | tg (@ 8k) |
+|---|---|---|---|
+| NPU, before | 0.234 | 831 (753) | 26.5 (25.2) |
+| NPU, attention on the CPU | 0.049 | 640 (255) | 25.9 (20.0) |
+| **NPU, patch 0045** | **0.048** | **842 (759)** | **26.7 (25.2)** |
+
+With MTP and `-ub 4096`, after the fix:
+- Prompts: 3k tokens in 4.8 s, 9k in 12.2 s; the 20-tool listing is correct at both `-ub 512` and `-ub 4096`.
+- Decode: 39-41 tok/s.
+
+Earlier KLD numbers on this page used 512-token chunks: one ubatch per decode, with the logits read in between, so
+they never hit the race.

@@ -1,0 +1,46 @@
+From d37bef4c9ccd5c74b25b355d07025d16e341e90a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:25:37 -0500
+Subject: [PATCH] ggml-hexagon: wait for queued batches at the end of
+ graph_compute
+
+llama.cpp writes some graph inputs (KV-cache slot indices, attention masks,
+indexer/pool inputs) directly through tensor->data of host-visible buffers for
+the next ubatch. Those writes bypass the buffer set_tensor path and its
+flush_sync, so while the NPU was still running the previous graph's queued op
+batches, its last layers read the next ubatch's indices and masks and stored
+K/V into the wrong cache slots.
+
+On qwen4exp this showed up as lost prompt content and KL divergence 0.23 vs a
+pure-CPU reference (0.048 with the sync), with perplexity +5%. Waiting for the
+queue at the end of graph_compute costs no measurable speed (pp2048 842 t/s,
+tg 26.7 t/s). GGML_HEXAGON_GRAPH_SYNC=0 restores the old behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 4bbc3e76..e2d2b526 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2787,6 +2787,15 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+         sess->enqueue_op(node, false);
+     }
+ 
++    // Wait for every queued batch before returning. llama.cpp writes some graph inputs (KV slot indices,
++    // masks, indexer/pool inputs) straight through tensor->data of host-visible buffers for the next ubatch,
++    // bypassing set_tensor's flush_sync; without this the tail of the previous graph reads the new inputs.
++    // GGML_HEXAGON_GRAPH_SYNC=0 restores the old asynchronous behaviour.
++    static const bool graph_sync = !getenv("GGML_HEXAGON_GRAPH_SYNC") || atoi(getenv("GGML_HEXAGON_GRAPH_SYNC")) != 0;
++    if (graph_sync) {
++        sess->flush_sync();
++    }
++
+     if (sess->last_error > HTP_STATUS_OK) {
+         return GGML_STATUS_FAILED;
+     }
+-- 
+2.55.0.windows.5
+

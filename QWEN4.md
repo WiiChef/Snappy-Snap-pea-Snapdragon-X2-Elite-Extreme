@@ -35,7 +35,9 @@ llama-server -m Q6_K.gguf --mmproj mmproj-BF16.gguf -ngl 99 -t 8 -fa on -lm mmap
 - `--spec-draft-n-max 1`: one draft token per step. 2-4 were slower on this model.
 - `LLAMA_MTP_DRAFT_VOCAB`: the draft head scores only the 64k listed tokens (built by
   [scripts/npu/draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance.
-- Needs llama.cpp with qwen4exp support and our Hexagon patches.
+- Needs llama.cpp with qwen4exp support and our Hexagon patches, including
+  [patch 0045](#long-prompts-input-race-fixed-in-patch-0045). Without 0045, prompts longer than one ubatch lose
+  content.
 
 ## Thinking on
 
@@ -89,6 +91,34 @@ KLD of the NPU against the same file on the CPU (the CPU against its own baselin
   that is a match to one arithmetic order, not extra precision.
 - Moving other op groups (norms, HC mixers, attention, GDN, routing softmax/top-k, elementwise) to the CPU does not
   lower it: the rest is spread across the NPU's F16 arithmetic.
+
+## Long prompts: input race, fixed in patch 0045
+
+Before patch 0045, prompts that span more than one ubatch lost content. With 20 tools in a 3k-token prompt at `-ub 512`, the model could
+not list them all. The cause was a race, not precision:
+- llama.cpp writes some graph inputs (KV-cache slot indices, attention masks, the indexer and pool inputs) straight into the
+  NPU's host-visible buffer for the next ubatch.
+- Those writes bypass the backend's `set_tensor` sync, while the NPU may still be running the previous ubatch's queued
+  op batches.
+- The last layers then read the next ubatch's indices and store K/V into the wrong cache slots.
+- Patch 0045 waits for the queue at the end of each graph. `GGML_HEXAGON_GRAPH_SYNC=0` turns it off.
+
+12k tokens of text in 4096-token chunks, `-b 2048 -ub 2048`, KLD against the same file run fully on the CPU:
+
+| Setup | KLD | Prompt pp2048 (@ 8k) | Decode (@ 8k) |
+|---|---|---|---|
+| NPU, before 0045 | 0.234 | 831 (753) | 26.5 (25.2) |
+| NPU, attention on the CPU (old workaround) | 0.049 | 640 (255) | 25.9 (20.0) |
+| **NPU, patch 0045** | **0.048** | **842 (759)** | **26.7 (25.2)** |
+
+- The KLD numbers above this section come from 512-token chunks (one ubatch, logits read in between), which never
+  hit the race, so they still hold.
+- **What looked like fixes:**
+  - `-ub 4096`: a short prompt then fits in one ubatch.
+  - Attention on the CPU: the CPU splits drain the NPU queue ten times per graph.
+- The flash-attention kernel itself is accurate: replaying real attention inputs gives NMSE ~6e-7 against the CPU.
+- Diagnosis tip: `GGML_HEXAGON_BREAK_AFTER='.*'` ends the op batch after every op. If that fixes an accuracy
+  problem, look for a batching or ordering bug rather than a kernel bug.
 
 ## Why it stops near 40 tok/s
 

@@ -3,7 +3,7 @@
 Patch series for the **Hexagon v81 NPU** backend (`ggml-hexagon`) of upstream llama.cpp, and the MTP speculative
 decoding work on top of it. The model is Qwen3.6-35B-A3B, all weights **Q4_0**.
 
-The patches are in [patches/npu/](patches/npu/), 44 of them, for upstream llama.cpp **918fe468** (2026-11-28).
+The patches are in [patches/npu/](patches/npu/), 45 of them, for upstream llama.cpp **918fe468** (2026-11-28).
 Apply them with `git am`.
 
 ## Results
@@ -110,6 +110,20 @@ Tiel Q6_K, gated MTP-3, decode on code filler ([ctx-sweep.ps1](scripts/npu/ctx-s
   draft length land at about 21.5 tok/s.
 - **Q8_0 KV cache is slower:** 27.4 / 12.3 / 7.7 tok/s at 32k / 131k / 262k vs 36.1 / 21.6 / 15.7 with F16.
 - **Merging both KV heads for 4-row verify** (`GGML_HEXAGON_FA_MERGE_ROWS=128`): 11.6 vs 11.3 ms, no gain.
+
+### Long-prompt correctness (patch 0045)
+
+Patch 0045 makes `graph_compute` wait for the NPU's queued op batches before returning. llama.cpp writes some graph
+inputs (KV-cache slot indices, attention masks) straight into the NPU's host-visible buffer for the next ubatch,
+bypassing the backend's sync. Without the wait, the last layers of a ubatch could read the next ubatch's inputs and
+store K/V in the wrong cache slots.
+- Only prompts longer than one ubatch are affected.
+- It costs no measurable speed.
+- `GGML_HEXAGON_GRAPH_SYNC=0` restores the old behaviour.
+
+On Qwen4 it was severe: KLD 0.234 instead of 0.048 on a 12k-token test, and long prompts lost content. Details are in
+[QWEN4.md](QWEN4.md#long-prompts-input-race-fixed-in-patch-0045). Qwen3.6 was not visibly affected: KLD 0.017 on
+the same test, against a run with attention on the CPU.
 
 ## Where the time goes in gated MTP-4
 
