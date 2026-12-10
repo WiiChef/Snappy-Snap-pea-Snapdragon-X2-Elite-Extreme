@@ -125,6 +125,11 @@ On Qwen4 it was severe: KLD 0.234 instead of 0.048 on a 12k-token test, and long
 [QWEN4.md](QWEN4.md#long-prompts-input-race-fixed-in-patch-0045). Qwen3.6 was not visibly affected: KLD 0.017 on
 the same test, against a run with attention on the CPU.
 
+Current upstream master (f7c9e791, 2026-12-09) is not affected. On the same Qwen4 test, upstream with and
+without the sync gives bit-identical results (KLD 0.070; the higher number is upstream's own kernels, not the race).
+Upstream has since reworked how the scheduler copies split inputs. The race shows up in this series, which is based
+on 918fe468.
+
 ## Where the time goes in gated MTP-4
 
 - **Draft step:** about 1.0-1.3 ms on the NPU per drafted token. Host-side sampling and batch setup are about 2 µs.

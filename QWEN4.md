@@ -117,6 +117,8 @@ not list them all. The cause was a race, not precision:
   - `-ub 4096`: a short prompt then fits in one ubatch.
   - Attention on the CPU: the CPU splits drain the NPU queue ten times per graph.
 - The flash-attention kernel itself is accurate: replaying real attention inputs gives NMSE ~6e-7 against the CPU.
+- Current upstream master (f7c9e791) is not affected. There, the sync changes nothing (KLD 0.070 with and without).
+  Upstream has since changed how the scheduler copies split inputs.
 - Diagnosis tip: `GGML_HEXAGON_BREAK_AFTER='.*'` ends the op batch after every op. If that fixes an accuracy
   problem, look for a batching or ordering bug rather than a kernel bug.
 

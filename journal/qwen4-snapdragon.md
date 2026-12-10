@@ -486,3 +486,8 @@ With MTP and `-ub 4096`, after the fix:
 
 Earlier KLD numbers on this page used 512-token chunks: one ubatch per decode, with the logits read in between, so
 they never hit the race.
+
+Upstream check (2026-12-10): upstream master f7c9e791 built with the Hexagon backend. On the same 12k-token test,
+KLD 0.070085 with and without the end-of-graph sync, bit for bit, so current upstream does not hit the race. Upstream
+reworked scheduler split-input copies after 918fe468 (#33256, #33716). Not yet tested: whether plain 918fe468 had
+the race, or whether something in this patch series introduced it.
