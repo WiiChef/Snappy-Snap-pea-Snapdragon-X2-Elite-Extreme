@@ -1,0 +1,59 @@
+From e9e71509959241caea278fb228bc38cff3625df1 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:10:25 -0500
+Subject: [PATCH 57/57] qwen4exp: LLAMA_LOCK_TOK_EMBD=1 locks the memory-mapped
+ token embedding in RAM
+
+Its 2 row reads per token waited on the SSD (~1.2 ms) once the NPU weights pushed the file pages out. Locked (417 MB,
+working set raised to match): first CPU split 1.2 ms -> 0.07 ms, n-gram gather 0.15 -> 0.6 ms; tg128 plain
+32.78/32.72 vs 32.05/31.98.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/qwen4exp.cpp | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 32494d99..23f68487 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,4 +1,12 @@
+ #include "models.h"
++
++#ifdef _WIN32
++#    define WIN32_LEAN_AND_MEAN
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#endif
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -1414,6 +1422,23 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+         if (prefetch) {
+             llama_prefetch_rows(ple, idx.data(), idx.size());
+             // the token embedding rows are memory-mapped too and get evicted under memory pressure
++            // LLAMA_LOCK_TOK_EMBD=1: lock the memory-mapped token embedding in RAM once, so its 2 random row reads per
++            // token never wait on the SSD when the NPU weights push the file pages out of the standby list
++            static const bool tok_lock = [&] {
++                if (!getenv("LLAMA_LOCK_TOK_EMBD") || !model.tok_embd || !model.tok_embd->data) return false;
++#ifdef _WIN32
++                const size_t n = ggml_nbytes(model.tok_embd);
++                SIZE_T wmin = 0, wmax = 0;
++                GetProcessWorkingSetSize(GetCurrentProcess(), &wmin, &wmax);
++                const BOOL ws = SetProcessWorkingSetSize(GetCurrentProcess(), wmin + n + (64u << 20), wmax + n + (64u << 20));
++                const BOOL lk = VirtualLock(model.tok_embd->data, n);
++                fprintf(stderr, "%s: lock token embedding %.0f MB: working set %d, lock %d (err %lu)\n", __func__, n / 1e6, (int) ws, (int) lk, lk ? 0ul : GetLastError());
++                return lk != 0;
++#else
++                return false;
++#endif
++            }();
++            (void) tok_lock;
+             static const bool tok_pf = getenv("LLAMA_TOK_PREFETCH") != nullptr;
+             if (tok_pf && ubatch->token && model.tok_embd) {
+                 llama_prefetch_rows(model.tok_embd, ubatch->token, ubatch->n_tokens);
+-- 
+2.55.0.windows.5
+

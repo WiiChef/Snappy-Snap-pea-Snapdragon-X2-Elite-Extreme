@@ -1,0 +1,67 @@
+From c035af4d62a1651d3cfe768a6f546cc916f59b92 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:36:28 -0500
+Subject: [PATCH 56/57] hexagon: CPU splits take up to 3 activation rows (MTP-2
+ verify)
+
+MTP-2 with the splits 41.8/39.4, 41.7/39.4 vs MTP-1 with the splits 44.6/42.6, 44.6/42.4 and MTP-2 without them
+40.7/38.1 (code/prose): the second draft is accepted too rarely, MTP-1 stays the config.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 2 +-
+ ggml/src/ggml-hexagon/htp/htp-ops.h    | 4 ++--
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index cf59da7e..d81af397 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2859,7 +2859,7 @@ static const void * hexagon_raw_expert(const ggml_tensor * tensor) {
+ 
+ // GGML_HEXAGON_CPU_DENSE_ROWS: activation rows the dense split takes (1 = decode only, 2 = also the MTP-1 verify)
+ static int64_t hexagon_cpu_dense_rows() {
+-    static const int64_t v = getenv("GGML_HEXAGON_CPU_DENSE_ROWS") ? std::max(1, std::min(2, atoi(getenv("GGML_HEXAGON_CPU_DENSE_ROWS")))) : 2;
++    static const int64_t v = getenv("GGML_HEXAGON_CPU_DENSE_ROWS") ? std::max(1, std::min(HTP_CPU_MOE_TOKENS, atoi(getenv("GGML_HEXAGON_CPU_DENSE_ROWS")))) : HTP_CPU_MOE_TOKENS;
+     return v;
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index d939ceda..30b1727b 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -207,7 +207,7 @@ enum htp_op_flags {
+ #define HTP_CPU_MOE_SEQ_PARAM (HTP_OP_MAX_PARAMS - 2)
+ #define HTP_CPU_MOE_COUNT_PARAM (HTP_OP_MAX_PARAMS - 1)
+ 
+-#define HTP_CPU_MOE_TOKENS 2   // 1-row decode or the 2-row MTP-1 verify
++#define HTP_CPU_MOE_TOKENS 3   // 1-row decode or the 2-3 row MTP verify
+ 
+ struct htp_cpu_moe_mailbox {
+     uint32_t ready[32];
+@@ -215,7 +215,7 @@ struct htp_cpu_moe_mailbox {
+     int32_t ids[HTP_CPU_MOE_TOKENS * HTP_CPU_MOE_ROUTES];   // [token][route]
+     uint32_t activation_f16;
+     uint32_t n_tok;
+-    uint32_t pad[14];
++    uint32_t pad[6];      // keeps activation[] 64-byte aligned with 3 tokens of ids
+     float activation[HTP_CPU_MOE_TOKENS][HTP_CPU_MOE_HIDDEN];
+     float output[HTP_CPU_MOE_MAX][HTP_CPU_MOE_HIDDEN];      // [token * k + j]: token-major CPU experts
+     // dense row split (GGML_HEXAGON_CPU_DENSE): the CPU computes the last rows of a 1-row tiled Q6_K MUL_MAT
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 4f4885b4..03da6be8 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -3119,7 +3119,7 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+             cpu_rows = (uint32_t) octx->op_params[HTP_CPU_MOE_COUNT_PARAM];
+             // 1-row decode or the 2-row MTP verify; the CPU writes its rows of each token back to back
+             const size_t act_bytes = (size_t) ne10 * act_elem_size * act_nrows;
+-            if (act_nrows > 2 || ne12 > 1 || ne13 > 1 || octx->ctx->mdev.count > 1 || !htp_tensor_is_tiled(src0) || (cpu_rows % 32) ||
++            if (act_nrows > HTP_CPU_MOE_TOKENS || ne12 > 1 || ne13 > 1 || octx->ctx->mdev.count > 1 || !htp_tensor_is_tiled(src0) || (cpu_rows % 32) ||
+                 cpu_rows >= src0_nrows || cpu_rows * act_nrows > HTP_CPU_MM_ROWS_MAX || act_bytes > HTP_CPU_MM_K_MAX * 4 ||
+                 cpu_t->size < sizeof(struct htp_cpu_moe_mailbox) || htp_tensor_is_extended(cpu_t)) {
+                 return HTP_STATUS_INVAL_PARAMS;
+-- 
+2.55.0.windows.5
+

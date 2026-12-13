@@ -1,0 +1,154 @@
+From c9853dc9291e8c2fcd2e00dd6f57263c707e9833 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:19:02 -0500
+Subject: [PATCH 54/57] q6t-bench: continuous kernel/stream mode, rpcmem
+ buffers; CPU split timing per op size
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp | 12 ++++-
+ scripts/snapdragon/q6t-bench.cpp      | 74 +++++++++++++++++++++++++--
+ 2 files changed, 82 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index 0e83ebbd..4b8b0162 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -270,7 +270,7 @@ struct pool {
+         uint32_t last = 0;
+         uint32_t g    = 0;
+         const bool prof = getenv("GGML_HEXAGON_CPU_MOE_PROF") != nullptr;
+-        double p0 = 0, p1 = 0, p2 = 0, p3 = 0, pd = 0, tq[4] = {}; int np = 0, nd = 0, ntq = 0; uint32_t tq_last = 0;
++        double p0 = 0, p1 = 0, p2 = 0, p3 = 0, pd = 0, tq[4] = {}, cus[2] = {}, cby[2] = {}; int cn[2] = {}; int np = 0, nd = 0, ntq = 0; uint32_t tq_last = 0;
+         const bool dbg = getenv("GGML_HEXAGON_CPU_MOE_DEBUG") != nullptr; int dbg_n = 0;
+         if (dbg) fprintf(stderr, "cpu-moe: leader up, k=%d threads=%d\n", k, n_threads);
+         while (!quit.load(std::memory_order_relaxed)) {
+@@ -315,6 +315,16 @@ struct pool {
+                 while (left1.load(std::memory_order_acquire) > 0) {}
+                 done->store(seq, std::memory_order_release);
+                 if (prof) {
++                    {   // per size class: CPU time and GB/s (big = more than 1000 column tiles, i.e. the output head)
++                        const int cls = job->dense[2] > 1000 ? 1 : 0;
++                        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++                        const double by = (double) job->dense[2] * job->dense[0] * (job->dense[3] == HEXAGON_CPU_DENSE_Q6K_TILED ? TILE : 2048);
++                        cus[cls] += us; cby[cls] += by; ++cn[cls];
++                        if (cn[0] + cn[1] >= 3000) {
++                            for (int c = 0; c < 2; ++c) if (cn[c]) fprintf(stderr, "cpu-mm: %s ops %.1f us each, %.1f GB/s\n", c ? "big" : "small", cus[c] / cn[c], cby[c] / cus[c] / 1e3);
++                            for (int c = 0; c < 2; ++c) { cus[c] = 0; cby[c] = 0; cn[c] = 0; }
++                        }
++                    }
+                     pd += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                     // the NPU's timing of the previous dense op (qtimer 19.2 MHz)
+                     const volatile uint32_t * tp = mb->dense_pad;
+diff --git a/scripts/snapdragon/q6t-bench.cpp b/scripts/snapdragon/q6t-bench.cpp
+index 68fbb78d..0255fce7 100644
+--- a/scripts/snapdragon/q6t-bench.cpp
++++ b/scripts/snapdragon/q6t-bench.cpp
+@@ -13,9 +13,46 @@
+ #include <cstring>
+ #include <thread>
+ #include <vector>
++#ifdef _WIN32
++#    define WIN32_LEAN_AND_MEAN
++#    include <windows.h>
++#endif
++
++// RPCMEM=flags: allocate the weights like ggml-hexagon does (rpcmem_alloc2, SYSTEM heap 25) instead of the heap
++static uint8_t * alloc_weights(size_t n) {
++#ifdef _WIN32
++    if (getenv("RPCMEM")) {
++        HMODULE h = LoadLibraryA("libcdsprpc.dll");
++        if (!h) h = LoadLibraryA(getenv("CDSPRPC"));
++        auto fn = h ? (void * (*)(int, uint32_t, size_t)) GetProcAddress(h, "rpcmem_alloc2") : nullptr;
++        if (fn) {
++            void * p = fn(25, (uint32_t) atoi(getenv("RPCMEM")), n);
++            printf("rpcmem_alloc2(25, %s, %zu) = %p\n", getenv("RPCMEM"), n, p);
++            if (p) return (uint8_t *) p;
++        }
++        printf("rpcmem unavailable, using the heap\n");
++    }
++#endif
++    return (uint8_t *) malloc(n);
++}
+ 
+ constexpr int TILE = 896;
+ constexpr int NKT  = 64;   // k = 2048 (gate/up shape: 2048 -> 512 rows)
++static int g_pf = 4;       // prefetch distance in tiles (env PF)
++
++// pure read stream over the same bytes: the DRAM limit for comparison
++static void vs(const uint8_t * t0, int n_kt, const int8_t *, const float *, float * y) {
++    uint32x4_t a = vdupq_n_u32(0), b = vdupq_n_u32(0);
++    const size_t n = (size_t) n_kt * TILE;
++    for (size_t i = 0; i < n; i += 64) {
++        __builtin_prefetch(t0 + i + g_pf * TILE);
++        a = veorq_u32(a, vld1q_u32((const uint32_t *) (t0 + i)));
++        b = veorq_u32(b, vld1q_u32((const uint32_t *) (t0 + i + 16)));
++        a = veorq_u32(a, vld1q_u32((const uint32_t *) (t0 + i + 32)));
++        b = veorq_u32(b, vld1q_u32((const uint32_t *) (t0 + i + 48)));
++    }
++    y[0] = (float) vgetq_lane_u32(veorq_u32(a, b), 0);
++}
+ 
+ #define Q6Q(L, sh_lo, H, sh_hi)                                                                                   \
+     vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                        \
+@@ -59,8 +96,8 @@ __attribute__((target("dotprod"))) static void v1(const uint8_t * t0, int n_kt,
+     for (int rg = 0; rg < 8; ++rg) f[rg] = vdupq_n_f32(0.0f);
+     for (int kt = 0; kt < n_kt; ++kt) {
+         const uint8_t * tt = t0 + (size_t) kt * TILE;
+-        __builtin_prefetch(tt + 4 * TILE);
+-        __builtin_prefetch(tt + 4 * TILE + 448);
++        __builtin_prefetch(tt + g_pf * TILE);
++        __builtin_prefetch(tt + g_pf * TILE + 448);
+         int32_t av[8];
+         memcpy(av, xq + kt * 32, 32);
+         const int8x16_t a0 = vreinterpretq_s8_s32(vdupq_n_s32(av[0])), a1 = vreinterpretq_s8_s32(vdupq_n_s32(av[1]));
+@@ -96,7 +133,8 @@ int main(int argc, char ** argv) {
+     const size_t mib = argc > 2 ? atoi(argv[2]) : 512;
+     const size_t per = (size_t) NKT * TILE;            // one 32-row column tile over k = 2048
+     const size_t n_ct = mib * 1024 * 1024 / per;
+-    std::vector<uint8_t> w(n_ct * per);
++    struct wbuf { uint8_t * p; size_t n; uint8_t * data() { return p; } size_t size() const { return n; } uint8_t & operator[](size_t i) { return p[i]; } };
++    wbuf w{ alloc_weights(n_ct * per), n_ct * per };
+     uint32_t s = 12345;
+     for (size_t i = 0; i < w.size(); ++i) { s = s * 1664525u + 1013904223u; w[i] = (uint8_t) (s >> 24); }
+     for (size_t c = 0; c < n_ct * NKT; ++c) {   // sane fp16 scales
+@@ -112,6 +150,36 @@ int main(int argc, char ** argv) {
+     double md = 0;
+     for (size_t i = 0; i < y0.size(); ++i) md = std::fmax(md, std::fabs(y0[i] - y1[i]) / (std::fabs(y0[i]) + 1e-3));
+     printf("v1 vs v0 max rel diff %.2e over %zu rows\n", md, y0.size());
++    if (getenv("PF")) g_pf = atoi(getenv("PF"));
++    // continuous mode (SECS=n, MODE=kernel|stream): report GB/s every second for n seconds, to overlap NPU decode
++    if (getenv("SECS")) {
++        const int secs = atoi(getenv("SECS"));
++        const bool stream = getenv("MODE") && !strcmp(getenv("MODE"), "stream");
++        auto f = stream ? vs : v1;
++        std::atomic<size_t> bytes{ 0 };
++        std::atomic<bool> stop{ false };
++        std::vector<std::thread> th;
++        for (int t = 0; t < nth; ++t) th.emplace_back([&, t] {
++            float y[32];
++            size_t c = (size_t) t * n_ct / nth;
++            while (!stop.load(std::memory_order_relaxed)) {
++                f(w.data() + c * per, NKT, xq, xs, y);
++                bytes.fetch_add(per, std::memory_order_relaxed);
++                if (++c == n_ct) c = 0;
++            }
++        });
++        size_t last = 0;
++        for (int i = 0; i < secs; ++i) {
++            std::this_thread::sleep_for(std::chrono::seconds(1));
++            const size_t b = bytes.load();
++            printf("%s %d thr pf %d: %.1f GB/s\n", stream ? "stream" : "kernel", nth, g_pf, (b - last) / 1e9);
++            fflush(stdout);
++            last = b;
++        }
++        stop = true;
++        for (auto & t : th) t.join();
++        return 0;
++    }
+     for (int v = 0; v < 2; ++v) {
+         auto f = v ? v1 : v0;
+         double best = 0;
+-- 
+2.55.0.windows.5
+

@@ -257,10 +257,10 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 | hc_up m=8192 k=256 N=1 | 29 | 120 | 62 | 16 |
 | hc_up N=2 | 30 | 550 | 79 | 21 |
 
-- **Split layout.** At load, rows become k int8 quants followed by k/32 fp16 scales: same size, a byte permutation. The scales broadcast with one vdelta each; controls come from `C:\NInfer\src\vdelta_solve.py`.
+- **Split layout.** At load, rows become k int8 quants followed by k/32 fp16 scales: same size, a byte permutation. The scales broadcast with one vdelta each; controls come from a small solver script.
 - **Scalar scale loads were the big trap.** Reading the scales as scalars from VTCM made the kernel about 500 us. Vector loads plus vdelta fixed it.
 - **Still compute-bound.** hc_up (k=256) loses to BF16: 8192 short rows, each with a reduction.
-- **Build gotcha.** Run `C:\NInfer\q4-build.ps1`, which wraps `build-npu-wt.cmd`. It signs libggml-htp.cat and copies the .so files to bin. Without it the old libraries run, and new unsigned ones fail with 0x80000406.
+- **Build gotcha.** Build with a wrapper around `build-npu-wt.cmd`. It signs libggml-htp.cat and copies the .so files to bin. Without it the old libraries run, and new unsigned ones fail with 0x80000406.
 - **Upstream (fetched 12-04, 157 commits newer than our 11-28 base):**
   - c2d2fc6a: online FWHT-32 rotation for HMX W8A8, quant-scale tensors, rms_norm+matmul fusion, and a matmul-ops.c split into 3 files (13.5k lines).
   - bd9a15f6: W8A8 rescale and GLU epilogue.
@@ -301,7 +301,7 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
 - Decision (user, 2026-12-04): dropped. Experiment code reverted (quant rotation, prism allowlist, graph rotation), Q6K-hc8rot.gguf deleted, binaries rebuilt stock. Stock Q6_K + MTP-1 remains the NPU config.
 
 ## 2026-12-04 — Stock Q6_K decode profile: kernels are at the DRAM roof
-- `GGML_HEXAGON_PROFILE=1` + `-v` (profile lines are debug level); aggregator `C:\NInfer\src\prof_tok1.py`.
+- `GGML_HEXAGON_PROFILE=1` + `-v` (profile lines are debug level); aggregated per token.
 - One decode token: NPU ops 28.4 ms inside a 29.4 ms batch (no gaps on the NPU). Wall ~34 ms plain.
   MUL_MAT 16.0, expert gate+up 4.4, expert down 2.4, q/k/v + shexp NX 1.9, GDN 1.0, everything else < 0.5.
 - Bandwidth per op: attn_qkv_gate 137 GB/s, output head 142, q/k/v 135, BF16 HC 135, ssm_out 125, experts 122,
@@ -334,7 +334,7 @@ Per-call times (test-backend-ops perf, us; BF16 / old flat Q8 dequant / new spli
   (20.0/19.3 and 17.7/17.4 vs 37.9/33.9). HVX stays.
 - MTP profile per step: main pass 2 rows ~41 ms NPU (plain ~31; the extra is mostly the second token's experts),
   draft ~3.4 ms of which its full 248k Q4_0 output head is ~2 ms.
-- `LLAMA_MTP_DRAFT_VOCAB=D:\llm\snappy-gh\scripts\npu\qwen4-draft-vocab-64k.txt` with MTP-1, alternating A/B:
+- `LLAMA_MTP_DRAFT_VOCAB=scripts\npu\qwen4-draft-vocab-64k.txt` with MTP-1, alternating A/B:
   base 37.7/34.4, 38.1/34.2; v64 39.4/36.0, 39.5/36.3 (+4–6%), acceptance identical, generated text byte-identical.
   32k (Qwen3.6 list) similar speed but lost acceptance on prose. **Adopt v64.**
 - Recommended config: Q6_K + `--spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0
@@ -491,3 +491,122 @@ Upstream check (2026-12-10): upstream master f7c9e791 built with the Hexagon bac
 KLD 0.070085 with and without the end-of-graph sync, bit for bit, so current upstream does not hit the race. Upstream
 reworked scheduler split-input copies after 918fe468 (#33256, #33716). Not yet tested: whether plain 918fe468 had
 the race, or whether something in this patch series introduced it.
+
+## 2026-12-12 — The "DRAM roof" is the NPU's own port limit: the CPU can stream another ~140 GB/s at the same time
+- Question from the user: Mac minis run faster, so something must be improvable.
+- llama-bench tg96, stock Q6_K on HTP (`-fa on -lm mmap`): alone 27.5 / 28.2 / 26.5 tok/s; with 8 CPU processes streaming
+  1 GB of arrays at the same time: 27.3 tok/s, while the CPU load sustained 140 GB/s (157 GB/s with the NPU idle).
+- So the NPU's ~137 GB/s is its port ceiling, not the memory's. X2 Elite Extreme (X2E94100, 48 GB on-package
+  LPDDR5X-9523, 192-bit) is rated 228 GB/s; measured combined NPU + CPU ~277 GB/s (the CPU figure is from numpy sum).
+  For reference M4 Pro is 273 GB/s, base M4 120.
+- Lever: run part of every decode step's weight streaming on the CPU *concurrently* with the NPU (llama.cpp's
+  scheduler runs backend splits one after another today, so -ot experts=CPU only adds time). Candidates: row-split
+  the big dense matmuls (MUL_MAT is 16 of 28.4 ms) or split the routed experts per layer between NPU and CPU. The risk
+  is sync cost per split. First step: measure one concurrent row-split matmul (NPU rows + CPU rows) end to end.
+- CORRECTION (same day, timestamped rerun): the first run's 50 s CPU load ended before llama-bench (which spends
+  ~3 min loading the 51 GB model) reached decode, so "277 GB/s combined" was wrong (above the 228 GB/s peak). With a
+  4-minute load covering the decode: NPU 26.4 tok/s (alone 27.0, -2%), CPU load 153 -> 85 GB/s during decode. Combined
+  ~222 GB/s, at the 228 GB/s peak. Headroom: ~85 GB/s on the CPU while the NPU runs flat out, i.e. weight streaming
+  could go up to ~1.6x; with the CPU kernel slower than a raw stream and per-split sync, expect ~1.2-1.35x.
+- GPU: same memory pool, so it adds no bandwidth the CPU can't already take; its OpenCL backend also repacks weights
+  into a second copy (no RAM for that: 51 GB model, 48 GB RAM) and was slower than the CPU on these MoE models.
+- Prior art: the Qwen3.6 CPU-split branch, d8d34951 (2026-12-03): NPU<->CPU mailbox + spinning host pool, NEON kernel
+  reading the NPU's tiled Q6_K directly (no weight copy), CPU takes k of 8 routed experts: +3-4% at k=2. Experts are
+  only 6.8 of 28.4 ms; the dense matmuls (16 ms) were never split.
+- Ported the CPU expert split onto the qwen4 tree: branch qwen4-split3 (qwen4 + c187cd04,
+  c3802193, d8d34951 + e7819e80), separate build, the production build untouched.
+  tg128 plain, Q6_K: NPU only 26.98; old kernel k=2 29.00, k=3 27.50, k=4 26.47; threads 10-17 barely matter.
+- q6t-bench (scripts/snapdragon/q6t-bench.cpp): the CPU kernel alone does 83 GB/s on 8 threads (17 on 1), so it was
+  not the limit; reordering to k-tiles-outer (each 896 B tile read once) gives 111 GB/s (35 on 1), bit-identical.
+  During NPU decode the same kernel on heap memory falls 75 -> 41-49 GB/s (6 threads): contention with the NPU.
+- With the new kernel (e7819e80): k=2/10 thr 29.15, **k=3/10 thr 29.41 (+9%)**, k=3/12 28.96, k=4/12 27.62. CPU share
+  runs at ~47 GB/s; experts alone cannot give more.
+- Not yet: KLD check (CPU side uses int8 activations per 32), MTP (the split only handles 1-row decode; production
+  MTP verify is 2 rows, so the trader gets nothing yet), dense row split (MUL_MAT 16 of 28 ms; needs a BF16 tiled
+  CPU kernel for the HC weights). Estimated further gain from a dense split at ~47 GB/s CPU share: ~+10-15%.
+
+## 2026-12-12 (evening) — NPU read cap measured; dense row split on the CPU (wt-split3 a9bd0d55)
+- **The NPU cannot read faster than ~145 GB/s.** test-backend-ops perf `TBO_BW=1` (0.25-1 GB buffers, burst power,
+  bus corner MAX, DDR perf mode, nothing else running): SUM_ROWS f32 1 GB read-only 144.9 GB/s; CPY / ADD with writes
+  151-164 GB/s (f32->f16 copy 163.5, f32 ADD 163.2). Reads cap at ~145 via DMA (matmuls) or HVX loads (SUM_ROWS);
+  only writes add on top. Weight streaming is ~100% reads, so the rest of the 228 GB/s must come from the CPU.
+  (Smaller CPY cases in the default perf list show ~165 GB/s on 9-24 MB buffers: partly system-cache hits.)
+- Per decode token (NPU only, profile): 29.3 ms of NPU ops, 1844 ops; MUL_MAT* 25.1 ms (~127 GB/s average over
+  3.2 GB), everything else ~4 ms (GDN 1.0). Host (GGML_HEXAGON_HOSTPROF=1): main graph wait 29.6 ms, ~2.1 ms of
+  CPU-side work before the 183-node graph (NPU idle), 183-node graph 1.25 ms; ~34 ms per token.
+- Dense row split (GGML_HEXAGON_CPU_DENSE=p): for 1-row tiled Q6_K MUL_MATs with >= 8192 rows (attn_qkv_gate, output
+  head, ple_key) the NPU stages the activation in the mailbox, signals, computes rows [0, n-c), waits for the CPU and
+  DMAs its c rows into dst. NPU-side timing per op at a balanced share: prep 2.4 us, rows ~68 us, wait ~15 us, copy
+  1 us. Splitting everything >= 2048 rows (ssm_out, attn_output, shexp down) or the f16-tiled HC matmuls was slower:
+  the ~15 us handoff costs more than the CPU rows save on 10-55 us ops.
+- Bug found on the way: a late pool worker could claim a task of the next job with the previous job's sizes and read
+  past the weights (segfault after ~100 tokens). Claims are now bound to the job generation.
+- CPU kernel prefetch distance matters under NPU contention: 4 tiles 28.45, 12 tiles 29.77, 24 tiles 29.33 (same split).
+- tg128, Q6_K, plain decode (noise about +-0.3): experts-only best 29.28; **experts=2 threads=12 dense=34-40 pf=8-12:
+  29.7-30.3 tok/s**; threads 10 or 14 and experts 1, 3 or 4 are worse. That is ~+12% over NPU-only (27.0) and ~97 GB/s
+  of effective weight streaming (3.2 GB/token): the CPU share still only gets ~50 GB/s of the ~85 the bus has left,
+  and every split op pays the handoff. The 228 GB/s peak is out of reach on this design; the practical ceiling with
+  NPU at 145 + CPU at ~50 and per-op sync looks like ~31-33 tok/s.
+- KLD (decode path: llama-perplexity -ub 1, 8 chunks, vs CPU Q6_K logits): split off 0.0406 +- 0.003 (top 95.3%),
+  split on (experts=2 threads=12 dense=34 pf=12) 0.0376 +- 0.002 (top 95.7%). No accuracy cost.
+- Not done: MTP (2-row verify; neither split handles it, so the trader's MTP config gets nothing yet), the ~2.1 ms of
+  host work per token before the small graph, small-op fusion (~3-4 ms of NPU time in ~1300 non-matmul ops).
+- Host gap (wt-split3 cac7614a, GGML_SCHED_TIMING=1): the CPU split before the NPU graph is the PLE n-gram GET_ROWS
+  waiting on SSD reads (the 21.8 GB table is not resident beside ~29 GB of NPU weights; llama-bench's random tokens
+  are the worst case). Row prefetch off: 5.4 ms; async (default): ~1.9 ms; sync: moved into set_inputs, same speed.
+  The per-tap PLE conv kernel CONT/CAST also split the graph CPU/NPU four times per token; it is now built once at the
+  start of the graph. LLAMA_PLE_LATE=1 puts the gather where layer 1 needs it, so the prefetch overlaps NPU layer 0:
+  30.96 vs 30.82 (x2). Token-embedding prefetch (LLAMA_TOK_PREFETCH=1): no gain. CPU backend -t 1 instead of 8:
+  ~+0.1 and it frees cores for the split pool.
+- Final plain decode config: LLAMA_PLE_LATE=1, -t 1, GGML_HEXAGON_CPU_EXPERTS=2 GGML_HEXAGON_CPU_THREADS=12
+  GGML_HEXAGON_CPU_DENSE=34 GGML_HEXAGON_CPU_PF=12: **31.0-31.3 tok/s** (NPU only 27.0, +15%), KLD 0.0361 (top 95.8%)
+  vs 0.0406 split off. Effective weight streaming ~100 GB/s of the 228 peak: the NPU's matmuls run at its ~137-145
+  read cap, the CPU share gets ~50 GB/s while the NPU streams, and each split op still waits ~20 us for the CPU.
+  What is left is below the noise of single A/B runs; the MTP (2-row) path is the next real gain for the trader.
+- Correction (c37fc214 runs): GGML_HEXAGON_CPU_DENSE_F16 defaulted to the dense percentage, so the 31.0-31.3 runs
+  also split the 78 HC up matmuls (f16 tiles, 8192 rows). With them on the NPU: 31.69/31.75 vs 31.10/31.07; now the
+  default. Pinning the pool to the 12 Prime cores (GGML_HEXAGON_CPU_PIN=1): worse and noisier. Dense share sweep:
+  25/28/31/34% -> 32.05/32.07/32.06/31.93; at 28% the NPU waits ~5 us per split op.
+- **Best plain decode: ~32.1 tok/s** (NPU only 27.0, +19%), ~103 GB/s of effective weight streaming.
+  Config: LLAMA_PLE_LATE=1, -t 1, GGML_HEXAGON_CPU_EXPERTS=2 GGML_HEXAGON_CPU_THREADS=12 GGML_HEXAGON_CPU_DENSE=28
+  GGML_HEXAGON_CPU_PF=12. KLD measured at dense=34 (same code path): 0.0361.
+- Where the CPU share is capped (q6t-bench continuous mode, 12 threads, 1 GB):
+  - Idle machine: Q6_K kernel 187-207 GB/s, plain read stream 199-230 GB/s (the earlier 153 GB/s "CPU alone" was low).
+    rpcmem buffers (the NPU's own, rpcmem_alloc2 SYSTEM heap) read at 164-203 GB/s: the mapping is not the problem.
+  - During NPU decode: kernel 99-112, stream 95-104 GB/s, while the NPU slowed from ~30 to ~36 ms/token. The kernel is
+    DRAM-bound, not compute-bound.
+  - In the split, both the 126 us attn_qkv_gate shares and the 2.5 ms output-head share run at ~49 GB/s: when the NPU
+    and CPU stream at the same instant the memory controller gives the CPU ~50 and the NPU most of its ~135
+    (~185-190 GB/s combined). The 100 GB/s above is an average over the NPU's idle phases.
+- So the practical ceiling for this design is ~185-190 GB/s while both stream, and only the split ops overlap.
+  Current best ~32.1 tok/s = ~103 GB/s of effective weight streaming per token.
+- **MTP-1 support (wt-split3 36bd201b):** dense and expert splits now take the 2-row verify (env *_ROWS, default 2).
+  llama-server, MTP-1 + 64k draft vocab, 256 tokens, code / prose, alternating rounds:
+  | Config | Code | Prose |
+  |---|---|---|
+  | split off | 42.9, 42.7 | 38.9, 39.0 |
+  | dense split, 1-row passes only | 42.7, 42.7 | 41.3, 41.0 |
+  | dense split incl. 2-row verify | 43.9, 44.0 | 41.1, 41.2 |
+  | dense + expert split, both 2-row | **44.5, 44.7** | **42.4, 42.6** |
+  +4% code, +9% prose (part of prose is draft acceptance: the CPU's int8 activations change the text slightly).
+  KLD with -ub 2 (2-row path): split off 0.0375, split on 0.0371 (top 95.7 / 95.9%). Text coherent.
+  At 44.6 tok/s the trader's config streams the equivalent of ~143 GB/s of per-token weights.
+- MTP-2 (3-row verify, splits extended to 3 rows): with splits 41.8/39.4, 41.7/39.4; without 40.7/38.1; MTP-1 with
+  splits 44.6/42.6, 44.6/42.4 (code/prose). Second draft accepted too rarely (134/175 vs 123/132): MTP-1 stays.
+- Split size threshold re-test with the current build: GGML_HEXAGON_CPU_DENSE_MIN 8192 / 2048 / 4096 / 8192 / 2048
+  -> 32.03 / 32.05 / 32.05 / 32.14 / 32.07 (30 vs 109 split matmuls per token). The extra splits' savings now equal
+  their handoff cost: plain decode has plateaued at ~32.1 tok/s on this design.
+- LLAMA_LOCK_TOK_EMBD=1 (cac... -> HEAD): VirtualLock of the 417 MB memory-mapped token embedding. Plain tg128 (random
+  tokens) 32.78/32.72 vs 32.05/31.98 (+2.3%): first CPU split 1.2 -> 0.07 ms. MTP-1 on real text 44.6-44.7/42.6 vs
+  44.5/42.4 (+0.3%): real text keeps those rows resident anyway. Kept in the recommended config.
+- **Final recommended config (wt-split3):** LLAMA_PLE_LATE=1 LLAMA_LOCK_TOK_EMBD=1, llama -t 1,
+  GGML_HEXAGON_CPU_EXPERTS=2 GGML_HEXAGON_CPU_THREADS=12 GGML_HEXAGON_CPU_DENSE=28 GGML_HEXAGON_CPU_PF=12.
+  Plain ~32.7 tok/s (NPU only 27.0, +21%); MTP-1 + 64k vocab 44.6 / 42.6 (production-config baseline 42.8 / 39.0).
+
+### 2026-12-13: server config check
+
+- Same arguments as a long-running server (`-c 65536 -b 4096 -ub 4096`, MTP-1, 64k draft vocab, row prefetch off).
+  Decode on a 3.3k-token summary: 32.6 / 34.1 NPU only, 35.2-35.5 with the split. Code: 37.6 / 38.5 -> 40.1-40.3.
+  Prose: 28.6 / 28.0 -> 33.9-34.3. Output text matches.
+- `-t 1` halves prefill (279 -> 125 tok/s, 3.3k tokens): the prompt graph's CPU ops need the threads. `-t 1 -tb 8`
+  and `-t 8` are equal on both (decode within 1%, prefill 267-271), so the recommended flags are `-t 1 -tb 8`.

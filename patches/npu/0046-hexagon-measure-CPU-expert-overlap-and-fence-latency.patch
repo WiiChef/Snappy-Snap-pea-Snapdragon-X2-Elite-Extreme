@@ -1,0 +1,428 @@
+From 285bdfc38374592fc6afacc834c0679ddecbe654 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:11:36 -0500
+Subject: [PATCH 46/57] hexagon : measure CPU expert overlap and fence latency
+
+Assisted-by: Codex
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp   |  45 ++++
+ ggml/src/ggml-hexagon/htp/main.c         |  22 ++
+ scripts/snapdragon/cpu-split-compile.cmd |   6 +
+ scripts/snapdragon/cpu-split-measure.cpp | 262 +++++++++++++++++++++++
+ scripts/snapdragon/cpu-split-run.ps1     |  29 +++
+ 5 files changed, 364 insertions(+)
+ create mode 100644 scripts/snapdragon/cpu-split-compile.cmd
+ create mode 100644 scripts/snapdragon/cpu-split-measure.cpp
+ create mode 100644 scripts/snapdragon/cpu-split-run.ps1
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 19693a0d..52105644 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3718,8 +3718,53 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
+     return &dev_ctx->buffer_type;
+ }
+ 
++static size_t ggml_backend_hexagon_measure_fence(ggml_backend_t backend, bool invalidate, double * samples, size_t count) {
++    if (!getenv("GGML_HEXAGON_MEASURE_CPU_SPLIT") || count == 0 || count > 256) {
++        return 0;
++    }
++    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
++    sess->flush_sync(true);
++    auto * slots = sess->alloc_fence(2);
++    auto * flag = reinterpret_cast<std::atomic<uint32_t> *>(slots);
++    auto * ack = reinterpret_cast<std::atomic<uint32_t> *>(slots + HTP_FENCE_SLOT_SIZE);
++    flag->store(0, std::memory_order_relaxed);
++    ack->store(UINT32_MAX, std::memory_order_relaxed);
++
++    auto tensor = sess->make_fence_tensor(slots, 2);
++    htp_opnode fence_node(HTP_OP_FENCE);
++    auto * node = fence_node.add_dummy(tensor);
++    node->op = GGML_OP_NONE;
++    node->src[0] = node;
++    node->op_params[0] = count;
++    node->op_params[1] = invalidate ? 2 : 3;
++    fence_node.init(node);
++    sess->enqueue_op(fence_node);
++    sess->flush_async();
++
++    using clock = std::chrono::steady_clock;
++    const auto deadline = clock::now() + std::chrono::milliseconds(100);
++    size_t completed = 0;
++    while (ack->load(std::memory_order_acquire) != 0 && clock::now() < deadline) {}
++    for (; completed < count && clock::now() < deadline; ++completed) {
++        const uint32_t seq = completed + 1;
++        const auto start = clock::now();
++        flag->store(seq, std::memory_order_release);
++        while (ack->load(std::memory_order_acquire) != seq && clock::now() < deadline) {}
++        if (ack->load(std::memory_order_acquire) != seq) {
++            break;
++        }
++        samples[completed] = std::chrono::duration<double, std::micro>(clock::now() - start).count();
++    }
++    sess->flush_sync(true);
++    sess->free_fence(slots, 2);
++    return completed;
++}
++
+ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_hexagon_measure_fence") == 0 && getenv("GGML_HEXAGON_MEASURE_CPU_SPLIT")) {
++        return (void *) ggml_backend_hexagon_measure_fence;
++    }
+     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+         return (void *) ggml_backend_hexagon_split_buffer_type;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 613a8765..1b7c3315 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -896,6 +896,28 @@ static int op_fence(struct htp_ops_context * octx) {
+         return octx->status;
+     }
+ 
++    if (mode == 2 || mode == 3) {
++        atomic_uint * ack = htp_mdev_fence_slot(sync_fence, 1);
++        const uint64_t start = HAP_perf_get_qtimer_count();
++        htp_fence_write(ack, 0, HTP_STATUS_OK);
++        for (uint32_t i = 1; i <= seq; i++) {
++            uint32_t value;
++            do {
++                if (mode == 2) {
++                    uint32_t status;
++                    htp_fence_read(sync_fence, &value, &status);
++                } else {
++                    value = atomic_load(sync_fence);
++                }
++                if (HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start) > 50000) {
++                    return HTP_STATUS_OK;
++                }
++            } while (value != i);
++            htp_fence_write(ack, i, HTP_STATUS_OK);
++        }
++        return HTP_STATUS_OK;
++    }
++
+     int status = HTP_STATUS_OK;
+     uint64_t spins = 0;
+     while (1) {
+diff --git a/scripts/snapdragon/cpu-split-compile.cmd b/scripts/snapdragon/cpu-split-compile.cmd
+new file mode 100644
+index 00000000..612c7c49
+--- /dev/null
++++ b/scripts/snapdragon/cpu-split-compile.cmd
+@@ -0,0 +1,6 @@
++@echo off
++call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" arm64 >nul
++setlocal
++set "B=%~1"
++if not defined B set "B=%~dp0..\..\build"
++clang-cl /nologo /O2 /EHsc /std:c++17 /I"%~dp0..\..\ggml\include" "%~dp0cpu-split-measure.cpp" /Fo"%B%\cpu-split-measure.obj" /Fe"%B%\bin\cpu-split-measure.exe" /link "%B%\ggml\src\ggml.lib" "%B%\ggml\src\ggml-base.lib" "%B%\ggml\src\ggml-cpu.lib"
+diff --git a/scripts/snapdragon/cpu-split-measure.cpp b/scripts/snapdragon/cpu-split-measure.cpp
+new file mode 100644
+index 00000000..4fcaaab3
+--- /dev/null
++++ b/scripts/snapdragon/cpu-split-measure.cpp
+@@ -0,0 +1,262 @@
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "gguf.h"
++
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++using clock_type = std::chrono::steady_clock;
++constexpr int layers = 40;
++constexpr int hidden = 2048;
++constexpr int ffn = 512;
++
++static double elapsed(clock_type::time_point start) {
++    return std::chrono::duration<double, std::micro>(clock_type::now() - start).count();
++}
++
++static void report(const char * label, std::vector<double> samples) {
++    if (samples.empty()) {
++        printf("%s: no samples\n", label);
++        return;
++    }
++    std::sort(samples.begin(), samples.end());
++    printf("%s: n=%zu p50=%.2f p95=%.2f us\n", label, samples.size(),
++           samples[samples.size()/2], samples[samples.size()*95/100]);
++}
++
++struct model_weights {
++    HANDLE file;
++    HANDLE mapping;
++    const char * base;
++    gguf_context * metadata;
++
++    explicit model_weights(const char * path) {
++        file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
++        GGML_ASSERT(file != INVALID_HANDLE_VALUE);
++        mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
++        GGML_ASSERT(mapping);
++        base = static_cast<const char *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
++        metadata = gguf_init_from_file(path, {true, nullptr});
++        GGML_ASSERT(base && metadata);
++    }
++
++    const char * get(int layer, const char * kind) const {
++        char name[96];
++        snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", layer, kind);
++        const auto id = gguf_find_tensor(metadata, name);
++        GGML_ASSERT(id >= 0 && gguf_get_tensor_type(metadata, id) == GGML_TYPE_Q6_K);
++        return base + gguf_get_data_offset(metadata) + gguf_get_tensor_offset(metadata, id);
++    }
++
++    ~model_weights() {
++        gguf_free(metadata);
++        UnmapViewOfFile(base);
++        CloseHandle(mapping);
++        CloseHandle(file);
++    }
++};
++
++struct workload {
++    ggml_context * ctx = ggml_init({8*1024*1024, nullptr, true});
++    ggml_backend_buffer_t buffer;
++    std::array<ggml_cgraph *, layers> layer_graphs;
++    ggml_cgraph * stream = ggml_new_graph_custom(ctx, 1024, false);
++
++    workload(const model_weights & weights, ggml_backend_t backend, int k, bool dsp) {
++        std::array<std::array<ggml_tensor *, 3>, layers> matrices;
++        std::array<ggml_tensor *, layers> inputs, ids;
++        for (int i = 0; i < layers; ++i) {
++            matrices[i] = {
++                ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, hidden, ffn, k),
++                ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, hidden, ffn, k),
++                ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, ffn, hidden, k),
++            };
++            inputs[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, 1, 1);
++            ids[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, 1);
++            auto * gate = ggml_mul_mat_id(ctx, matrices[i][0], inputs[i], ids[i]);
++            auto * up   = ggml_mul_mat_id(ctx, matrices[i][1], inputs[i], ids[i]);
++            auto * swiglu = ggml_swiglu_split(ctx, gate, up);
++            auto * result = ggml_mul_mat_id(ctx, matrices[i][2], swiglu, ids[i]);
++            layer_graphs[i] = ggml_new_graph_custom(ctx, 32, false);
++            ggml_build_forward_expand(layer_graphs[i], result);
++            if (dsp) {
++                ggml_build_forward_expand(stream, result);
++            }
++        }
++        const char * kinds[] = {"gate", "up", "down"};
++        if (!dsp) {
++            for (int i = 0; i < layers; ++i) {
++                for (int j = 0; j < 3; ++j) {
++                    auto * matrix = matrices[i][j];
++                    matrix->data = const_cast<char *>(weights.get(i, kinds[j]) + (64 + i)*matrix->nb[2]);
++                }
++            }
++        }
++        buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        GGML_ASSERT(buffer);
++        for (int i = 0; i < layers; ++i) {
++            if (dsp) {
++                for (int j = 0; j < 3; ++j) {
++                    auto * matrix = matrices[i][j];
++                    ggml_backend_tensor_set(matrix, weights.get(i, kinds[j]) + i*matrix->nb[2], 0, ggml_nbytes(matrix));
++                }
++            }
++            std::array<float, hidden> input;
++            for (int j = 0; j < hidden; ++j) {
++                input[j] = std::sin(0.1f * (i + j));
++            }
++            std::vector<int32_t> selected(k);
++            for (int j = 0; j < k; ++j) {
++                selected[j] = j;
++            }
++            ggml_backend_tensor_set(inputs[i], input.data(), 0, sizeof(input));
++            ggml_backend_tensor_set(ids[i], selected.data(), 0, k*sizeof(int32_t));
++        }
++    }
++
++    ~workload() {
++        ggml_backend_buffer_free(buffer);
++        ggml_free(ctx);
++    }
++};
++
++int main(int argc, char ** argv) {
++    if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "queue-only") != 0)) {
++        fprintf(stderr, "usage: %s MODEL [queue-only]\n", argv[0]);
++        return 1;
++    }
++    setvbuf(stdout, nullptr, _IONBF, 0);
++    ggml_backend_load_all();
++    auto * dev = ggml_backend_dev_by_name("HTP0");
++    GGML_ASSERT(dev);
++    auto * dsp = ggml_backend_dev_init(dev, nullptr);
++    GGML_ASSERT(dsp);
++
++    auto * ctx = ggml_init({1024*1024, nullptr, true});
++    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
++    auto * output = ggml_add(ctx, input, input);
++    auto * graph = ggml_new_graph_custom(ctx, 16, false);
++    ggml_build_forward_expand(graph, output);
++    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, dsp);
++    GGML_ASSERT(buf);
++    float values[32] = {};
++    ggml_backend_tensor_set(input, values, 0, sizeof(values));
++    std::vector<double> queue;
++    for (int i = 0; i < 450; ++i) {
++        const auto start = clock_type::now();
++        GGML_ASSERT(ggml_backend_graph_compute(dsp, graph) == GGML_STATUS_SUCCESS);
++        if (i >= 50) {
++            queue.push_back(elapsed(start));
++        }
++    }
++    report("queue single ADD", queue);
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++
++    using fence_fn = size_t (*)(ggml_backend_t, bool, double *, size_t);
++    auto fence = reinterpret_cast<fence_fn>(ggml_backend_reg_get_proc_address(
++        ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_measure_fence"));
++    if (fence) {
++        for (bool invalidate : {true, false}) {
++            std::vector<double> samples, batch(128);
++            for (int i = 0; i < 6; ++i) {
++                const auto n = fence(dsp, invalidate, batch.data(), batch.size());
++                samples.insert(samples.end(), batch.begin(), batch.begin() + n);
++            }
++            report(invalidate ? "shared flag ping/ack invalidate" : "shared flag ping/ack cached", samples);
++        }
++    }
++
++    if (argc == 3) {
++        ggml_backend_free(dsp);
++        return 0;
++    }
++
++    auto * cpu = ggml_backend_cpu_init();
++    auto * started = ggml_backend_event_new(dev);
++    GGML_ASSERT(started);
++    {
++        const model_weights weights(argv[1]);
++        for (int k : {1, 2, 3, 4}) {
++            workload dsp_work(weights, dsp, 8 - k, true);
++            workload cpu_work(weights, cpu, k, false);
++            std::vector<double> dsp_alone;
++            for (int i = 0; i < 8; ++i) {
++                const auto start = clock_type::now();
++                GGML_ASSERT(ggml_backend_graph_compute(dsp, dsp_work.stream) == GGML_STATUS_SUCCESS);
++                if (i >= 2) {
++                    dsp_alone.push_back(elapsed(start) / layers);
++                }
++            }
++            char label[128];
++            snprintf(label, sizeof(label), "DSP k=%d solo per layer", 8-k);
++            report(label, dsp_alone);
++            for (int threads : {1, 2, 4, 8, 12, 16, 18}) {
++                auto params = ggml_threadpool_params_default(threads);
++                auto * pool = ggml_threadpool_new(&params);
++                GGML_ASSERT(pool);
++                auto plan = ggml_graph_plan(cpu_work.layer_graphs[0], threads, pool);
++                std::vector<uint8_t> scratch(plan.work_size);
++                plan.work_data = scratch.data();
++                std::vector<double> solo, contended, overlap;
++                for (int pass = 0; pass < 9; ++pass) {
++                    for (int i = 0; i < layers; ++i) {
++                        const auto start = clock_type::now();
++                        GGML_ASSERT(ggml_graph_compute(cpu_work.layer_graphs[i], &plan) == GGML_STATUS_SUCCESS);
++                        if (pass > 0) {
++                            solo.push_back(elapsed(start));
++                        }
++                    }
++                    const auto stream_start = clock_type::now();
++                    ggml_backend_event_record(started, dsp);
++                    GGML_ASSERT(ggml_backend_graph_compute_async(dsp, dsp_work.stream) == GGML_STATUS_SUCCESS);
++                    ggml_backend_event_synchronize(started);
++                    // Sample at the start of the 40-layer stream, while the DSP is active.
++                    for (int j = 0; j < 4; ++j) {
++                        const int layer = (pass*4 + j) % layers;
++                        const auto start = clock_type::now();
++                        GGML_ASSERT(ggml_graph_compute(cpu_work.layer_graphs[layer], &plan) == GGML_STATUS_SUCCESS);
++                        if (pass > 0) {
++                            contended.push_back(elapsed(start));
++                        }
++                    }
++                    ggml_backend_synchronize(dsp);
++                    if (pass > 0) {
++                        overlap.push_back(elapsed(stream_start) / layers);
++                    }
++                }
++                ggml_threadpool_free(pool);
++                snprintf(label, sizeof(label), "CPU k=%d threads=%d solo", k, threads);
++                report(label, solo);
++                snprintf(label, sizeof(label), "CPU k=%d threads=%d contended", k, threads);
++                report(label, contended);
++                snprintf(label, sizeof(label), "DSP k=%d threads=%d overlap per layer (4 of 40 CPU FFNs)", 8-k, threads);
++                report(label, overlap);
++            }
++        }
++        workload full(weights, dsp, 8, true);
++        std::vector<double> baseline;
++        for (int i = 0; i < 10; ++i) {
++            const auto start = clock_type::now();
++            GGML_ASSERT(ggml_backend_graph_compute(dsp, full.stream) == GGML_STATUS_SUCCESS);
++            if (i >= 2) {
++                baseline.push_back(elapsed(start) / layers);
++            }
++        }
++        report("DSP k=8 solo per layer", baseline);
++    }
++    ggml_backend_event_free(started);
++    ggml_backend_free(cpu);
++    ggml_backend_free(dsp);
++}
+diff --git a/scripts/snapdragon/cpu-split-run.ps1 b/scripts/snapdragon/cpu-split-run.ps1
+new file mode 100644
+index 00000000..bf36b8b1
+--- /dev/null
++++ b/scripts/snapdragon/cpu-split-run.ps1
+@@ -0,0 +1,29 @@
++param(
++    [switch]$Blocking,
++    [string]$Build = 'build',
++    [string]$Model = 'model.gguf'
++)
++$ErrorActionPreference = 'Stop'
++$bin = Join-Path $Build 'bin'
++$env:GGML_HEXAGON_MEASURE_CPU_SPLIT = '1'
++$env:GGML_HEXAGON_OPPOLL = if ($Blocking) { '0' } else { '50' }
++$stdout = Join-Path $Build ('cpu-split-' + $env:GGML_HEXAGON_OPPOLL + '.out.log')
++$stderr = Join-Path $Build ('cpu-split-' + $env:GGML_HEXAGON_OPPOLL + '.err.log')
++if (!(Test-Path (Join-Path $bin 'libggml-htp.cat'))) { throw 'Signed DSP build missing' }
++$global:LASTEXITCODE = 0  # nothing else may use the NPU during the measurement
++if ($LASTEXITCODE) { throw 'Could not acquire NPU lock' }
++try {
++    Get-Process -Name llama-* -ErrorAction SilentlyContinue | Stop-Process -Force
++    $arguments = @('"' + $Model + '"')
++    if ($Blocking) { $arguments += 'queue-only' }
++    $run = Start-Process -FilePath (Join-Path $bin 'cpu-split-measure.exe') -ArgumentList $arguments -WorkingDirectory $bin -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
++    if (!$run.WaitForExit(150000)) {
++        Stop-Process -Id $run.Id -Force -ErrorAction SilentlyContinue
++        throw 'NPU measurement timed out'
++    }
++    Get-Content $stdout
++    Get-Content $stderr -Tail 25
++    if ($run.ExitCode -ne 0) { throw "NPU measurement exited with code $($run.ExitCode)" }
++} finally {
++    # nothing to release
++}
+-- 
+2.55.0.windows.5
+

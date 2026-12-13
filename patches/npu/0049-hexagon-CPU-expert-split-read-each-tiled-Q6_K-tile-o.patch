@@ -1,0 +1,244 @@
+From e7819e802ccf344e8839faae2883ddac96087742 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:34:09 -0500
+Subject: [PATCH 49/57] hexagon: CPU expert split - read each tiled Q6_K tile
+ once (k tiles outer)
+
+q6t-bench: 1 thread 17 -> 35 GB/s, 8 threads 83 -> 111 GB/s, bit-identical. qwen4 Q6_K tg128 on HTP:
+NPU only 26.98, CPU_EXPERTS=3 THREADS=10 29.41 (+9%; old kernel best was k=2 29.00). During decode the CPU
+kernel is held to ~45-50 GB/s by contention with the NPU's own streaming. Single-row decode only (MTP verify
+rows skip the split).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp |  62 +++++++-----
+ scripts/snapdragon/q6t-bench.cpp      | 132 ++++++++++++++++++++++++++
+ 2 files changed, 168 insertions(+), 26 deletions(-)
+ create mode 100644 scripts/snapdragon/q6t-bench.cpp
+
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index 11f7c7e2..9537f5e1 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -43,44 +43,54 @@ inline void quant32(const float * x, int n, int8_t * q, float * s) {
+     }
+ }
+ 
+-// y[32 rows of column tile ct] = W x for a tiled Q6_K matrix with k = n_kt * 32
++// y[32 rows of column tile ct] = W x for a tiled Q6_K matrix with k = n_kt * 32. k tiles outer, row groups inner:
++// each 896-byte tile is read once, front to back (the old row-group-outer order visited every tile 8 times; q6t-bench:
++// 1 thread 17 -> 35 GB/s, 8 threads 83 -> 111 GB/s, results bit-identical).
++#define Q6Q(L, sh_lo, H, sh_hi)                                                                                   \
++    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                        \
++                                          vshlq_n_u8(vandq_u8((sh_hi) ? vshrq_n_u8(H, (sh_hi) ? (sh_hi) : 1) : H, m2), 4))), \
++             o32)
+ __attribute__((target("dotprod")))
+ void q6t_ct(const uint8_t * w, int n_kt, int ct, const int8_t * xq, const float * xs, float * y) {
+     const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
+     const int8x16_t  o32 = vdupq_n_s8(32);
+     const uint8_t *  t0 = w + (size_t) ct * n_kt * TILE;
+-    for (int rg = 0; rg < 8; ++rg) {
+-        float32x4_t facc = vdupq_n_f32(0.0f);
+-        for (int kt = 0; kt < n_kt; ++kt) {
+-            const uint8_t * t = t0 + (size_t) kt * TILE + rg * 16;
++    float32x4_t f[8];
++    for (int rg = 0; rg < 8; ++rg) f[rg] = vdupq_n_f32(0.0f);
++    for (int kt = 0; kt < n_kt; ++kt) {
++        const uint8_t * tt = t0 + (size_t) kt * TILE;
++        __builtin_prefetch(tt + 4 * TILE);
++        __builtin_prefetch(tt + 4 * TILE + 448);
++        int32_t av[8];
++        memcpy(av, xq + kt * 32, 32);
++        const int8x16_t a0 = vreinterpretq_s8_s32(vdupq_n_s32(av[0])), a1 = vreinterpretq_s8_s32(vdupq_n_s32(av[1]));
++        const int8x16_t a2 = vreinterpretq_s8_s32(vdupq_n_s32(av[2])), a3 = vreinterpretq_s8_s32(vdupq_n_s32(av[3]));
++        const int8x16_t a4 = vreinterpretq_s8_s32(vdupq_n_s32(av[4])), a5 = vreinterpretq_s8_s32(vdupq_n_s32(av[5]));
++        const int8x16_t a6 = vreinterpretq_s8_s32(vdupq_n_s32(av[6])), a7 = vreinterpretq_s8_s32(vdupq_n_s32(av[7]));
++        const float x = xs[kt];
++        const uint16_t * sc = (const uint16_t *) (tt + 768);
++#pragma clang loop unroll(full)
++        for (int rg = 0; rg < 8; ++rg) {
++            const uint8_t * t = tt + rg * 16;
+             const uint8x16_t L0 = vld1q_u8(t), L1 = vld1q_u8(t + 128), L2 = vld1q_u8(t + 256), L3 = vld1q_u8(t + 384);
+             const uint8x16_t H0 = vld1q_u8(t + 512), H1 = vld1q_u8(t + 640);
+-            const int8_t * a = xq + kt * 32;
+-            int32_t av[8];
+-            memcpy(av, a, 32);
+-#define Q6Q(L, sh_lo, H, sh_hi)                                                                                     \
+-    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                          \
+-                                          vshlq_n_u8(vandq_u8((sh_hi) ? vshrq_n_u8(H, (sh_hi) ? (sh_hi) : 1) : H, m2), 4))), \
+-             o32)
+-            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+-            acc0 = vdotq_s32(acc0, Q6Q(L0, 0, H0, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[0])));
+-            acc0 = vdotq_s32(acc0, Q6Q(L0, 1, H0, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[1])));
+-            acc0 = vdotq_s32(acc0, Q6Q(L1, 0, H0, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[2])));
+-            acc0 = vdotq_s32(acc0, Q6Q(L1, 1, H0, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[3])));
+-            acc1 = vdotq_s32(acc1, Q6Q(L2, 0, H1, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[4])));
+-            acc1 = vdotq_s32(acc1, Q6Q(L2, 1, H1, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[5])));
+-            acc1 = vdotq_s32(acc1, Q6Q(L3, 0, H1, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[6])));
+-            acc1 = vdotq_s32(acc1, Q6Q(L3, 1, H1, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[7])));
+-#undef Q6Q
+-            const uint16_t * sc = (const uint16_t *) (t0 + (size_t) kt * TILE + 768);
++            int32x4_t c0 = vdotq_s32(vdupq_n_s32(0), Q6Q(L0, 0, H0, 0), a0);
++            int32x4_t c1 = vdotq_s32(vdupq_n_s32(0), Q6Q(L0, 1, H0, 2), a1);
++            c0 = vdotq_s32(c0, Q6Q(L1, 0, H0, 4), a2);
++            c1 = vdotq_s32(c1, Q6Q(L1, 1, H0, 6), a3);
++            int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), Q6Q(L2, 0, H1, 0), a4);
++            int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), Q6Q(L2, 1, H1, 2), a5);
++            d0 = vdotq_s32(d0, Q6Q(L3, 0, H1, 4), a6);
++            d1 = vdotq_s32(d1, Q6Q(L3, 1, H1, 6), a7);
+             const float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + rg * 4)));
+             const float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + 32 + rg * 4)));
+-            const float32x4_t p  = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(acc0), s0), vcvtq_f32_s32(acc1), s1);
+-            facc = vmlaq_n_f32(facc, p, xs[kt]);
++            const float32x4_t p = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(vaddq_s32(c0, c1)), s0), vcvtq_f32_s32(vaddq_s32(d0, d1)), s1);
++            f[rg] = vmlaq_n_f32(f[rg], p, x);
+         }
+-        vst1q_f32(y + rg * 4, facc);
+     }
++    for (int rg = 0; rg < 8; ++rg) vst1q_f32(y + rg * 4, f[rg]);
+ }
++#undef Q6Q
+ 
+ struct pool {
+     htp_cpu_moe_mailbox * mb;
+diff --git a/scripts/snapdragon/q6t-bench.cpp b/scripts/snapdragon/q6t-bench.cpp
+new file mode 100644
+index 00000000..68fbb78d
+--- /dev/null
++++ b/scripts/snapdragon/q6t-bench.cpp
+@@ -0,0 +1,132 @@
++// Microbenchmark of the host CPU kernel for the NPU's tiled Q6_K layout (htp-cpu-moe.cpp), 2026-12-12.
++// v0 = q6t_ct as in htp-cpu-moe.cpp (row group outer, k tiles inner: each 896-byte tile is visited 8 times);
++// v1 = k tiles outer, row groups inner (each tile read once, front to back), 8 float accumulators.
++// Usage: q6t-bench [threads] [MiB]. Reports GB/s of weights read and checks v1 == v0.
++#include <arm_neon.h>
++
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++constexpr int TILE = 896;
++constexpr int NKT  = 64;   // k = 2048 (gate/up shape: 2048 -> 512 rows)
++
++#define Q6Q(L, sh_lo, H, sh_hi)                                                                                   \
++    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                        \
++                                          vshlq_n_u8(vandq_u8((sh_hi) ? vshrq_n_u8(H, (sh_hi) ? (sh_hi) : 1) : H, m2), 4))), \
++             o32)
++
++__attribute__((target("dotprod"))) static void v0(const uint8_t * t0, int n_kt, const int8_t * xq, const float * xs, float * y) {
++    const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
++    const int8x16_t  o32 = vdupq_n_s8(32);
++    for (int rg = 0; rg < 8; ++rg) {
++        float32x4_t facc = vdupq_n_f32(0.0f);
++        for (int kt = 0; kt < n_kt; ++kt) {
++            const uint8_t * t = t0 + (size_t) kt * TILE + rg * 16;
++            const uint8x16_t L0 = vld1q_u8(t), L1 = vld1q_u8(t + 128), L2 = vld1q_u8(t + 256), L3 = vld1q_u8(t + 384);
++            const uint8x16_t H0 = vld1q_u8(t + 512), H1 = vld1q_u8(t + 640);
++            int32_t av[8];
++            memcpy(av, xq + kt * 32, 32);
++            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
++            acc0 = vdotq_s32(acc0, Q6Q(L0, 0, H0, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[0])));
++            acc0 = vdotq_s32(acc0, Q6Q(L0, 1, H0, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[1])));
++            acc0 = vdotq_s32(acc0, Q6Q(L1, 0, H0, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[2])));
++            acc0 = vdotq_s32(acc0, Q6Q(L1, 1, H0, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[3])));
++            acc1 = vdotq_s32(acc1, Q6Q(L2, 0, H1, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[4])));
++            acc1 = vdotq_s32(acc1, Q6Q(L2, 1, H1, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[5])));
++            acc1 = vdotq_s32(acc1, Q6Q(L3, 0, H1, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[6])));
++            acc1 = vdotq_s32(acc1, Q6Q(L3, 1, H1, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[7])));
++            const uint16_t * sc = (const uint16_t *) (t0 + (size_t) kt * TILE + 768);
++            const float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + rg * 4)));
++            const float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + 32 + rg * 4)));
++            const float32x4_t p  = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(acc0), s0), vcvtq_f32_s32(acc1), s1);
++            facc = vmlaq_n_f32(facc, p, xs[kt]);
++        }
++        vst1q_f32(y + rg * 4, facc);
++    }
++}
++
++__attribute__((target("dotprod"))) static void v1(const uint8_t * t0, int n_kt, const int8_t * xq, const float * xs, float * y) {
++    const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
++    const int8x16_t  o32 = vdupq_n_s8(32);
++    float32x4_t f[8];
++    for (int rg = 0; rg < 8; ++rg) f[rg] = vdupq_n_f32(0.0f);
++    for (int kt = 0; kt < n_kt; ++kt) {
++        const uint8_t * tt = t0 + (size_t) kt * TILE;
++        __builtin_prefetch(tt + 4 * TILE);
++        __builtin_prefetch(tt + 4 * TILE + 448);
++        int32_t av[8];
++        memcpy(av, xq + kt * 32, 32);
++        const int8x16_t a0 = vreinterpretq_s8_s32(vdupq_n_s32(av[0])), a1 = vreinterpretq_s8_s32(vdupq_n_s32(av[1]));
++        const int8x16_t a2 = vreinterpretq_s8_s32(vdupq_n_s32(av[2])), a3 = vreinterpretq_s8_s32(vdupq_n_s32(av[3]));
++        const int8x16_t a4 = vreinterpretq_s8_s32(vdupq_n_s32(av[4])), a5 = vreinterpretq_s8_s32(vdupq_n_s32(av[5]));
++        const int8x16_t a6 = vreinterpretq_s8_s32(vdupq_n_s32(av[6])), a7 = vreinterpretq_s8_s32(vdupq_n_s32(av[7]));
++        const float x = xs[kt];
++        const uint16_t * sc = (const uint16_t *) (tt + 768);
++#pragma clang loop unroll(full)
++        for (int rg = 0; rg < 8; ++rg) {
++            const uint8_t * t = tt + rg * 16;
++            const uint8x16_t L0 = vld1q_u8(t), L1 = vld1q_u8(t + 128), L2 = vld1q_u8(t + 256), L3 = vld1q_u8(t + 384);
++            const uint8x16_t H0 = vld1q_u8(t + 512), H1 = vld1q_u8(t + 640);
++            int32x4_t c0 = vdotq_s32(vdupq_n_s32(0), Q6Q(L0, 0, H0, 0), a0);
++            int32x4_t c1 = vdotq_s32(vdupq_n_s32(0), Q6Q(L0, 1, H0, 2), a1);
++            c0 = vdotq_s32(c0, Q6Q(L1, 0, H0, 4), a2);
++            c1 = vdotq_s32(c1, Q6Q(L1, 1, H0, 6), a3);
++            int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), Q6Q(L2, 0, H1, 0), a4);
++            int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), Q6Q(L2, 1, H1, 2), a5);
++            d0 = vdotq_s32(d0, Q6Q(L3, 0, H1, 4), a6);
++            d1 = vdotq_s32(d1, Q6Q(L3, 1, H1, 6), a7);
++            const float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + rg * 4)));
++            const float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + 32 + rg * 4)));
++            const float32x4_t p = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(vaddq_s32(c0, c1)), s0), vcvtq_f32_s32(vaddq_s32(d0, d1)), s1);
++            f[rg] = vmlaq_n_f32(f[rg], p, x);
++        }
++    }
++    for (int rg = 0; rg < 8; ++rg) vst1q_f32(y + rg * 4, f[rg]);
++}
++
++int main(int argc, char ** argv) {
++    const int    nth = argc > 1 ? atoi(argv[1]) : 1;
++    const size_t mib = argc > 2 ? atoi(argv[2]) : 512;
++    const size_t per = (size_t) NKT * TILE;            // one 32-row column tile over k = 2048
++    const size_t n_ct = mib * 1024 * 1024 / per;
++    std::vector<uint8_t> w(n_ct * per);
++    uint32_t s = 12345;
++    for (size_t i = 0; i < w.size(); ++i) { s = s * 1664525u + 1013904223u; w[i] = (uint8_t) (s >> 24); }
++    for (size_t c = 0; c < n_ct * NKT; ++c) {   // sane fp16 scales
++        uint16_t * sc = (uint16_t *) (w.data() + c * TILE + 768);
++        for (int i = 0; i < 64; ++i) sc[i] = 0x2000 + (i & 0xff);
++    }
++    alignas(64) int8_t xq[NKT * 32];
++    float xs[NKT];
++    for (int i = 0; i < NKT * 32; ++i) xq[i] = (int8_t) ((i * 37) % 255 - 127);
++    for (int i = 0; i < NKT; ++i) xs[i] = 0.01f * (1 + i % 7);
++    std::vector<float> y0(n_ct * 32), y1(n_ct * 32);
++    for (size_t c = 0; c < n_ct; ++c) { v0(w.data() + c * per, NKT, xq, xs, &y0[c * 32]); v1(w.data() + c * per, NKT, xq, xs, &y1[c * 32]); }
++    double md = 0;
++    for (size_t i = 0; i < y0.size(); ++i) md = std::fmax(md, std::fabs(y0[i] - y1[i]) / (std::fabs(y0[i]) + 1e-3));
++    printf("v1 vs v0 max rel diff %.2e over %zu rows\n", md, y0.size());
++    for (int v = 0; v < 2; ++v) {
++        auto f = v ? v1 : v0;
++        double best = 0;
++        for (int rep = 0; rep < 5; ++rep) {
++            std::atomic<size_t> next{ 0 };
++            auto t0 = std::chrono::steady_clock::now();
++            std::vector<std::thread> th;
++            for (int t = 0; t < nth; ++t) th.emplace_back([&] {
++                float y[32];
++                for (size_t c; (c = next.fetch_add(1)) < n_ct;) f(w.data() + c * per, NKT, xq, xs, y);
++            });
++            for (auto & t : th) t.join();
++            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++            best = std::fmax(best, w.size() / sec / 1e9);
++        }
++        printf("v%d threads %2d: %.1f GB/s\n", v, nth, best);
++    }
++}
+-- 
+2.55.0.windows.5
+

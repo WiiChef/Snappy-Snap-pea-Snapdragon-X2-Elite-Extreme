@@ -1,0 +1,588 @@
+From dc730aecd8c233cc8a07c5e554d67c7842bd629a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:50:53 -0500
+Subject: [PATCH 48/57] hexagon: CPU expert split v2 - NEON kernel on the NPU's
+ tiled Q6_K, persistent spin pool (experimental, off by default)
+
+Plain decode +3-4% at k=2; gated MTP-3 slower. Not merged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/CMakeLists.txt   |   7 +-
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 125 ++----------
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp  | 271 +++++++++++++++++++++++++
+ ggml/src/ggml-hexagon/htp-cpu-moe.h    |  16 ++
+ ggml/src/ggml-hexagon/htp/matmul-ops.c |   7 +-
+ src/llama-model-loader.cpp             |  12 --
+ 6 files changed, 311 insertions(+), 127 deletions(-)
+ create mode 100644 ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+ create mode 100644 ggml/src/ggml-hexagon/htp-cpu-moe.h
+
+diff --git a/ggml/src/ggml-hexagon/CMakeLists.txt b/ggml/src/ggml-hexagon/CMakeLists.txt
+index b1e855f7..b530287e 100644
+--- a/ggml/src/ggml-hexagon/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/CMakeLists.txt
+@@ -62,6 +62,8 @@ ggml_add_backend_library(${TARGET_NAME}
+     htp-lower.cpp
+     htp-lower.h
+     htp-repack.cpp
++    htp-cpu-moe.cpp
++    htp-cpu-moe.h
+     htp-repack.h
+     htp-drv.cpp
+     htp-drv.h
+@@ -74,10 +76,7 @@ if (WIN32)
+ endif()
+ 
+ target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
+-if (WIN32 AND TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+-    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_CPU_MOE)
+-    target_link_libraries(${TARGET_NAME} PRIVATE ggml-cpu)
+-endif()
++target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_CPU_MOE)
+ target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
+ target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${HEXAGON_SDK_ROOT}/incs/stddef)
+ 
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 8d7e64ef..77319691 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -52,7 +52,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #ifdef GGML_HEXAGON_CPU_MOE
+-#include "ggml-cpu.h"
++#include "htp-cpu-moe.h"
+ #endif
+ #include "ggml-common.h"
+ #include "ggml-hexagon.h"
+@@ -317,93 +317,16 @@ static int hexagon_cpu_experts() {
+     return count;
+ }
+ 
+-struct hexagon_cpu_moe_job {
+-    uint32_t seq;
+-    const void * weights[3];
+-};
+-
+ struct hexagon_cpu_moe {
+-    ggml_context * ctx;
+-    ggml_threadpool * pool;
+-    ggml_tensor * weights[3];
+-    ggml_tensor * activation;
+-    ggml_tensor * ids;
+-    ggml_tensor * output;
+-    ggml_cgraph * graph;
+-    ggml_cplan plan;
+-    ggml_tensor tensor;
+-    htp_cpu_moe_mailbox * mailbox;
+-    std::vector<uint8_t> scratch;
+-    std::vector<hexagon_cpu_moe_job> jobs;
+-    uint32_t seq = 0;
++    ggml_tensor            tensor;
++    htp_cpu_moe_mailbox *  mailbox;
++    hexagon_cpu_moe_pool * pool;
++    uint32_t               seq = 0;
+ 
+     explicit hexagon_cpu_moe(ggml_tensor tensor) : tensor(tensor), mailbox(static_cast<htp_cpu_moe_mailbox *>(tensor.data)) {
+-        ctx = ggml_init({1024 * 1024, nullptr, true});
+-        GGML_ASSERT(ctx);
+-        const int k = hexagon_cpu_experts();
+-        for (int i = 0; i < 3; ++i) {
+-            const int in  = i < 2 ? HTP_CPU_MOE_HIDDEN : HTP_CPU_MOE_FFN;
+-            const int out = i < 2 ? HTP_CPU_MOE_FFN : HTP_CPU_MOE_HIDDEN;
+-            weights[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, in, out, HTP_CPU_MOE_EXPERTS);
+-        }
+-        ggml_set_no_alloc(ctx, false);
+-        activation = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, HTP_CPU_MOE_HIDDEN, 1, 1);
+-        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, 1);
+-        auto * gate = ggml_mul_mat_id(ctx, weights[0], activation, ids);
+-        auto * up = ggml_mul_mat_id(ctx, weights[1], activation, ids);
+-        output = ggml_mul_mat_id(ctx, weights[2], ggml_swiglu_split(ctx, gate, up), ids);
+-        graph = ggml_new_graph_custom(ctx, 32, false);
+-        ggml_build_forward_expand(graph, output);
+-        auto params = ggml_threadpool_params_default(8);
+-        params.paused = true;
+-        pool = ggml_threadpool_new(&params);
+-        GGML_ASSERT(pool);
+-        plan = ggml_graph_plan(graph, params.n_threads, pool);
+-        scratch.resize(plan.work_size);
+-        plan.work_data = scratch.data();
+-    }
+-
+-    ~hexagon_cpu_moe() {
+-        ggml_threadpool_free(pool);
+-        ggml_free(ctx);
+-    }
+-
+-    void run() {
+-        if (jobs.empty()) {
+-            return;
+-        }
+-        ggml_threadpool_resume(pool);
+-        for (const auto & job : jobs) {
+-            auto * ready = reinterpret_cast<std::atomic<uint32_t> *>(mailbox->ready);
+-            auto * done  = reinterpret_cast<std::atomic<uint32_t> *>(mailbox->done);
+-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+-            while (ready->load(std::memory_order_acquire) != job.seq) {
+-                if (std::chrono::steady_clock::now() >= deadline) {
+-                    GGML_ABORT("ggml-hex: CPU expert activation timeout (seq %u)", job.seq);
+-                }
+-            }
+-            if (mailbox->activation_f16) {
+-                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(mailbox->activation),
+-                                     static_cast<float *>(activation->data), HTP_CPU_MOE_HIDDEN);
+-            } else {
+-                memcpy(activation->data, mailbox->activation, sizeof(mailbox->activation));
+-            }
+-            const int k = hexagon_cpu_experts();
+-            const int32_t * selected = mailbox->ids + HTP_CPU_MOE_ROUTES - k;
+-            for (int i = 0; i < k; ++i) {
+-                GGML_ASSERT(selected[i] >= 0 && selected[i] < HTP_CPU_MOE_EXPERTS);
+-            }
+-            memcpy(ids->data, selected, ggml_nbytes(ids));
+-            for (int i = 0; i < 3; ++i) {
+-                weights[i]->data = const_cast<void *>(job.weights[i]);
+-            }
+-            GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+-            memcpy(mailbox->output, output->data, ggml_nbytes(output));
+-            done->store(job.seq, std::memory_order_release);
+-        }
+-        jobs.clear();
+-        ggml_threadpool_pause(pool);
++        pool = hexagon_cpu_moe_start(mailbox, hexagon_cpu_experts());
+     }
++    ~hexagon_cpu_moe() { hexagon_cpu_moe_stop(pool); }
+ };
+ #endif
+ 
+@@ -585,7 +508,6 @@ struct ggml_hexagon_shared_buffer {
+     bool     pinned;
+     bool     extended;
+ #ifdef GGML_HEXAGON_CPU_MOE
+-    std::unordered_map<const void *, const void *> raw_experts;
+ #endif
+     bool     registered = false;  // mapping mode (extended or not) is fixed at the first registration
+ 
+@@ -2152,9 +2074,6 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+ 
+     op_batch->reset();
+ #ifdef GGML_HEXAGON_CPU_MOE
+-    if (cpu_moe) {
+-        cpu_moe->run();
+-    }
+ #endif
+ }
+ 
+@@ -2924,9 +2843,7 @@ static const void * hexagon_raw_expert(const ggml_tensor * tensor) {
+         tensor->buffer->iface.set_tensor != ggml_backend_hexagon_buffer_set_tensor) {
+         return nullptr;
+     }
+-    const auto & raw = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context)->raw_experts;
+-    const auto it = raw.find(tensor->data);
+-    return it == raw.end() ? nullptr : it->second;
++    return tensor->data;  // host view of the NPU's tiled Q6_K copy (htp-repack.cpp layout)
+ }
+ 
+ static void hexagon_plan_cpu_moe(hexagon_cpu_moe & cpu, std::vector<htp_opnode> & nodes) {
+@@ -2970,16 +2887,6 @@ static void hexagon_plan_cpu_moe(hexagon_cpu_moe & cpu, std::vector<htp_opnode>
+     }
+ }
+ 
+-static bool ggml_backend_hexagon_retain_experts(ggml_tensor * tensor, const void * raw) {
+-    if (!hexagon_cpu_experts() || tensor->buffer->iface.set_tensor != ggml_backend_hexagon_buffer_set_tensor ||
+-        tensor->type != GGML_TYPE_Q6_K || tensor->ne[2] != HTP_CPU_MOE_EXPERTS ||
+-        !strstr(tensor->name, "_exps.weight")) {
+-        return false;
+-    }
+-    auto * buffer = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context);
+-    buffer->raw_experts[tensor->data] = raw;
+-    return true;
+-}
+ #endif
+ 
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+@@ -3076,15 +2983,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             node.inputs.size() > HTP_CPU_MOE_SRC && node.inputs[HTP_CPU_MOE_SRC] == &sess->cpu_moe->tensor) {
+             auto & cpu = *sess->cpu_moe;
+             const bool start = node.cpu_expert_weights[0] != nullptr;
+-            if (start && ++cpu.seq == 0) {
+-                ++cpu.seq;
++            if (start) {
++                if (++cpu.seq == 0) {
++                    ++cpu.seq;
++                }
++                // publish the weights before the op can reach the NPU (enqueue may flush the batch)
++                auto * job = hexagon_cpu_moe_slot(cpu.pool, cpu.seq);
++                std::copy(std::begin(node.cpu_expert_weights), std::end(node.cpu_expert_weights), job->weights);
++                std::atomic_thread_fence(std::memory_order_release);
+             }
+             htp_opnode tagged = node;
+             tagged.params[HTP_CPU_MOE_SEQ_PARAM] = cpu.seq;
+             sess->enqueue_op(tagged, false);
+-            if (start) {
+-                cpu.jobs.push_back({cpu.seq, {node.cpu_expert_weights[0], node.cpu_expert_weights[1], node.cpu_expert_weights[2]}});
+-            }
+             continue;
+         }
+ #endif
+@@ -3979,9 +3889,6 @@ static size_t ggml_backend_hexagon_measure_fence(ggml_backend_t backend, bool in
+ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
+ #ifdef GGML_HEXAGON_CPU_MOE
+-    if (strcmp(name, "ggml_backend_hexagon_retain_experts") == 0 && hexagon_cpu_experts()) {
+-        return (void *) ggml_backend_hexagon_retain_experts;
+-    }
+ #endif
+     if (strcmp(name, "ggml_backend_hexagon_measure_fence") == 0 && getenv("GGML_HEXAGON_MEASURE_CPU_SPLIT")) {
+         return (void *) ggml_backend_hexagon_measure_fence;
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+new file mode 100644
+index 00000000..11f7c7e2
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -0,0 +1,271 @@
++// Host CPU share of single-token MoE decode (GGML_HEXAGON_CPU_EXPERTS=k).
++//
++// The NPU writes the layer's activation and routed ids into a shared mailbox and bumps `ready`; a persistent pool of
++// spinning host threads computes the last k routed experts (gate, up, swiglu, down) straight from the NPU's own tiled
++// Q6_K weights (htp-repack.cpp layout, so no second copy of the experts), writes the un-weighted f32 outputs back and
++// bumps `done`. The NPU's fused down/reduce op waits for `done` and adds the CPU rows with the router weights.
++
++#include "htp-cpu-moe.h"
++
++#include <arm_neon.h>
++
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++#include <algorithm>
++#include <chrono>
++
++#include "ggml-impl.h"
++
++namespace {
++
++constexpr int    TILE  = 896;  // HTP_TENSOR_TILE_SIZE_Q6_K: 32 rows x 32 k
++constexpr int    HID   = HTP_CPU_MOE_HIDDEN;
++constexpr int    FFN   = HTP_CPU_MOE_FFN;
++constexpr size_t RING  = 256;
++
++inline size_t mat_bytes(int k, int n) { return (size_t) (n / 32) * (k / 32) * TILE; }
++
++// int8 quantization of a vector in blocks of 32 (one scale per k tile)
++inline void quant32(const float * x, int n, int8_t * q, float * s) {
++    for (int b = 0; b < n / 32; ++b) {
++        float amax = 0.0f;
++        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b * 32 + i]));
++        const float d  = amax / 127.0f;
++        const float id = d > 0.0f ? 1.0f / d : 0.0f;
++        for (int i = 0; i < 32; ++i) q[b * 32 + i] = (int8_t) std::lrintf(x[b * 32 + i] * id);
++        s[b] = d;
++    }
++}
++
++// y[32 rows of column tile ct] = W x for a tiled Q6_K matrix with k = n_kt * 32
++__attribute__((target("dotprod")))
++void q6t_ct(const uint8_t * w, int n_kt, int ct, const int8_t * xq, const float * xs, float * y) {
++    const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
++    const int8x16_t  o32 = vdupq_n_s8(32);
++    const uint8_t *  t0 = w + (size_t) ct * n_kt * TILE;
++    for (int rg = 0; rg < 8; ++rg) {
++        float32x4_t facc = vdupq_n_f32(0.0f);
++        for (int kt = 0; kt < n_kt; ++kt) {
++            const uint8_t * t = t0 + (size_t) kt * TILE + rg * 16;
++            const uint8x16_t L0 = vld1q_u8(t), L1 = vld1q_u8(t + 128), L2 = vld1q_u8(t + 256), L3 = vld1q_u8(t + 384);
++            const uint8x16_t H0 = vld1q_u8(t + 512), H1 = vld1q_u8(t + 640);
++            const int8_t * a = xq + kt * 32;
++            int32_t av[8];
++            memcpy(av, a, 32);
++#define Q6Q(L, sh_lo, H, sh_hi)                                                                                     \
++    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                          \
++                                          vshlq_n_u8(vandq_u8((sh_hi) ? vshrq_n_u8(H, (sh_hi) ? (sh_hi) : 1) : H, m2), 4))), \
++             o32)
++            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
++            acc0 = vdotq_s32(acc0, Q6Q(L0, 0, H0, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[0])));
++            acc0 = vdotq_s32(acc0, Q6Q(L0, 1, H0, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[1])));
++            acc0 = vdotq_s32(acc0, Q6Q(L1, 0, H0, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[2])));
++            acc0 = vdotq_s32(acc0, Q6Q(L1, 1, H0, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[3])));
++            acc1 = vdotq_s32(acc1, Q6Q(L2, 0, H1, 0), vreinterpretq_s8_s32(vdupq_n_s32(av[4])));
++            acc1 = vdotq_s32(acc1, Q6Q(L2, 1, H1, 2), vreinterpretq_s8_s32(vdupq_n_s32(av[5])));
++            acc1 = vdotq_s32(acc1, Q6Q(L3, 0, H1, 4), vreinterpretq_s8_s32(vdupq_n_s32(av[6])));
++            acc1 = vdotq_s32(acc1, Q6Q(L3, 1, H1, 6), vreinterpretq_s8_s32(vdupq_n_s32(av[7])));
++#undef Q6Q
++            const uint16_t * sc = (const uint16_t *) (t0 + (size_t) kt * TILE + 768);
++            const float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + rg * 4)));
++            const float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sc + 32 + rg * 4)));
++            const float32x4_t p  = vmlaq_f32(vmulq_f32(vcvtq_f32_s32(acc0), s0), vcvtq_f32_s32(acc1), s1);
++            facc = vmlaq_n_f32(facc, p, xs[kt]);
++        }
++        vst1q_f32(y + rg * 4, facc);
++    }
++}
++
++struct pool {
++    htp_cpu_moe_mailbox * mb;
++    int                   k;
++    int                   n_threads;
++    hexagon_cpu_moe_job   ring[RING];
++
++    std::vector<std::thread> threads;
++    std::atomic<bool>        quit{ false };
++    std::atomic<uint32_t>    gen{ 0 };       // job generation broadcast by the leader
++    std::atomic<uint64_t>    next1{ 0 }, next2{ 0 };  // (generation << 32) | next task
++    std::atomic<int>         left1{ 0 }, left2{ 0 };
++    std::atomic<int>         phase{ 0 };
++
++    // per-job scratch
++    alignas(64) int8_t xq[HID];
++    float              xs[HID / 32];
++    alignas(64) float  gu[HTP_CPU_MOE_MAX][2][FFN];
++    alignas(64) int8_t hq[HTP_CPU_MOE_MAX][FFN];
++    float              hs[HTP_CPU_MOE_MAX][FFN / 32];
++    alignas(64) float  out[HTP_CPU_MOE_MAX][HID];
++    int32_t            ids[HTP_CPU_MOE_MAX];
++    const hexagon_cpu_moe_job * job = nullptr;
++
++    // claim the next task of the current job; a late worker from the previous job cannot take one
++    int claim(std::atomic<uint64_t> & c, int n, bool p2 = false) {
++        uint64_t v = c.load(std::memory_order_acquire);
++        const uint32_t g = cur_gen_load();
++        if (p2 && phase.load(std::memory_order_acquire) != 2 * (int) g) return -1;
++        while ((uint32_t) (v >> 32) == g && (int) (uint32_t) v < n) {
++            if (c.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return (int) (uint32_t) v;
++        }
++        return -1;
++    }
++    uint32_t cur_gen_load() const { return gen.load(std::memory_order_acquire); }
++
++    void phase1_work() {
++        const int n = k * 2 * (FFN / 32);
++        for (int i; (i = claim(next1, n)) >= 0;) {
++            const int e = i / (2 * (FFN / 32)), m = (i / (FFN / 32)) % 2, ct = i % (FFN / 32);
++            const uint8_t * w = (const uint8_t *) job->weights[m] + (size_t) ids[e] * mat_bytes(HID, FFN);
++            q6t_ct(w, HID / 32, ct, xq, xs, &gu[e][m][ct * 32]);
++            left1.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++
++    void phase2_work() {
++        const int n = k * (HID / 32);
++        for (int i; (i = claim(next2, n, true)) >= 0;) {
++            const int e = i / (HID / 32), ct = i % (HID / 32);
++            const uint8_t * w = (const uint8_t *) job->weights[2] + (size_t) ids[e] * mat_bytes(FFN, HID);
++            q6t_ct(w, FFN / 32, ct, hq[e], hs[e], &out[e][ct * 32]);
++            left2.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++
++    static void relax(int & spins) {
++        // spin ~50 ms (one token is ~25 ms), then yield; never sleep (Windows sleeps are >= 1 ms)
++        if (++spins < 5000000) {
++#if defined(_M_ARM64) || defined(__aarch64__)
++            __yield();
++#endif
++        } else {
++            std::this_thread::yield();
++            spins = 5000000;
++        }
++    }
++
++    void worker() {
++        uint32_t seen = 0;
++        while (!quit.load(std::memory_order_relaxed)) {
++            int spins = 0;
++            uint32_t g;
++            while ((g = gen.load(std::memory_order_acquire)) == seen) {
++                if (quit.load(std::memory_order_relaxed)) return;
++                relax(spins);
++            }
++            seen = g;
++            phase1_work();
++            while (phase.load(std::memory_order_acquire) < 2 * (int) g) { relax(spins); }
++            phase2_work();
++        }
++    }
++
++    void leader() {
++        auto * ready = reinterpret_cast<std::atomic<uint32_t> *>(mb->ready);
++        auto * done  = reinterpret_cast<std::atomic<uint32_t> *>(mb->done);
++        uint32_t last = 0;
++        uint32_t g    = 0;
++        const bool prof = getenv("GGML_HEXAGON_CPU_MOE_PROF") != nullptr;
++        double p0 = 0, p1 = 0, p2 = 0, p3 = 0; int np = 0;
++        const bool dbg = getenv("GGML_HEXAGON_CPU_MOE_DEBUG") != nullptr; int dbg_n = 0;
++        if (dbg) fprintf(stderr, "cpu-moe: leader up, k=%d threads=%d\n", k, n_threads);
++        while (!quit.load(std::memory_order_relaxed)) {
++            int spins = 0;
++            const auto idle0 = std::chrono::steady_clock::now();
++            uint32_t seq;
++            while ((seq = ready->load(std::memory_order_acquire)) == last) {
++                if (quit.load(std::memory_order_relaxed)) return;
++                // idle back-off: after ~1 ms of spinning, sleep briefly so an idle server does not burn a core
++                // idle for > 50 ms (between requests): sleep instead of burning a core
++                if (dbg && spins == 3000000) fprintf(stderr, "cpu-moe: stalled, ready=%u last=%u done=%u\n", ready->load(), last, done->load());
++                if ((++spins & 1023) == 0 && std::chrono::steady_clock::now() - idle0 > std::chrono::milliseconds(50)) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                }
++#if defined(_M_ARM64) || defined(__aarch64__)
++                else __yield();
++#endif
++            }
++            last = seq;
++            const auto t0 = std::chrono::steady_clock::now();
++            job  = &ring[seq % RING];
++
++            float x[HID];
++            if (mb->activation_f16) {
++                const ggml_fp16_t * h = reinterpret_cast<const ggml_fp16_t *>(mb->activation);
++                for (int i = 0; i < HID; ++i) x[i] = GGML_FP16_TO_FP32(h[i]);
++            } else {
++                memcpy(x, mb->activation, sizeof(x));
++            }
++            quant32(x, HID, xq, xs);
++            const auto tq = std::chrono::steady_clock::now();
++            for (int e = 0; e < k; ++e) ids[e] = mb->ids[HTP_CPU_MOE_ROUTES - k + e];
++
++            next1.store((uint64_t) (g + 1) << 32, std::memory_order_relaxed);
++            next2.store((uint64_t) (g + 1) << 32, std::memory_order_relaxed);
++            left1.store(k * 2 * (FFN / 32), std::memory_order_relaxed);
++            left2.store(k * (HID / 32), std::memory_order_relaxed);
++            gen.store(++g, std::memory_order_release);
++
++            phase1_work();
++            while (left1.load(std::memory_order_acquire) > 0) {}
++            for (int e = 0; e < k; ++e) {
++                float h[FFN];
++                for (int i = 0; i < FFN; ++i) {
++                    const float a = gu[e][0][i];
++                    h[i] = a / (1.0f + std::exp(-a)) * gu[e][1][i];
++                }
++                quant32(h, FFN, hq[e], hs[e]);
++            }
++            const auto t1 = std::chrono::steady_clock::now();
++            phase.store(2 * (int) g, std::memory_order_release);
++            phase2_work();
++            while (left2.load(std::memory_order_acquire) > 0) {}
++            const auto t2a = std::chrono::steady_clock::now();
++            memcpy(mb->output, out, sizeof(float) * HID * k);
++            done->store(seq, std::memory_order_release);
++            if (dbg && dbg_n++ < 20) fprintf(stderr, "cpu-moe: seq %u ids %d %d done\n", seq, ids[0], k > 1 ? ids[1] : -1);
++            if (prof) {
++                const auto t2 = std::chrono::steady_clock::now();
++                p1 += std::chrono::duration<double, std::micro>(t1 - t0).count();
++                p2 += std::chrono::duration<double, std::micro>(t2a - t1).count();
++                p3 += std::chrono::duration<double, std::micro>(t2 - t2a).count();
++                p0 += std::chrono::duration<double, std::micro>(tq - t0).count();
++                if (++np == 1000) { fprintf(stderr, "cpu-moe: prep %.1f gate/up %.1f down %.1f copy-out %.1f us per layer\n", p0 / np, p1 / np, p2 / np, p3 / np); p0 = p1 = p2 = p3 = 0; np = 0; }
++            }
++        }
++    }
++};
++
++}  // namespace
++
++struct hexagon_cpu_moe_pool {
++    pool p;
++};
++
++hexagon_cpu_moe_pool * hexagon_cpu_moe_start(htp_cpu_moe_mailbox * mb, int k) {
++    auto * h = new hexagon_cpu_moe_pool();
++    pool & p = h->p;
++    p.mb = mb;
++    p.k  = k;
++    const char * e = getenv("GGML_HEXAGON_CPU_THREADS");
++    p.n_threads    = e ? std::max(1, atoi(e)) : 6;
++    p.threads.emplace_back([&p] { p.leader(); });
++    for (int i = 1; i < p.n_threads; ++i) p.threads.emplace_back([&p] { p.worker(); });
++    return h;
++}
++
++hexagon_cpu_moe_job * hexagon_cpu_moe_slot(hexagon_cpu_moe_pool * h, uint32_t seq) {
++    return &h->p.ring[seq % RING];
++}
++
++void hexagon_cpu_moe_stop(hexagon_cpu_moe_pool * h) {
++    if (!h) return;
++    h->p.quit.store(true);
++    for (auto & t : h->p.threads) t.join();
++    delete h;
++}
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.h b/ggml/src/ggml-hexagon/htp-cpu-moe.h
+new file mode 100644
+index 00000000..dffef2c4
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <cstdint>
++
++#include "htp-ops.h"
++
++// Tiled Q6_K expert tensors (gate, up, down) of one MoE layer, as the NPU sees them.
++struct hexagon_cpu_moe_job {
++    const void * weights[3];
++};
++
++struct hexagon_cpu_moe_pool;
++
++hexagon_cpu_moe_pool * hexagon_cpu_moe_start(htp_cpu_moe_mailbox * mb, int k);
++hexagon_cpu_moe_job *  hexagon_cpu_moe_slot(hexagon_cpu_moe_pool * p, uint32_t seq);
++void                   hexagon_cpu_moe_stop(hexagon_cpu_moe_pool * p);
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 9935b924..9b703f46 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -2050,7 +2050,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, struct htp_mm_
+         uint32_t done, status;
+         do {
+             htp_fence_read(cpu->done, &done, &status);
+-            if (HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start) > 50000) {
++            if (HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start) > 1000000) {
+                 atomic_store(&mmctx->cpu_moe_timeout, true);
+                 return;
+             }
+@@ -8233,7 +8233,10 @@ static int htp_mmid_prepare_mapping(
+             memcpy(cpu->ids, ids_buf, sizeof(cpu->ids));
+             cpu->activation_f16 = act->type == HTP_TYPE_F16;
+             asm volatile ("syncht" : : : "memory");
+-            Q6_dccleaninva_A((void *) cpu->ids);
++            for (const uint8_t * p = (const uint8_t *) cpu->ids; p < (const uint8_t *) cpu->output; p += 64) {
++                Q6_dccleaninva_A((void *) p);  // ids + activation must reach DDR before the host sees ready
++            }
++            asm volatile ("syncht" : : : "memory");
+             htp_fence_write(cpu->ready, (uint32_t) octx->op_params[HTP_CPU_MOE_SEQ_PARAM], HTP_STATUS_OK);
+         }
+         int32_t * split_ids = (int32_t *) ids_buf;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 4336dc2a..83c8c042 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1916,18 +1916,6 @@ bool llama_model_loader::load_all_data(
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
+-                if (cur->type == GGML_TYPE_Q6_K && cur->ne[2] == 256 && getenv("GGML_HEXAGON_CPU_EXPERTS")) {
+-                    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
+-                    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+-                    using retain_fn = bool (*)(ggml_tensor *, const void *);
+-                    auto retain = reg ? reinterpret_cast<retain_fn>(
+-                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_retain_experts")) : nullptr;
+-                    if (retain && retain(cur, data)) {
+-                        auto & mmap_used = mmaps_used[weight->idx];
+-                        mmap_used.first = std::min(mmap_used.first, weight->offs);
+-                        mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+-                    }
+-                }
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
+-- 
+2.55.0.windows.5
+

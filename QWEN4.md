@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B on the Hexagon NPU
 
-**~40 tok/s on code and ~36 on prose at full Q6_K accuracy**, using the model's MTP head as a 1-token drafter with
-a 64k-token draft vocabulary.
+**~44.6 tok/s on code and ~42.6 on prose at full Q6_K accuracy**, using the model's MTP head as a 1-token drafter with
+a 64k-token draft vocabulary, and the host CPU reading part of the weights while the NPU runs
+([NPU + CPU split](#npu--cpu-split-patches-0046-0057), patches 0046-0057). NPU only: ~40 / ~36.
 
 Model: [OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF)
 `Q6_K.gguf` (47.5 GB, of which 21.8 GB is the Q8_0 per-layer embedding table that is read a few rows at a time),
@@ -16,7 +17,8 @@ settings, and each row is two rounds.
 |---|---|---|---|
 | Q6_K, no MTP | 28.2-29.5 | 28.5-29.6 | 0.051 |
 | Q6_K, MTP-1, full draft head | 37.7-38.1 | 34.2-34.4 | 0.051 |
-| **Q6_K, MTP-1, 64k draft vocab (this config)** | **38.3-39.5** | **34.9-36.3** | **0.041 prompt / 0.053 decode** |
+| Q6_K, MTP-1, 64k draft vocab, NPU only | 38.3-39.5 | 34.9-36.3 | 0.041 prompt / 0.053 decode |
+| **Same + NPU + CPU split (this config)** | **44.5-44.7** | **42.4-42.6** | **unchanged** (see below) |
 
 - **Acceptance:** about 93% of drafts accepted on code, about 80% on prose.
 - **Output:** the target verifies every draft with its full head, so the text is the target's own greedy output.
@@ -122,10 +124,84 @@ not list them all. The cause was a race, not precision:
 - Diagnosis tip: `GGML_HEXAGON_BREAK_AFTER='.*'` ends the op batch after every op. If that fixes an accuracy
   problem, look for a batching or ordering bug rather than a kernel bug.
 
-## Why it stops near 40 tok/s
+## NPU + CPU split (patches 0046-0057)
 
-Decode reads about **3.2 GB of weights per token**, and the NPU already reads at **120-140 GB/s**, close to the
-~140 GB/s DRAM limit. Single-token profile: 28.4 ms of NPU ops in a ~34 ms token, no gaps between ops.
+The NPU can't read DRAM much faster than ~145 GB/s, and the SoC's limit is ~228 GB/s
+(LPDDR5X-9523, 192-bit). The split adds the host CPU's spare bandwidth during decode: the NPU runs as before, and 12 CPU
+cores compute part of each big matmul from the NPU's own tiled weights, through a shared mailbox. No weight copy, no
+extra RAM.
+
+```powershell
+$env:LLAMA_PLE_LATE = "1"; $env:LLAMA_LOCK_TOK_EMBD = "1"
+$env:GGML_HEXAGON_CPU_EXPERTS = "2"; $env:GGML_HEXAGON_CPU_THREADS = "12"
+$env:GGML_HEXAGON_CPU_DENSE = "28"; $env:GGML_HEXAGON_CPU_PF = "12"
+llama-server ... -t 1 -tb 8    # same arguments as above
+```
+
+| Variable | What it does |
+|---|---|
+| `GGML_HEXAGON_CPU_EXPERTS=2` | CPU computes 2 of the 8 routed experts per token (per verify row) |
+| `GGML_HEXAGON_CPU_DENSE=28` | CPU computes the last 28% of the output rows of Q6_K matmuls with at least 8192 rows (`attn_qkv_gate`, output head, ...) |
+| `GGML_HEXAGON_CPU_THREADS=12` | spinning CPU pool, one thread per Prime core |
+| `GGML_HEXAGON_CPU_PF=12` | NEON kernel prefetch distance in tiles (default 4) |
+| `LLAMA_PLE_LATE=1` | gathers the per-layer n-gram embedding rows late, so the gather overlaps NPU work |
+| `LLAMA_LOCK_TOK_EMBD=1` | locks the 417 MB token embedding in RAM; it was being paged out between tokens |
+| `-t 1 -tb 8` | decode's remaining CPU graph ops are tiny, so 1 thread; prefill keeps 8. Plain `-t 1` halves long-prompt prefill (279 -> 125 tok/s on 3.3k tokens) |
+
+Both splits cover 1-3 activation rows, so MTP-1's 2-row verify pass is split too.
+
+Results: greedy, 256 tokens, alternating A/B runs.
+- **Plain decode:** 27.0 -> 32.7 tok/s (+21%).
+- **MTP-1:** 42.8 / 39.0 -> 44.6 / 42.6 tok/s on code / prose.
+- **MTP-2:** 41.8 / 39.4. Slower than MTP-1 even with the split.
+- **Server config with 64k context and `-b 4096 -ub 4096`**, two rounds:
+
+| Prompt | NPU only | With split |
+|---|---|---|
+| 3.3k-token summary: decode | 32.6-34.1 | 35.2-35.5 |
+| 3.3k-token summary: prefill | 275-279 | 267-271 |
+| Code: decode | 37.6-38.5 | 39.9-40.3 |
+| Prose: decode | 28.0-28.6 | 33.9-34.3 |
+
+| KLD vs CPU Q6_K, 8 chunks | NPU only | With split |
+|---|---|---|
+| `-ub 1` (decode path) | 0.0406 | 0.0361 |
+| `-ub 2` (MTP verify path) | 0.0375 | 0.0371 |
+
+The CPU computes in fp32 from int8-quantized activations, which is slightly more accurate than the NPU's path.
+
+### How far the bandwidth goes
+
+Clean probes, nothing else running:
+
+| Reader | GB/s |
+|---|---|
+| NPU, read-only (SUM_ROWS over 1 GB) | 145 |
+| NPU, read + write (CPY / ADD) | 151-164 |
+| CPU alone, Q6_K kernel, 12 threads | 187-207 |
+| CPU alone, plain read stream | 199-230 |
+| NPU + CPU at the same instant | ~185-190 |
+
+When both read at once, the memory controller gives the CPU only ~50 GB/s. That rate holds for both small (126 us)
+and large (2.5 ms) CPU shares, so the CPU's share can't grow past ~28% of the dense rows before the NPU waits on it.
+Averaged over a whole token, which includes non-matmul ops and host gaps, decode reads ~105 GB/s with the split and
+~86 GB/s without.
+
+### Split settings that didn't help
+
+| Tried | Result |
+|---|---|
+| Splitting the BF16 HC matmuls too (`GGML_HEXAGON_CPU_DENSE_F16`) | 31.1 vs 31.7 tok/s |
+| Pinning the pool to Prime cores (`GGML_HEXAGON_CPU_PIN=1`) | 30.0-30.9 vs 31.1 |
+| Dense share 25 / 31 / 34 / 40% | flat from 25 to 34% (32.05-32.07 tok/s), worse above |
+| Smaller dense threshold (2048 / 4096 rows) | same as 8192 |
+| 3 or 4 CPU experts | slower; the CPU runs out of bandwidth |
+| Synchronous token-row prefetch (`LLAMA_TOK_PREFETCH=1`) | no gain; the lock fixes the same misses |
+
+## Why the NPU alone stops near 40 tok/s
+
+Decode reads about **3.2 GB of weights per token**, and the NPU already reads at **120-140 GB/s**, close to its
+~145 GB/s read limit (the SoC allows ~228 GB/s; see the split above). Single-token profile: 28.4 ms of NPU ops in a ~34 ms token, no gaps between ops.
 
 | Per token | GB | Op bandwidth |
 |---|---|---|

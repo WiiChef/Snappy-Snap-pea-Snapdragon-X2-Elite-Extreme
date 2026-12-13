@@ -1,0 +1,626 @@
+From a9bd0d550b4569f6b78e8a1538ffadfae606a321 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:56:19 -0500
+Subject: [PATCH 50/57] hexagon: CPU row split for large dense decode matmuls,
+ NPU DRAM probes
+
+- GGML_HEXAGON_CPU_DENSE=p: the host CPU computes the last p% of rows of 1-row tiled Q6_K MUL_MATs with at least
+  GGML_HEXAGON_CPU_DENSE_MIN rows (default 8192: attn_qkv_gate, output head, ple_key) from the NPU's own tiled
+  weights; the NPU stages the activation in the shared mailbox, computes its rows, waits for the CPU and DMAs the
+  CPU rows into dst. GGML_HEXAGON_CPU_DENSE_F16 does the same for f16-tiled float weights (off by default: the
+  HC matmuls are too small for the handoff cost).
+- CPU pool: task claims are bound to the job generation (fixes a race where a late worker ran a newer job's task
+  with the previous job's sizes and read past the weights), NEON activation quantization, GGML_HEXAGON_CPU_PF
+  prefetch distance in tiles (12 is best while the NPU streams).
+- GGML_HEXAGON_HOSTPROF=1: host time before / enqueue / wait per graph size.
+- test-backend-ops perf TBO_BW=1: DRAM probes. NPU reads cap at ~145 GB/s (SUM_ROWS 1 GB); read+write 151-164.
+
+Best plain decode (qwen4 Q6_K tg128): experts=2 threads=12 dense=34 pf=12 30.28 tok/s (NPU only ~27.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp |  89 ++++++++++++++-
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp  | 148 ++++++++++++++++++++++---
+ ggml/src/ggml-hexagon/htp-cpu-moe.h    |   6 +
+ ggml/src/ggml-hexagon/htp-opnode.h     |   1 +
+ ggml/src/ggml-hexagon/htp/htp-ops.h    |   8 ++
+ ggml/src/ggml-hexagon/htp/matmul-ops.c |  77 +++++++++++++
+ tests/test-backend-ops.cpp             |  13 +++
+ 7 files changed, 322 insertions(+), 20 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 77319691..c086958f 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -10,6 +10,7 @@
+ #include <atomic>
+ #include <memory>
+ #include <chrono>
++#include <map>
+ #include <mutex>
+ #include <thread>
+ #include <cstddef>
+@@ -317,6 +318,16 @@ static int hexagon_cpu_experts() {
+     return count;
+ }
+ 
++// GGML_HEXAGON_CPU_DENSE=p: the host CPU computes the last p% of the rows of 1-row tiled Q6_K MUL_MATs
++static int hexagon_cpu_dense() {
++    static const int pct = [] {
++        const char * value = getenv("GGML_HEXAGON_CPU_DENSE");
++        const int v = value ? atoi(value) : 0;
++        return v > 0 && v < 90 ? v : 0;
++    }();
++    return pct;
++}
++
+ struct hexagon_cpu_moe {
+     ggml_tensor            tensor;
+     htp_cpu_moe_mailbox *  mailbox;
+@@ -2574,7 +2585,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+     size_t n_fences = 512;
+ #ifdef GGML_HEXAGON_CPU_MOE
+     constexpr size_t cpu_slots = (sizeof(htp_cpu_moe_mailbox) + HTP_FENCE_SLOT_SIZE - 1) / HTP_FENCE_SLOT_SIZE;
+-    if (hexagon_cpu_experts() && this->mdev.count <= 1) {
++    if ((hexagon_cpu_experts() || hexagon_cpu_dense()) && this->mdev.count <= 1) {
+         n_fences += cpu_slots;
+     }
+ #endif
+@@ -2590,10 +2601,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+     }
+ 
+ #ifdef GGML_HEXAGON_CPU_MOE
+-    if (hexagon_cpu_experts() && this->mdev.count <= 1) {
++    if ((hexagon_cpu_experts() || hexagon_cpu_dense()) && this->mdev.count <= 1) {
+         auto * mailbox = this->alloc_fence(cpu_slots);
+         cpu_moe = std::make_unique<hexagon_cpu_moe>(make_fence_tensor(mailbox, cpu_slots));
+-        GGML_LOG_INFO("ggml-hex: %s CPU MoE enabled for %d experts per decode token\n", c_name(), hexagon_cpu_experts());
++        GGML_LOG_INFO("ggml-hex: %s CPU MoE enabled for %d experts per decode token, dense rows %d%%\n", c_name(), hexagon_cpu_experts(), hexagon_cpu_dense());
+     }
+ #endif
+ 
+@@ -2846,9 +2857,55 @@ static const void * hexagon_raw_expert(const ggml_tensor * tensor) {
+     return tensor->data;  // host view of the NPU's tiled Q6_K copy (htp-repack.cpp layout)
+ }
+ 
++static void hexagon_plan_cpu_dense(hexagon_cpu_moe & cpu, std::vector<htp_opnode> & nodes) {
++    size_t n = 0, bytes = 0;
++    // small matmuls lose more to the ~15 us NPU<->CPU handoff than the CPU rows save
++    static const int64_t dense_min = getenv("GGML_HEXAGON_CPU_DENSE_MIN") ? atoll(getenv("GGML_HEXAGON_CPU_DENSE_MIN")) : 8192;
++    for (auto & mm : nodes) {
++        if (mm.opcode != HTP_OP_MUL_MAT || mm.inputs.size() < 2 || mm.outputs.size() != 1 ||
++            mm.kparams<htp_mm_kernel_params>()->n_hmx || mm.params[HTP_CPU_MOE_COUNT_PARAM] != 0) {
++            continue;
++        }
++        const auto * w = mm.inputs[0];
++        const auto * x = mm.inputs[1];
++        const auto * d = mm.outputs[0];
++        const bool wq6 = w->type == GGML_TYPE_Q6_K;
++        const bool wfl = w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32;
++        if ((!wq6 && !wfl) || !w->buffer || w->buffer->iface.set_tensor != ggml_backend_hexagon_buffer_set_tensor ||
++            !(ggml_hexagon_tensor_get_flags(w) & HTP_TENSOR_TILED) ||
++            w->ne[2] != 1 || w->ne[3] != 1 || (w->ne[0] % 32) || (w->ne[1] % 32) || w->ne[1] < dense_min ||
++            w->ne[0] > HTP_CPU_MM_K_MAX || ggml_nrows(x) != 1 || x->ne[0] != w->ne[0] ||
++            (x->type != GGML_TYPE_F16 && x->type != GGML_TYPE_F32) || (d->type != GGML_TYPE_F16 && d->type != GGML_TYPE_F32) ||
++            !ggml_is_contiguous(d) || !ggml_is_contiguous(x)) {
++            continue;
++        }
++        static const int pct_f = getenv("GGML_HEXAGON_CPU_DENSE_F16") ? atoi(getenv("GGML_HEXAGON_CPU_DENSE_F16")) : hexagon_cpu_dense();
++        const int pct = wq6 ? hexagon_cpu_dense() : pct_f;
++        const int64_t rows = std::min<int64_t>(HTP_CPU_MM_ROWS_MAX, (w->ne[1] * pct / 100) / 32 * 32);
++        if (rows < 32) {
++            continue;
++        }
++        mm.cpu_expert_weights[0] = w->data;
++        mm.cpu_dense[0] = (int32_t) (w->ne[0] / 32);
++        mm.cpu_dense[1] = (int32_t) ((w->ne[1] - rows) / 32);
++        mm.cpu_dense[2] = (int32_t) (rows / 32);
++        mm.cpu_dense[3] = wq6 ? HEXAGON_CPU_DENSE_Q6K_TILED : HEXAGON_CPU_DENSE_F16_TILED;
++        while (mm.inputs.size() < HTP_CPU_MOE_SRC) {
++            mm.inputs.push_back(nullptr);
++        }
++        mm.inputs.push_back(&cpu.tensor);
++        mm.params[HTP_CPU_MOE_COUNT_PARAM] = (int32_t) rows;
++        ++n;
++        bytes += (wq6 ? ggml_nbytes(w) : (size_t) w->ne[0] * w->ne[1] * 2) * rows / w->ne[1];
++    }
++    if (n) {
++        fprintf(stderr, "ggml-hex: CPU dense rows planned for %zu matmuls (%.1f MB per pass)\n", n, bytes / 1e6);
++    }
++}
++
+ static void hexagon_plan_cpu_moe(hexagon_cpu_moe & cpu, std::vector<htp_opnode> & nodes) {
+     size_t layers = 0;
+-    for (size_t i = 0; i + 1 < nodes.size(); ++i) {
++    for (size_t i = 0; hexagon_cpu_experts() && i + 1 < nodes.size(); ++i) {
+         auto & gate = nodes[i];
+         auto & down = nodes[i + 1];
+         if (gate.opcode != HTP_OP_MUL_MAT_ID_NX || gate.inputs.size() != 4 || gate.outputs.size() != 3 ||
+@@ -2891,6 +2948,13 @@ static void hexagon_plan_cpu_moe(hexagon_cpu_moe & cpu, std::vector<htp_opnode>
+ 
+ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
++    // GGML_HEXAGON_HOSTPROF=1: where the host spends a decode token (outside / enqueue / wait per graph size)
++    static const bool hostprof = getenv("GGML_HEXAGON_HOSTPROF") != nullptr;
++    struct hp_t { std::chrono::steady_clock::time_point last; double out = 0, enq = 0, wait = 0; int n = 0; };
++    static std::map<int, hp_t> hp;
++    static std::chrono::steady_clock::time_point hp_last_exit;
++    const auto hp_t0 = std::chrono::steady_clock::now();
++    std::chrono::steady_clock::time_point hp_t1;
+ 
+     if (sess->last_error > HTP_STATUS_OK) {
+         return GGML_STATUS_FAILED;
+@@ -2966,6 +3030,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+ #ifdef GGML_HEXAGON_CPU_MOE
+         if (sess->cpu_moe) {
+             hexagon_plan_cpu_moe(*sess->cpu_moe, nodes);
++            if (hexagon_cpu_dense()) {
++                hexagon_plan_cpu_dense(*sess->cpu_moe, nodes);
++            }
+         }
+ #endif
+ 
+@@ -2990,6 +3057,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+                 // publish the weights before the op can reach the NPU (enqueue may flush the batch)
+                 auto * job = hexagon_cpu_moe_slot(cpu.pool, cpu.seq);
+                 std::copy(std::begin(node.cpu_expert_weights), std::end(node.cpu_expert_weights), job->weights);
++                std::copy(std::begin(node.cpu_dense), std::end(node.cpu_dense), job->dense);
+                 std::atomic_thread_fence(std::memory_order_release);
+             }
+             htp_opnode tagged = node;
+@@ -3006,9 +3074,22 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+     // bypassing set_tensor's flush_sync; without this the tail of the previous graph reads the new inputs.
+     // GGML_HEXAGON_GRAPH_SYNC=0 restores the old asynchronous behaviour.
+     static const bool graph_sync = !getenv("GGML_HEXAGON_GRAPH_SYNC") || atoi(getenv("GGML_HEXAGON_GRAPH_SYNC")) != 0;
++    hp_t1 = std::chrono::steady_clock::now();
+     if (graph_sync) {
+         sess->flush_sync();
+     }
++    if (hostprof) {
++        const auto t2 = std::chrono::steady_clock::now();
++        auto & h = hp[graph->n_nodes];
++        if (hp_last_exit.time_since_epoch().count()) h.out += std::chrono::duration<double, std::micro>(hp_t0 - hp_last_exit).count();
++        h.enq  += std::chrono::duration<double, std::micro>(hp_t1 - hp_t0).count();
++        h.wait += std::chrono::duration<double, std::micro>(t2 - hp_t1).count();
++        if (++h.n == 64) {
++            fprintf(stderr, "ggml-hex: hostprof n_nodes %5d: before %.0f enqueue %.0f wait %.0f us (avg of 64)\n", graph->n_nodes, h.out / 64, h.enq / 64, h.wait / 64);
++            h = hp_t();
++        }
++        hp_last_exit = t2;
++    }
+ 
+     if (sess->last_error > HTP_STATUS_OK) {
+         return GGML_STATUS_FAILED;
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index 9537f5e1..a89c60af 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -27,12 +27,33 @@ namespace {
+ constexpr int    TILE  = 896;  // HTP_TENSOR_TILE_SIZE_Q6_K: 32 rows x 32 k
+ constexpr int    HID   = HTP_CPU_MOE_HIDDEN;
+ constexpr int    FFN   = HTP_CPU_MOE_FFN;
+-constexpr size_t RING  = 256;
++constexpr size_t RING  = 4096;
+ 
+ inline size_t mat_bytes(int k, int n) { return (size_t) (n / 32) * (k / 32) * TILE; }
+ 
+-// int8 quantization of a vector in blocks of 32 (one scale per k tile)
++// int8 quantization of a vector in blocks of 32 (one scale per k tile), NEON; rounds half away from zero like lrintf
++// differs only on exact .5 ties (lrintf: to even), which the int8 dot products tolerate
+ inline void quant32(const float * x, int n, int8_t * q, float * s) {
++    for (int b = 0; b < n / 32; ++b) {
++        float32x4_t v[8];
++        float32x4_t m = vdupq_n_f32(0.0f);
++        for (int i = 0; i < 8; ++i) { v[i] = vld1q_f32(x + b * 32 + i * 4); m = vmaxq_f32(m, vabsq_f32(v[i])); }
++        const float amax = vmaxvq_f32(m);
++        const float d  = amax / 127.0f;
++        const float id = d > 0.0f ? 1.0f / d : 0.0f;
++        int16x8_t h[4];
++        for (int i = 0; i < 4; ++i) {
++            const int32x4_t a0 = vcvtnq_s32_f32(vmulq_n_f32(v[2 * i], id));
++            const int32x4_t a1 = vcvtnq_s32_f32(vmulq_n_f32(v[2 * i + 1], id));
++            h[i] = vcombine_s16(vmovn_s32(a0), vmovn_s32(a1));
++        }
++        vst1q_s8(q + b * 32, vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1])));
++        vst1q_s8(q + b * 32 + 16, vcombine_s8(vmovn_s16(h[2]), vmovn_s16(h[3])));
++        s[b] = d;
++    }
++}
++
++inline void quant32_scalar(const float * x, int n, int8_t * q, float * s) {
+     for (int b = 0; b < n / 32; ++b) {
+         float amax = 0.0f;
+         for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b * 32 + i]));
+@@ -46,6 +67,9 @@ inline void quant32(const float * x, int n, int8_t * q, float * s) {
+ // y[32 rows of column tile ct] = W x for a tiled Q6_K matrix with k = n_kt * 32. k tiles outer, row groups inner:
+ // each 896-byte tile is read once, front to back (the old row-group-outer order visited every tile 8 times; q6t-bench:
+ // 1 thread 17 -> 35 GB/s, 8 threads 83 -> 111 GB/s, results bit-identical).
++// prefetch distance in tiles (GGML_HEXAGON_CPU_PF, default 4): deeper helps when the NPU loads DRAM at the same time
++static const int q6t_pf = [] { const char * e = getenv("GGML_HEXAGON_CPU_PF"); return e ? std::max(1, atoi(e)) : 4; }();
++
+ #define Q6Q(L, sh_lo, H, sh_hi)                                                                                   \
+     vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((sh_lo) ? vshrq_n_u8(L, 4) : vandq_u8(L, m4),                        \
+                                           vshlq_n_u8(vandq_u8((sh_hi) ? vshrq_n_u8(H, (sh_hi) ? (sh_hi) : 1) : H, m2), 4))), \
+@@ -55,12 +79,13 @@ void q6t_ct(const uint8_t * w, int n_kt, int ct, const int8_t * xq, const float
+     const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x03);
+     const int8x16_t  o32 = vdupq_n_s8(32);
+     const uint8_t *  t0 = w + (size_t) ct * n_kt * TILE;
++    const size_t     pfd = (size_t) q6t_pf * TILE;
+     float32x4_t f[8];
+     for (int rg = 0; rg < 8; ++rg) f[rg] = vdupq_n_f32(0.0f);
+     for (int kt = 0; kt < n_kt; ++kt) {
+         const uint8_t * tt = t0 + (size_t) kt * TILE;
+-        __builtin_prefetch(tt + 4 * TILE);
+-        __builtin_prefetch(tt + 4 * TILE + 448);
++        __builtin_prefetch(tt + pfd);
++        __builtin_prefetch(tt + pfd + 448);
+         int32_t av[8];
+         memcpy(av, xq + kt * 32, 32);
+         const int8x16_t a0 = vreinterpretq_s8_s32(vdupq_n_s32(av[0])), a1 = vreinterpretq_s8_s32(vdupq_n_s32(av[1]));
+@@ -92,6 +117,31 @@ void q6t_ct(const uint8_t * w, int n_kt, int ct, const int8_t * xq, const float
+ }
+ #undef Q6Q
+ 
++// y[32 rows of column tile ct] = W x for an f16-tiled matrix (32x32 tiles of 2048 bytes, k pairs interleaved by row)
++__attribute__((target("fp16")))
++void f16t_ct(const uint8_t * w, int n_kt, int ct, const float * x, float * y) {
++    const __fp16 * t0 = (const __fp16 *) (w + (size_t) ct * n_kt * 2048);
++    float32x4_t f[8];
++    for (int i = 0; i < 8; ++i) f[i] = vdupq_n_f32(0.0f);
++    for (int kt = 0; kt < n_kt; ++kt) {
++        const __fp16 * tt = t0 + (size_t) kt * 1024;
++        __builtin_prefetch((const uint8_t *) tt + 4 * 2048);
++        __builtin_prefetch((const uint8_t *) tt + 4 * 2048 + 1024);
++        const float * xk = x + kt * 32;
++#pragma clang loop unroll(full)
++        for (int cp = 0; cp < 16; ++cp) {
++            const float x0 = xk[2 * cp], x1 = xk[2 * cp + 1];
++#pragma clang loop unroll(full)
++            for (int g = 0; g < 4; ++g) {
++                const float16x8x2_t v = vld2q_f16(tt + cp * 64 + g * 16);  // rows 8g..8g+7: val[0] = k0, val[1] = k1
++                f[2 * g]     = vfmaq_n_f32(vfmaq_n_f32(f[2 * g],     vcvt_f32_f16(vget_low_f16(v.val[0])), x0), vcvt_f32_f16(vget_low_f16(v.val[1])), x1);
++                f[2 * g + 1] = vfmaq_n_f32(vfmaq_n_f32(f[2 * g + 1], vcvt_high_f32_f16(v.val[0]), x0), vcvt_high_f32_f16(v.val[1]), x1);
++            }
++        }
++    }
++    for (int i = 0; i < 8; ++i) vst1q_f32(y + i * 4, f[i]);
++}
++
+ struct pool {
+     htp_cpu_moe_mailbox * mb;
+     int                   k;
+@@ -114,11 +164,16 @@ struct pool {
+     alignas(64) float  out[HTP_CPU_MOE_MAX][HID];
+     int32_t            ids[HTP_CPU_MOE_MAX];
+     const hexagon_cpu_moe_job * job = nullptr;
++    std::atomic<int>   dense_job{ 0 };  // current job is a dense row split
++    alignas(64) int8_t dxq[HTP_CPU_MM_K_MAX];
++    alignas(64) float  dxf[HTP_CPU_MM_K_MAX];
++    float              dxs[HTP_CPU_MM_K_MAX / 32];
+ 
+     // claim the next task of the current job; a late worker from the previous job cannot take one
+-    int claim(std::atomic<uint64_t> & c, int n, bool p2 = false) {
++    // g is the generation the caller read its job parameters for: a task of a newer job is never claimed with them
++    int claim(std::atomic<uint64_t> & c, int n, uint32_t g, bool p2 = false) {
+         uint64_t v = c.load(std::memory_order_acquire);
+-        const uint32_t g = cur_gen_load();
++        if (g != cur_gen_load()) return -1;
+         if (p2 && phase.load(std::memory_order_acquire) != 2 * (int) g) return -1;
+         while ((uint32_t) (v >> 32) == g && (int) (uint32_t) v < n) {
+             if (c.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return (int) (uint32_t) v;
+@@ -127,9 +182,9 @@ struct pool {
+     }
+     uint32_t cur_gen_load() const { return gen.load(std::memory_order_acquire); }
+ 
+-    void phase1_work() {
++    void phase1_work(uint32_t g) {
+         const int n = k * 2 * (FFN / 32);
+-        for (int i; (i = claim(next1, n)) >= 0;) {
++        for (int i; (i = claim(next1, n, g)) >= 0;) {
+             const int e = i / (2 * (FFN / 32)), m = (i / (FFN / 32)) % 2, ct = i % (FFN / 32);
+             const uint8_t * w = (const uint8_t *) job->weights[m] + (size_t) ids[e] * mat_bytes(HID, FFN);
+             q6t_ct(w, HID / 32, ct, xq, xs, &gu[e][m][ct * 32]);
+@@ -137,9 +192,9 @@ struct pool {
+         }
+     }
+ 
+-    void phase2_work() {
++    void phase2_work(uint32_t g) {
+         const int n = k * (HID / 32);
+-        for (int i; (i = claim(next2, n, true)) >= 0;) {
++        for (int i; (i = claim(next2, n, g, true)) >= 0;) {
+             const int e = i / (HID / 32), ct = i % (HID / 32);
+             const uint8_t * w = (const uint8_t *) job->weights[2] + (size_t) ids[e] * mat_bytes(FFN, HID);
+             q6t_ct(w, FFN / 32, ct, hq[e], hs[e], &out[e][ct * 32]);
+@@ -147,6 +202,28 @@ struct pool {
+         }
+     }
+ 
++    void dense_work(uint32_t g) {
++        const int n_kt = job->dense[0], ct0 = job->dense[1], n = job->dense[2];
++        const uint8_t * w = (const uint8_t *) job->weights[0];
++        const bool f16 = mb->dense_dst_f16 != 0;
++        const bool wf16 = job->dense[3] == HEXAGON_CPU_DENSE_F16_TILED;
++        for (int i; (i = claim(next1, n, g)) >= 0;) {
++            alignas(16) float y[32];
++            if (wf16) {
++                f16t_ct(w, n_kt, ct0 + i, dxf, y);
++            } else {
++                q6t_ct(w, n_kt, ct0 + i, dxq, dxs, y);
++            }
++            if (f16) {
++                float16_t * o = (float16_t *) mb->dense_out + (size_t) i * 32;
++                for (int j = 0; j < 32; j += 4) vst1_f16(o + j, vcvt_f16_f32(vld1q_f32(y + j)));
++            } else {
++                memcpy((float *) mb->dense_out + (size_t) i * 32, y, sizeof(y));
++            }
++            left1.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++
+     static void relax(int & spins) {
+         // spin ~50 ms (one token is ~25 ms), then yield; never sleep (Windows sleeps are >= 1 ms)
+         if (++spins < 5000000) {
+@@ -169,9 +246,13 @@ struct pool {
+                 relax(spins);
+             }
+             seen = g;
+-            phase1_work();
+-            while (phase.load(std::memory_order_acquire) < 2 * (int) g) { relax(spins); }
+-            phase2_work();
++            if (dense_job.load(std::memory_order_acquire)) {
++                dense_work(g);
++                continue;
++            }
++            phase1_work(g);
++            while (phase.load(std::memory_order_acquire) < 2 * (int) g && gen.load(std::memory_order_acquire) == g) { relax(spins); }
++            phase2_work(g);
+         }
+     }
+ 
+@@ -181,7 +262,7 @@ struct pool {
+         uint32_t last = 0;
+         uint32_t g    = 0;
+         const bool prof = getenv("GGML_HEXAGON_CPU_MOE_PROF") != nullptr;
+-        double p0 = 0, p1 = 0, p2 = 0, p3 = 0; int np = 0;
++        double p0 = 0, p1 = 0, p2 = 0, p3 = 0, pd = 0, tq[4] = {}; int np = 0, nd = 0, ntq = 0; uint32_t tq_last = 0;
+         const bool dbg = getenv("GGML_HEXAGON_CPU_MOE_DEBUG") != nullptr; int dbg_n = 0;
+         if (dbg) fprintf(stderr, "cpu-moe: leader up, k=%d threads=%d\n", k, n_threads);
+         while (!quit.load(std::memory_order_relaxed)) {
+@@ -204,6 +285,41 @@ struct pool {
+             const auto t0 = std::chrono::steady_clock::now();
+             job  = &ring[seq % RING];
+ 
++            if (job->dense[2] > 0) {
++                const int kk = job->dense[0] * 32;
++                float * dx = dxf;
++                if (mb->dense_act_f16) {
++                    const float16_t * h = reinterpret_cast<const float16_t *>(mb->dense_act);
++                    for (int i = 0; i < kk; i += 8) {
++                        const float16x8_t v = vld1q_f16(h + i);
++                        vst1q_f32(dx + i, vcvt_f32_f16(vget_low_f16(v)));
++                        vst1q_f32(dx + i + 4, vcvt_high_f32_f16(v));
++                    }
++                } else {
++                    memcpy(dx, mb->dense_act, sizeof(float) * kk);
++                }
++                if (job->dense[3] == HEXAGON_CPU_DENSE_Q6K_TILED) quant32(dx, kk, dxq, dxs);
++                next1.store((uint64_t) (g + 1) << 32, std::memory_order_relaxed);
++                left1.store(job->dense[2], std::memory_order_relaxed);
++                dense_job.store(1, std::memory_order_relaxed);
++                gen.store(++g, std::memory_order_release);
++                dense_work(g);
++                while (left1.load(std::memory_order_acquire) > 0) {}
++                done->store(seq, std::memory_order_release);
++                if (prof) {
++                    pd += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++                    // the NPU's timing of the previous dense op (qtimer 19.2 MHz)
++                    const volatile uint32_t * tp = mb->dense_pad;
++                    if (tp[4] != tq_last) { tq_last = tp[4]; for (int i = 0; i < 4; ++i) tq[i] += tp[i] / 19.2; ++ntq; }
++                    if (++nd == 2000) {
++                        fprintf(stderr, "cpu-mm: dense %.1f us per matmul (CPU); NPU: prep %.1f rows %.1f wait %.1f copy %.1f us\n",
++                                pd / nd, tq[0] / ntq, tq[1] / ntq, tq[2] / ntq, tq[3] / ntq);
++                        pd = 0; nd = 0; ntq = 0; for (double & v : tq) v = 0;
++                    }
++                }
++                continue;
++            }
++            dense_job.store(0, std::memory_order_relaxed);
+             float x[HID];
+             if (mb->activation_f16) {
+                 const ggml_fp16_t * h = reinterpret_cast<const ggml_fp16_t *>(mb->activation);
+@@ -221,7 +337,7 @@ struct pool {
+             left2.store(k * (HID / 32), std::memory_order_relaxed);
+             gen.store(++g, std::memory_order_release);
+ 
+-            phase1_work();
++            phase1_work(g);
+             while (left1.load(std::memory_order_acquire) > 0) {}
+             for (int e = 0; e < k; ++e) {
+                 float h[FFN];
+@@ -233,7 +349,7 @@ struct pool {
+             }
+             const auto t1 = std::chrono::steady_clock::now();
+             phase.store(2 * (int) g, std::memory_order_release);
+-            phase2_work();
++            phase2_work(g);
+             while (left2.load(std::memory_order_acquire) > 0) {}
+             const auto t2a = std::chrono::steady_clock::now();
+             memcpy(mb->output, out, sizeof(float) * HID * k);
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.h b/ggml/src/ggml-hexagon/htp-cpu-moe.h
+index dffef2c4..1ae90939 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.h
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.h
+@@ -7,6 +7,12 @@
+ // Tiled Q6_K expert tensors (gate, up, down) of one MoE layer, as the NPU sees them.
+ struct hexagon_cpu_moe_job {
+     const void * weights[3];
++    int32_t      dense[4];  // dense row split: k tiles, first column tile, column tiles (0 = MoE job), weight kind
++};
++
++enum hexagon_cpu_dense_kind {
++    HEXAGON_CPU_DENSE_Q6K_TILED = 0,  // 896-byte Q6_K tiles (htp-repack.cpp)
++    HEXAGON_CPU_DENSE_F16_TILED = 1,  // 2048-byte f16 tiles: tile[cp * 64 + row * 2 + j] = W[row][2 cp + j]
+ };
+ 
+ struct hexagon_cpu_moe_pool;
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.h b/ggml/src/ggml-hexagon/htp-opnode.h
+index 15fb5ba6..4f07022a 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.h
++++ b/ggml/src/ggml-hexagon/htp-opnode.h
+@@ -64,6 +64,7 @@ struct htp_opnode {
+     int32_t             params[HTP_OP_MAX_PARAMS] {0};
+ #ifdef GGML_HEXAGON_CPU_MOE
+     const void *        cpu_expert_weights[3] {};
++    int32_t             cpu_dense[4] {};  // k tiles, first CPU column tile, CPU column tiles, weight kind (dense row split)
+ #endif
+     int32_t             kernel_params[HTP_OP_MAX_KERN_PARAMS] {0};
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 2f384a51..24ab45f4 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -202,6 +202,8 @@ enum htp_op_flags {
+ #define HTP_CPU_MOE_EXPERTS 256
+ #define HTP_CPU_MOE_ROUTES 8
+ #define HTP_CPU_MOE_MAX 7
++#define HTP_CPU_MM_K_MAX 8192
++#define HTP_CPU_MM_ROWS_MAX 131072
+ #define HTP_CPU_MOE_SEQ_PARAM (HTP_OP_MAX_PARAMS - 2)
+ #define HTP_CPU_MOE_COUNT_PARAM (HTP_OP_MAX_PARAMS - 1)
+ 
+@@ -213,6 +215,12 @@ struct htp_cpu_moe_mailbox {
+     uint32_t pad[23];
+     float activation[HTP_CPU_MOE_HIDDEN];
+     float output[HTP_CPU_MOE_MAX][HTP_CPU_MOE_HIDDEN];
++    // dense row split (GGML_HEXAGON_CPU_DENSE): the CPU computes the last rows of a 1-row tiled Q6_K MUL_MAT
++    uint32_t dense_act_f16;
++    uint32_t dense_dst_f16;
++    uint32_t dense_pad[30];
++    uint8_t  dense_act[HTP_CPU_MM_K_MAX * 4];
++    uint8_t  dense_out[HTP_CPU_MM_ROWS_MAX * 4];
+ };
+ 
+ // Op descriptor
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 9b703f46..a75fcb48 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -3109,6 +3109,44 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+         src0_row_end   = range.start + range.count;
+     }
+ 
++    // dense row split: the host CPU computes the last cpu_rows rows (GGML_HEXAGON_CPU_DENSE)
++    struct htp_cpu_moe_mailbox * cpu_mm = NULL;
++    uint32_t cpu_rows = 0;
++    uint64_t cpu_t0 = 0, cpu_t1 = 0;
++    {
++        const struct htp_tensor * cpu_t = cpu_moe_tensor(octx);
++        if (cpu_t) {
++            cpu_rows = (uint32_t) octx->op_params[HTP_CPU_MOE_COUNT_PARAM];
++            const size_t act_bytes = (size_t) ne10 * act_elem_size;
++            if (act_nrows != 1 || octx->ctx->mdev.count > 1 || !htp_tensor_is_tiled(src0) || (cpu_rows % 32) ||
++                cpu_rows >= src0_nrows || cpu_rows > HTP_CPU_MM_ROWS_MAX || act_bytes > HTP_CPU_MM_K_MAX * 4 ||
++                cpu_t->size < sizeof(struct htp_cpu_moe_mailbox) || htp_tensor_is_extended(cpu_t)) {
++                return HTP_STATUS_INVAL_PARAMS;
++            }
++            cpu_mm = (struct htp_cpu_moe_mailbox *) (uintptr_t) cpu_t->data;
++            cpu_t0 = HAP_perf_get_qtimer_count();
++            if (!htp_tensor_read(&octx->ctx->main_th, cpu_mm->dense_act, act_bytes, act)) {
++                return HTP_STATUS_INTERNAL_ERR;
++            }
++            cpu_mm->dense_act_f16 = act->type == HTP_TYPE_F16;
++            cpu_mm->dense_dst_f16 = dst->type == HTP_TYPE_F16;
++            // the CPU rows of dst are written by DMA later: no dirty NPU line may linger over them
++            const uint8_t * d0 = (const uint8_t *) (uintptr_t) dst->data + (size_t) (src0_nrows - cpu_rows) * dst_elem_size;
++            const uint8_t * d1 = d0 + (size_t) cpu_rows * dst_elem_size;
++            asm volatile ("syncht" : : : "memory");
++            for (const uint8_t * q = (const uint8_t *) ((uintptr_t) &cpu_mm->dense_act_f16 & ~(uintptr_t) 63); q < cpu_mm->dense_act + act_bytes; q += 64) {
++                Q6_dccleaninva_A((void *) q);
++            }
++            for (const uint8_t * q = (const uint8_t *) ((uintptr_t) d0 & ~(uintptr_t) 63); q < d1; q += 64) {
++                Q6_dccleaninva_A((void *) q);
++            }
++            asm volatile ("syncht" : : : "memory");
++            htp_fence_write(cpu_mm->ready, (uint32_t) octx->op_params[HTP_CPU_MOE_SEQ_PARAM], HTP_STATUS_OK);
++            cpu_t1 = HAP_perf_get_qtimer_count();
++            src0_row_end = src0_nrows - cpu_rows;
++        }
++    }
++
+     if (src0_row_start >= src0_row_end) {
+         return HTP_STATUS_OK;
+     }
+@@ -3362,6 +3400,45 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+         work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
+     }
+ 
++    if (cpu_mm) {
++        const uint32_t want  = (uint32_t) octx->op_params[HTP_CPU_MOE_SEQ_PARAM];
++        const uint64_t start = HAP_perf_get_qtimer_count();
++        const uint64_t cpu_t2 = start;
++        uint32_t done, status;
++        do {
++            htp_fence_read(cpu_mm->done, &done, &status);
++            if (HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start) > 1000000) {
++                FARF(ERROR, "matmul: CPU dense rows timed out (seq %u)\n", want);
++                return HTP_STATUS_INTERNAL_ERR;
++            }
++        } while (done != want);
++        const uint64_t cpu_t3 = HAP_perf_get_qtimer_count();
++        // DDR -> DDR: CPU rows from the mailbox into the tail of dst, in 2 KB rows
++        const size_t bytes = (size_t) cpu_rows * dst_elem_size;
++        const size_t row   = 2048;
++        uint8_t * d = (uint8_t *) (uintptr_t) dst->data + (size_t) (src0_nrows - cpu_rows) * dst_elem_size;
++        dma_queue * q = octx->ctx->dma[0];
++        if (bytes / row) {
++            dma_queue_push(q, dma_make_data(d, cpu_mm->dense_out), row, row, row, bytes / row);
++            dma_queue_pop(q);
++        }
++        if (bytes % row) {
++            const size_t off = bytes - bytes % row;
++            dma_queue_push(q, dma_make_data(d + off, cpu_mm->dense_out + off), bytes % row, bytes % row, bytes % row, 1);
++            dma_queue_pop(q);
++        }
++        // timing for the host (GGML_HEXAGON_CPU_MOE_PROF): qtimer ticks of prep, NPU rows, wait for CPU, copy-in
++        volatile uint32_t * tp = cpu_mm->dense_pad;
++        tp[0] = (uint32_t) (cpu_t1 - cpu_t0);
++        tp[1] = (uint32_t) (cpu_t2 - cpu_t1);
++        tp[2] = (uint32_t) (cpu_t3 - cpu_t2);
++        tp[3] = (uint32_t) (HAP_perf_get_qtimer_count() - cpu_t3);
++        tp[4] = want;
++        asm volatile ("syncht" : : : "memory");
++        Q6_dccleaninva_A((void *) tp);
++        asm volatile ("syncht" : : : "memory");
++    }
++
+     return HTP_STATUS_OK;
+ }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 429dde38..b11f1073 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15749,6 +15749,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ // Test cases for performance evaluation: should be representative of real-world use cases
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     if (getenv("TBO_FN")) { return make_test_cases_eval(); }
++    if (getenv("TBO_BW")) {  // DRAM bandwidth probes: buffers far larger than the system cache
++        std::vector<std::unique_ptr<test_case>> bw;
++        bw.emplace_back(new test_sum_rows(GGML_TYPE_F32, { 8192, 32768, 1, 1 }));
++        bw.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, { 8192, 16384, 1, 1 }));
++        bw.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, { 8192, 8192, 1, 1 }));
++        bw.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F32, { 8192, 8192, 1, 1 }));
++        bw.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, { 8192, 8192, 1, 1 }, { 1, 1, 1, 1 }));
++        bw.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, { 8192, 16384, 1, 1 }, { 1, 1, 1, 1 }));
++        bw.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 65536, 1, 4096, { 1, 1 }, { 1, 1 }));
++        bw.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 65536, 1, 4096, { 1, 1 }, { 1, 1 }));
++        bw.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 32768, 1, 4096, { 1, 1 }, { 1, 1 }));
++        return bw;
++    }
+     if (getenv("TBO_SK") || getenv("TBO_LUT") || getenv("TBO_FA")) {
+         return make_test_cases_eval();  // the env-selected shape lists, timed
+     }
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,87 @@
+From 7c695863eac2837cc8c42b39b9124ab9172891bc Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:05:08 -0500
+Subject: [PATCH 53/57] hexagon: CPU split - f16-tiled (HC) matmuls stay on the
+ NPU by default, optional Prime-core pinning
+
+- GGML_HEXAGON_CPU_DENSE_F16 now defaults to 0: splitting the 78 HC up matmuls cost ~0.6 tok/s (31.1 vs 31.7).
+- GGML_HEXAGON_CPU_PIN=1 pins the pool to the fastest efficiency class (12 Prime cores): slower and noisier
+  (29.96-30.85 vs 31.09), off by default.
+- tg128 plain, LLAMA_PLE_LATE=1 -t 1 experts=2 threads=12 pf=12: dense 25/28/31/34 -> 32.05/32.07/32.06/31.93.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp |  2 +-
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp  | 36 ++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index cf232b40..ca287f8e 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2879,7 +2879,7 @@ static void hexagon_plan_cpu_dense(hexagon_cpu_moe & cpu, std::vector<htp_opnode
+             !ggml_is_contiguous(d) || !ggml_is_contiguous(x)) {
+             continue;
+         }
+-        static const int pct_f = getenv("GGML_HEXAGON_CPU_DENSE_F16") ? atoi(getenv("GGML_HEXAGON_CPU_DENSE_F16")) : hexagon_cpu_dense();
++        static const int pct_f = getenv("GGML_HEXAGON_CPU_DENSE_F16") ? atoi(getenv("GGML_HEXAGON_CPU_DENSE_F16")) : 0;  // HC f16 matmuls: slower when split
+         const int pct = wq6 ? hexagon_cpu_dense() : pct_f;
+         // whole rounds of 32-row tiles per CPU thread, so no thread runs one tile longer than the rest
+         static const int64_t thr = getenv("GGML_HEXAGON_CPU_THREADS") ? std::max(1, atoi(getenv("GGML_HEXAGON_CPU_THREADS"))) : 6;
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index a89c60af..0e83ebbd 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -22,6 +22,14 @@
+ 
+ #include "ggml-impl.h"
+ 
++#ifdef _WIN32
++#    define WIN32_LEAN_AND_MEAN
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#endif
++
+ namespace {
+ 
+ constexpr int    TILE  = 896;  // HTP_TENSOR_TILE_SIZE_Q6_K: 32 rows x 32 k
+@@ -382,6 +390,34 @@ hexagon_cpu_moe_pool * hexagon_cpu_moe_start(htp_cpu_moe_mailbox * mb, int k) {
+     p.n_threads    = e ? std::max(1, atoi(e)) : 6;
+     p.threads.emplace_back([&p] { p.leader(); });
+     for (int i = 1; i < p.n_threads; ++i) p.threads.emplace_back([&p] { p.worker(); });
++#ifdef _WIN32
++    // GGML_HEXAGON_CPU_PIN=1: one pool thread per core of the fastest efficiency class (X2 Elite: 12 Prime cores 6-17),
++    // leaving the slower cluster to the main thread and the OS
++    if (getenv("GGML_HEXAGON_CPU_PIN") && atoi(getenv("GGML_HEXAGON_CPU_PIN"))) {
++        ULONG len = 0;
++        GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
++        std::vector<uint8_t> buf(len);
++        auto * info = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION *>(buf.data());
++        std::vector<ULONG> best;
++        int best_class = -1;
++        if (len && GetSystemCpuSetInformation(info, len, &len, GetCurrentProcess(), 0)) {
++            for (ULONG off = 0; off < len;) {
++                auto * e = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION *>(buf.data() + off);
++                if (e->Type == CpuSetInformation) {
++                    const int c = e->CpuSet.EfficiencyClass;
++                    if (c > best_class) { best_class = c; best.clear(); }
++                    if (c == best_class) best.push_back(e->CpuSet.Id);
++                }
++                off += e->Size;
++            }
++        }
++        for (size_t i = 0; i < p.threads.size() && !best.empty(); ++i) {
++            const ULONG id = best[i % best.size()];
++            SetThreadSelectedCpuSets((HANDLE) p.threads[i].native_handle(), &id, 1);
++        }
++        fprintf(stderr, "cpu-moe: pinned %zu threads to %zu cores of efficiency class %d\n", p.threads.size(), best.size(), best_class);
++    }
++#endif
+     return h;
+ }
+ 
+-- 
+2.55.0.windows.5
+
