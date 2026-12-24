@@ -610,3 +610,116 @@ the race, or whether something in this patch series introduced it.
   Prose: 28.6 / 28.0 -> 33.9-34.3. Output text matches.
 - `-t 1` halves prefill (279 -> 125 tok/s, 3.3k tokens): the prompt graph's CPU ops need the threads. `-t 1 -tb 8`
   and `-t 8` are equal on both (decode within 1%, prefill 267-271), so the recommended flags are `-t 1 -tb 8`.
+
+
+## 2026-12-24 — Chiseled Q6_K for a coding agent: faster small batches and sampled drafts (qwen4-fast)
+
+Goal: a faster server for real agent traffic (tools, thinking, the model's default sampling: temp 1.0, top_k 20, top_p
+0.95, min_p 0.05) with the same weights and no accuracy loss. NPU only. Over a day of agent traffic, replies took 81% of the
+time and prompts 19%.
+
+What a step costs with MTP: one pass of the MTP layer per drafted token, then one check of the whole model with 1 + drafts
+rows. One more row costs ~6 ms in the check, nearly all of it the 8 extra experts per layer, plus ~2.3 ms for its draft pass.
+
+**Drafting**
+
+- *Sampled drafts.* The server drafted greedily and compared with what the target sampled, so at temp 1.0 many good drafts
+  were thrown away. `--spec-draft-sampling probabilistic` samples the draft too and rejection sampling keeps the target's
+  distribution exactly. The drafter now also uses the target's top_p and min_p.
+- *Length by confidence* (`LLAMA_MTP_GATE=p`): the first token is always drafted, later ones only while the draft's own
+  cumulative probability times the next top probability stays at or above p. A draft may be dropped because of the top
+  probability only, never because of the token that was sampled: that would shift the output distribution.
+- *No row twice.* The first row of a draft (last token + the target's hidden state) is also the first catch-up row of the next
+  draft. It now stays in the draft KV: 1-4 rows instead of 2-5 in the first draft pass, 2.6-3.2 ms instead of 3.2-6.2 ms.
+- *Graphs per batch size* (`LLAMA_GRAPH_SHAPES`, default 4): checks alternate between 2, 3 and 4 rows, and every change rebuilt
+  the graph (~2.8-3.5 ms). Each small size now keeps its own graph and scheduler; 86-95% are reused.
+- A replay of the recorded probabilities picks the setting: 1 draft 44.1, up to 2 (gate 0.45) 47.4, up to 3 (gate 0.40) 49.2
+  tok/s at 29k context.
+
+**NPU kernels for 1-4 rows**
+
+- *Q6_K matmul*: new kernel for 1-4 activation rows, one weight stream across merged weights, activation quantization split over
+  the threads, few output tiles split by columns. 2048x12288 with 2/3 rows: 162/223 -> 147/148 us, i.e. at memory speed.
+- *GATED_DELTA_NET* replay (the recurrent rollback of rejected drafts): one kernel for up to 4 rows; 2 rows with 1 replayed
+  91.8 -> 41.9 us.
+- *QSA selection*: score, top-k and cell list per layer (2 rows, 29k): 136/35.6/77.5 -> 42.5/9.7/7.7 us.
+- *Attention over the selected cells*: a trace showed one thread spending half to two thirds of the op on scalar work: stepping
+  back through the list's padding (32 us), then building a DMA descriptor per run of cells (~75 ns each). Now a binary search
+  finds the end, the workers gather the first two KV blocks on their own DMA queues, and both KV heads are read in one pass for up
+  to 4 query rows. 2/3/4 rows at 28.9k cells: 148/333/394 -> 92/126/168 us. A 4-row check at 29k did not even take this path
+  before: it read the whole cache, 1006 us. The path now pays from ~4k context (was 9k-34k).
+- *Polling*: the NPU slept 100 us between looks at its queue; now 10 us for the first 2 ms.
+
+**Prompt reading** (1024 tokens per batch)
+
+- *Short convolution* (the token-mixing step of the 30 recurrent layers): the input arrives transposed and used to be repacked for
+  every batch. The kernel now walks the transposed input directly and fetches the few history rows by DMA. 8192 channels, 1024
+  tokens: 4194 -> 573 us.
+- *Q6_K weights for the int8 HMX path* are unpacked again for every expert. The loop took 79 instruction packets per tile of 1024
+  weights, most of them waiting on dependency chains. Written so that the next tile's multipliers are computed next to the current
+  tile, and with -32 folded into a bit flip, it takes 35. Output is bit-identical (420 simulator cases, old loop against new).
+
+**Compiler traps** (hexagon-clang 21, HVX v79+ with extended qfloat)
+
+- A store, permute or plain copy of a qf32/qf16 register drops its extra exponent bits; zeros and tiny products can turn into
+  garbage. Link-time optimization puts such copies into the code: the previous build had 290 of them in 86 functions. On ordinary
+  random test data it passed everything, but with zeros and tiny values (1e-38 to 1e-5) mixed in it failed 28 of 106 GATED_DELTA_NET,
+  3 of 75 SSM_CONV and 11 of 82 norm cases, some with inf. Built without LTO for v79+, and with products converted to sf before a
+  permute, all of them pass.
+- Without LTO, a qf32 value that is live across a branch, loop edge or stack spill is sometimes converted on one path only and
+  then read in the wrong format. Rule: no qf32/qf16 value live across a branch or loop exit, and every build's disassembly is
+  scanned for both patterns.
+- Scalar loads from VTCM cost ~54 cycles each (a vector load every 4 cycles, a scalar load from L1 ~1).
+
+**Results** (Chiseled Q6_K, 128k context, tools, thinking, default sampling)
+
+| Context | Replies, previous build (1 greedy draft) | Replies, this build (up to 3 sampled drafts) | Prompt, per 1024 tokens at that depth |
+|---|---:|---:|---:|
+| 3.5k | 37.3 tok/s (45.5 ms/step, 1.70 tok/step) | 50.5 tok/s (48.4 ms/step, 2.45 tok/step) | 1.38 -> 1.12 s |
+| 29k | 33.4 tok/s (51.0 ms/step, 1.71 tok/step) | 47.9 tok/s (48.1 ms/step, 2.30 tok/step) | 1.85 -> 1.58 s |
+| 48k | 28.2 tok/s (55.4 ms/step, 1.56 tok/step) | 51.5 tok/s (51.8 ms/step, 2.67 tok/step) | 2.22 -> 1.96 s (at 34k) |
+
+One round per cell, two tasks of up to 220 tokens each; an earlier round of four tasks at 29k gave 33.5 -> 50.0. Tokens per step depend on the
+text that gets sampled, and at 48k the texts favoured the new build: with the same acceptance as at 29k it would be about 31 -> 45 tok/s.
+Prompt times are per batch on purpose: the first batches after a server start are slow (19 s for the first 4096 tokens in one run, 5.7 s when
+warm), which would have made the gain look like a third instead of ~15%. A whole 29k prompt, warm: ~46 -> 39 s.
+Plain requests without tools: 48 tok/s with sampling on the CPU, 40 with `--backend-sampling`, because a token sampled on the NPU
+comes without the probabilities that rejection sampling needs (46% instead of 69% of the drafts kept). The flag is off now.
+
+Checks: greedy text written with drafts, then each of 654 positions again one token at a time without drafts: the same choice at 98.2%,
+the other 12 are close calls (best two or three tokens within a factor of 1.4). Two batch sizes of the previous build agree at 96.9% of
+the positions of given text. All op suites pass on the final build (MUL_MAT 2164, MUL_MAT_ID 1073, SSM_CONV rows 90, expert fusions 40).
+
+**Accuracy** (three texts of 4096 tokens: code, prose, tool calls; mean KLD over the last 2048 tokens of each, against exact math)
+
+| | 2 rows (decode) | 4 rows (decode) | 1024 rows (prompt) |
+|---|---:|---:|---:|
+| previous build | 0.0195 | 0.0200 | 0.0344 |
+| this build | 0.0211 | 0.0207 | 0.0354 |
+| llama.cpp CPU path | 0.0328 | | |
+
+- *Which reference.* llama.cpp's CPU path rounds activations to 8 bits with one scale per 256 values, the NPU's decode kernels use one per
+  32. Judged by the CPU path this build looked 12% worse than the previous one (0.0334 against 0.0297). The table uses an exact reference
+  instead: same Q6_K weights, 32-bit activations (a vec_dot that dequantizes the row). The CPU path is the furthest from it.
+- *Is the gap real?* This build scores 0.001 higher in all three pairs, 0.0011 +- 0.0005 together, all of it in a few tokens; the median token
+  is the same. Every op was then compared on equal inputs against exact math: 56 Q6_K matmul and expert cases have the same error to four
+  digits, also on heavy-tailed data with outlier channels, and so do the other ops (attention: median NMSE 3.9e-6 against 4.0e-6 on the
+  heavy-tailed data, the matmuls 1e-4 to 3e-3). So both builds round alike,
+  and the gap is what the model makes of different last digits: two runs of one build (2 and 4 rows) are 0.015-0.018 apart, the two
+  builds 0.019.
+- *Prompt batches are rounded more coarsely than decode*, in both builds: the int8 HMX path has one activation scale per 2048 values.
+  Finer groups would help accuracy; not tried.
+
+Next for prompts: a trace of the expert matrices (32 rows per expert) shows the stages running one after the other: unpacking weights 39% of the
+time, HMX 12%, quantizing activations 9%, output 6%, the rest waiting for DMA and for threads to start and stop. The weights alone would
+need less than half of the time at memory speed, so overlapping the stages could take up to ~15% off prompt reading.
+
+**Starts after idle** (not a kernel matter, but the largest delay in daily use). Qualcomm's `libcdsprpc` evicts a process's NPU memory when
+Windows reports the process idle, after 8 to 150 seconds, sooner with little free RAM. The next request then pages 34 GB back in and
+starts 30-60 s late. A one-token request every 2 s (~35 ms each) keeps the model resident, but it needs a slot of its own. With `-np 2` a side request (chat
+title, memory) took that slot: the pings stopped, or the side request pushed the main chat out (once 52k tokens read again, 89 s).
+`-np 3 -kvu` costs 66 MiB more and fixes both. Checked: a main chat, two side requests, 75 s idle, and the next message starts after 0.5 s.
+
+Not done: start-up cost of the ~280 small matmuls per step (~1.3 ms), merging tiny ops (~1.2 ms), 4 drafts (needs 5-row kernels,
+~1%), drafting by copying earlier text (helps only when code is quoted at length), reading the next batch's per-layer embeddings from
+the SSD while the NPU computes (~5% of prompt time).
