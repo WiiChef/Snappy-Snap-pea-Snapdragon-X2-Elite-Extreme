@@ -1,0 +1,296 @@
+From cc6bdd51779e6cc7725778635831bc3675a26f83 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:09:08 -0500
+Subject: [PATCH qwen4 33/38] ggml-hexagon : short convolution reads transposed
+ prompt batches directly, products in sf before a permute
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp | 95 ++++++++++++++++-----------
+ ggml/src/ggml-hexagon/htp/ssm-conv.c  | 54 +++++++++------
+ ggml/src/ggml-hexagon/htp/ssm-conv.h  |  5 ++
+ 3 files changed, 96 insertions(+), 58 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 7183fd89..4c1b5eb6 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -2664,6 +2664,53 @@ static bool htp_kparams_solve_repeat(
+     return true;
+ }
+ 
++// Threads and tiles of the token-major kernels: whole channel ranges, up to 64 tokens at a time.
++static bool htp_kparams_ssm_conv_token_tiles(
++    const struct ggml_hexagon_session * sess,
++    uint32_t d_conv, uint32_t d_inner, uint32_t n_t, uint32_t n_s,
++    size_t x_elem_size, size_t dst_elem_size, uint32_t token_major,
++    struct htp_ssm_conv_kernel_params * kparams
++) {
++    const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
++    const size_t   vtcm_size = htp_session_vtcm_size(sess);
++
++    const uint32_t raw_rpt         = (d_inner + n_hvx - 1) / n_hvx;
++    const uint32_t d_inner_per_hvx = hex_round_up(raw_rpt, 32);
++
++    uint32_t d_inner_tile = hex_round_up(d_inner_per_hvx, 64);
++    uint32_t n_t_tile     = (std::min)(n_t, 64u);
++
++    struct htp_ssm_conv_vtcm_layout L;
++    while (true) {
++        htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t_tile, d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
++        if (L.total_bytes <= vtcm_size) {
++            break;
++        }
++        if (n_t_tile > 8) {
++            n_t_tile /= 2;
++        } else if (d_inner_tile > 64) {
++            d_inner_tile = hex_round_up(d_inner_tile / 2, 64);
++        } else if (n_t_tile > 1) {
++            n_t_tile /= 2;
++        } else {
++            return false;
++        }
++    }
++
++    kparams->n_hvx            = n_hvx;
++    kparams->d_conv           = d_conv;
++    kparams->d_inner          = d_inner;
++    kparams->n_t              = n_t;
++    kparams->n_s              = n_s;
++    kparams->d_inner_tile     = d_inner_tile;
++    kparams->vtcm_size        = (uint32_t) L.total_bytes;
++    kparams->token_major      = token_major;
++    kparams->n_t_tile         = n_t_tile;
++    kparams->n_t_blocks       = (n_t + n_t_tile - 1) / n_t_tile;
++
++    return true;
++}
++
+ static bool htp_kparams_solve_ssm_conv(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * src0,
+@@ -2729,6 +2776,14 @@ static bool htp_kparams_solve_ssm_conv(
+     const uint32_t n_s     = (uint32_t) n_s_64;
+     const uint32_t ncs     = (uint32_t) src0->ne[0];
+ 
++    // Prompt batches of channels-first rows: the per-channel kernel below fetches narrow strips with a DMA row
++    // per token, the token-major one fetches whole rows (8192 channels x 1024 tokens: 4.4 -> 0.6 ms).
++    if (src0_cf && n_t >= 16 && d_conv >= 2 && (n_s == 1 || src0->nb[2] >= (size_t) ncs * src0->nb[0]) &&
++        htp_kparams_ssm_conv_token_tiles(sess, d_conv, d_inner, n_t, n_s, src0_elem_size, dst_elem_size,
++                                         HTP_SSM_CONV_TOKEN_MAJOR_ROWS, kparams)) {
++        return true;
++    }
++
+     const size_t   vtcm_size = htp_session_vtcm_size(sess);
+     // Long prefill (n_t ~2k) overflows VTCM at full width: per-thread buffers scale with n_t,
+     // so fall back to fewer threads rather than rejecting the op (which pushes it to the CPU).
+@@ -2871,44 +2926,8 @@ static bool htp_kparams_solve_ssm_conv_token_major(
+     const uint32_t n_t     = (uint32_t) n_t_64;
+     const uint32_t n_s     = (uint32_t) n_s_64;
+ 
+-    const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
+-    const size_t   vtcm_size = htp_session_vtcm_size(sess);
+-
+-    const uint32_t raw_rpt         = (d_inner + n_hvx - 1) / n_hvx;
+-    const uint32_t d_inner_per_hvx = hex_round_up(raw_rpt, 32);
+-
+-    uint32_t d_inner_tile = hex_round_up(d_inner_per_hvx, 64);
+-    uint32_t n_t_tile     = (std::min)(n_t, 64u);
+-
+-    struct htp_ssm_conv_vtcm_layout L;
+-    while (true) {
+-        htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, d_conv, n_t_tile, d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
+-        if (L.total_bytes <= vtcm_size) {
+-            break;
+-        }
+-        if (n_t_tile > 8) {
+-            n_t_tile /= 2;
+-        } else if (d_inner_tile > 64) {
+-            d_inner_tile = hex_round_up(d_inner_tile / 2, 64);
+-        } else if (n_t_tile > 1) {
+-            n_t_tile /= 2;
+-        } else {
+-            return false;
+-        }
+-    }
+-
+-    kparams->n_hvx            = n_hvx;
+-    kparams->d_conv           = d_conv;
+-    kparams->d_inner          = d_inner;
+-    kparams->n_t              = n_t;
+-    kparams->n_s              = n_s;
+-    kparams->d_inner_tile     = d_inner_tile;
+-    kparams->vtcm_size        = (uint32_t) L.total_bytes;
+-    kparams->token_major      = 1;
+-    kparams->n_t_tile         = n_t_tile;
+-    kparams->n_t_blocks       = (n_t + n_t_tile - 1) / n_t_tile;
+-
+-    return true;
++    return htp_kparams_ssm_conv_token_tiles(sess, d_conv, d_inner, n_t, n_s, x_elem_size, dst_elem_size,
++                                            HTP_SSM_CONV_TOKEN_MAJOR_FUSED, kparams);
+ }
+ 
+ static bool htp_kparams_solve_ssm_scan(
+diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+index 847cb322..fa8835e0 100644
+--- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
++++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
+@@ -102,6 +102,7 @@ static __attribute__((noinline)) void hvx_ssm_conv_widen_f16_vtcm(const __fp16 *
+     const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+     HVX_Vector * restrict       vdst = (HVX_Vector *) dst;
+     const uint32_t              n_v  = (n_elems + VLEN_FP16 - 1) / VLEN_FP16;
++    #pragma clang loop pipeline(disable)  // the pipelined loop reads qf32 as sf when n_v is 2
+     for (uint32_t i = 0; i < n_v; ++i) {
+         HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
+         vdst[2 * i + 0]  = Q6_V_lo_W(p);
+@@ -261,6 +262,7 @@ static __attribute__((noinline)) void hvx_ssm_conv_silu_vtcm(float * restrict bu
+ 
+ // Decode dot product specialization for d_conv == 4: multiply in the raw channel-major layout,
+ // then deinterleave the products so each vector holds one tap of 32 channels, and sum.
++// The products are sf: the deinterleave would drop the extended exponent bits of qf32 (v79 and newer).
+ // Keeps both operands in DMA layout - no transpose, no scratch.
+ static __attribute__((noinline)) void hvx_ssm_conv_decode_4(const float * restrict x,
+                                                             const float * restrict w,
+@@ -270,10 +272,10 @@ static __attribute__((noinline)) void hvx_ssm_conv_decode_4(const float * restri
+         const float * xp = x + cb * 4;
+         const float * wp = w + cb * 4;
+ 
+-        HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp +  0), *(const HVX_Vector *)(wp +  0));
+-        HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 32), *(const HVX_Vector *)(wp + 32));
+-        HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 64), *(const HVX_Vector *)(wp + 64));
+-        HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(xp + 96), *(const HVX_Vector *)(wp + 96));
++        HVX_Vector p0 = hvx_vec_mul_f32_f32(*(const HVX_Vector *)(xp +  0), *(const HVX_Vector *)(wp +  0));
++        HVX_Vector p1 = hvx_vec_mul_f32_f32(*(const HVX_Vector *)(xp + 32), *(const HVX_Vector *)(wp + 32));
++        HVX_Vector p2 = hvx_vec_mul_f32_f32(*(const HVX_Vector *)(xp + 64), *(const HVX_Vector *)(wp + 64));
++        HVX_Vector p3 = hvx_vec_mul_f32_f32(*(const HVX_Vector *)(xp + 96), *(const HVX_Vector *)(wp + 96));
+ 
+         HVX_VectorPair p01 = Q6_W_vdeal_VVR(p1, p0, -4);
+         HVX_VectorPair p23 = Q6_W_vdeal_VVR(p3, p2, -4);
+@@ -281,8 +283,8 @@ static __attribute__((noinline)) void hvx_ssm_conv_decode_4(const float * restri
+         HVX_VectorPair q02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
+         HVX_VectorPair q13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
+ 
+-        HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
+-        HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
++        HVX_Vector a = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
++        HVX_Vector b = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
+ 
+         *(HVX_Vector *)(out + cb) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+     }
+@@ -299,10 +301,10 @@ static __attribute__((noinline)) void hvx_ssm_conv_decode_4_f16(const __fp16 * r
+         HVX_VectorPair x01 = hvx_vec_f16_to_f32(*(const HVX_Vector *)(xp +  0));
+         HVX_VectorPair x23 = hvx_vec_f16_to_f32(*(const HVX_Vector *)(xp + 64));
+ 
+-        HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(x01), *(const HVX_Vector *)(wp +  0));
+-        HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(x01), *(const HVX_Vector *)(wp + 32));
+-        HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(x23), *(const HVX_Vector *)(wp + 64));
+-        HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(x23), *(const HVX_Vector *)(wp + 96));
++        HVX_Vector p0 = hvx_vec_mul_f32_f32(Q6_V_lo_W(x01), *(const HVX_Vector *)(wp +  0));
++        HVX_Vector p1 = hvx_vec_mul_f32_f32(Q6_V_hi_W(x01), *(const HVX_Vector *)(wp + 32));
++        HVX_Vector p2 = hvx_vec_mul_f32_f32(Q6_V_lo_W(x23), *(const HVX_Vector *)(wp + 64));
++        HVX_Vector p3 = hvx_vec_mul_f32_f32(Q6_V_hi_W(x23), *(const HVX_Vector *)(wp + 96));
+ 
+         HVX_VectorPair p01 = Q6_W_vdeal_VVR(p1, p0, -4);
+         HVX_VectorPair p23 = Q6_W_vdeal_VVR(p3, p2, -4);
+@@ -310,8 +312,8 @@ static __attribute__((noinline)) void hvx_ssm_conv_decode_4_f16(const __fp16 * r
+         HVX_VectorPair q02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
+         HVX_VectorPair q13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
+ 
+-        HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
+-        HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
++        HVX_Vector a = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(q02), Q6_V_lo_W(q13));
++        HVX_Vector b = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(q02), Q6_V_hi_W(q13));
+ 
+         *(HVX_Vector *)(out + cb) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+     }
+@@ -1367,9 +1369,11 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
+     struct htp_ops_context *                  octx    = scctx->octx;
+     const struct htp_ssm_conv_kernel_params * kparams = scctx->kparams;
+ 
++    const bool rows_in = kparams->token_major == HTP_SSM_CONV_TOKEN_MAJOR_ROWS;
++
+     const struct htp_tensor * restrict state     = octx->src[0];
+     const struct htp_tensor * restrict weight    = octx->src[1];
+-    const struct htp_tensor * restrict x         = octx->src[2];
++    const struct htp_tensor * restrict x         = rows_in ? state : octx->src[2];
+     const struct htp_tensor * restrict dst       = octx->dsts[0];
+     const struct htp_tensor * restrict dst_state = octx->dsts[1];
+ 
+@@ -1410,8 +1414,9 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
+     const uint32_t c_stride        = hex_round_up(d_inner_tile, 64);
+ 
+     const size_t state_stride_seq_bytes     = state->nb[2];
+-    const size_t x_stride_token_bytes       = x->nb[1];
++    const size_t x_stride_token_bytes       = rows_in ? x->nb[0] : x->nb[1];
+     const size_t x_stride_seq_bytes         = x->nb[2];
++    const dma_addr_t x_data                 = x->data + (rows_in ? (size_t) s_taps * x->nb[0] : 0);
+     const size_t dst_stride_token_bytes     = dst->nb[1];
+     const size_t dst_stride_seq_bytes       = dst->nb[2];
+     const size_t dst_state_stride_seq_bytes = dst_state ? dst_state->nb[1] : 0;
+@@ -1461,11 +1466,17 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
+             const dma_addr_t st_in_ddr = state->data + seq * state_stride_seq_bytes + (size_t) (ir0 + tile_off) * s_taps * state_elem_size;
+             const size_t   x_width    = (size_t) cur_c * x_elem_size;
+             const size_t   d_width    = (size_t) cur_c * dst_elem_size;
+-            const dma_addr_t x_base   = x->data + seq * x_stride_seq_bytes + (size_t) (ir0 + tile_off) * x_elem_size;
++            const dma_addr_t x_base   = x_data + seq * x_stride_seq_bytes + (size_t) (ir0 + tile_off) * x_elem_size;
+             const dma_addr_t d_base   = dst->data + seq * dst_stride_seq_bytes + (size_t) (ir0 + tile_off) * dst_elem_size;
+ 
+-            uint8_t * st_in_vtcm = state_f16 ? (uint8_t *) hist : (uint8_t *) state_raw;
+-            dma_queue_push(dma_q, dma_make_data(st_in_vtcm, st_in_ddr), st_in_sz, st_in_sz, st_in_sz, 1);
++            if (rows_in) {  // f32 rows, already in the layout of hist
++                const dma_addr_t st_rows_ddr = state->data + seq * state_stride_seq_bytes + (size_t) (ir0 + tile_off) * sizeof(float);
++                dma_queue_push(dma_q, dma_make_data(hist, st_rows_ddr), (size_t) c_stride * sizeof(float), state->nb[0],
++                               (size_t) cur_c * sizeof(float), s_taps);
++            } else {
++                uint8_t * st_in_vtcm = state_f16 ? (uint8_t *) hist : (uint8_t *) state_raw;
++                dma_queue_push(dma_q, dma_make_data(st_in_vtcm, st_in_ddr), st_in_sz, st_in_sz, st_in_sz, 1);
++            }
+ 
+             const uint32_t cur_t0 = MIN(n_t_tile, n_t);
+             dma_queue_push(dma_q, dma_make_data(dst->data, d_tile[0]), 0, 0, 0, 0);
+@@ -1479,7 +1490,9 @@ static void ssm_conv_thread_token_major(const htp_thread_t * th, unsigned int nt
+ 
+             dma_queue_pop(dma_q);  // state
+             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
+-            state_unpack_fn(state_raw, hist, cur_c, c_stride, s_taps);
++            if (!rows_in) {
++                state_unpack_fn(state_raw, hist, cur_c, c_stride, s_taps);
++            }
+             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) tile_off);
+ 
+             const float * restrict wp = src1_T + tile_off;
+@@ -1570,7 +1583,8 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
+ 
+     struct htp_ssm_conv_vtcm_layout L;
+     if (kparams->token_major) {
+-        const size_t x_elem_size = (src2->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
++        const struct htp_tensor * x = kparams->token_major == HTP_SSM_CONV_TOKEN_MAJOR_ROWS ? src0 : src2;
++        const size_t x_elem_size = (x->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
+         htp_ssm_conv_token_vtcm_layout_build(&L, d_inner_per_hvx, kparams->d_conv, kparams->n_t_tile,
+                                              kparams->d_inner_tile, n_hvx, x_elem_size, dst_elem_size);
+     } else {
+@@ -1585,7 +1599,7 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
+     const bool apply_silu = kparams->silu != 0;
+ 
+     if (kparams->token_major) {
+-        const bool x_f16      = (src2->type == HTP_TYPE_F16);
++        const bool x_f16      = kparams->token_major == HTP_SSM_CONV_TOKEN_MAJOR_ROWS ? src0_f16 : (src2->type == HTP_TYPE_F16);
+         const bool dst_st_f16 = (dst_state && dst_state->type == HTP_TYPE_F16);
+         const bool is_d4      = (kparams->d_conv == 4);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.h b/ggml/src/ggml-hexagon/htp/ssm-conv.h
+index 97a49c59..d8b16e52 100644
+--- a/ggml/src/ggml-hexagon/htp/ssm-conv.h
++++ b/ggml/src/ggml-hexagon/htp/ssm-conv.h
+@@ -8,6 +8,11 @@
+ #include "htp-ops.h"
+ #include "htp-vtcm.h"
+ 
++// token_major values. ROWS: src0 is one [d_inner, d_conv - 1 + n_t] tensor (seen through a transposed view):
++// the state rows, then the x rows.
++#define HTP_SSM_CONV_TOKEN_MAJOR_FUSED 1  // src0 = state [d_conv - 1, d_inner], src2 = x [d_inner, n_t]
++#define HTP_SSM_CONV_TOKEN_MAJOR_ROWS  2
++
+ struct htp_ssm_conv_kernel_params {
+     uint32_t n_hvx;
+     uint32_t d_conv;

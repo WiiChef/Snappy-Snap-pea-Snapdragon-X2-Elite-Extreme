@@ -1,0 +1,34 @@
+From 661f7211eaa7eebb7e6e4e33ab1f18f913e1bd48 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 05:24:08 -0500
+Subject: [PATCH qwen4 03/38] qwen4exp: reduced-vocab MTP draft head
+ (LLAMA_MTP_DRAFT_VOCAB) in the MTP sidecar graph
+
+The draft step used the sidecar's full 248k-row Q8_0 head (0.54 GB per draft token). With a 64k Q4_0 subset:
+Qwen4-35B-A3B Q4_K_M gated MTP-3 30.0/27.7 -> 33.9/32.5 tok/s (code/prose); verify keeps the full head.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/qwen4exp.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index d9e41983..a037bf82 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -673,7 +673,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    if (model.output_draft && n_outputs == 1) {
++        // reduced-vocab draft head (LLAMA_MTP_DRAFT_VOCAB): logits over the subset only; backend sampling maps the
++        // indices back to token ids. Verify runs the target's own full head, so the output is unchanged.
++        cur = build_lora_mm(model.output_draft, cur);
++        res->t_logits_map = model.output_draft_ids;
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

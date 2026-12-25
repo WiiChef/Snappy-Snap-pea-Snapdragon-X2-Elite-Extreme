@@ -1,8 +1,8 @@
 From dc730aecd8c233cc8a07c5e554d67c7842bd629a Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 12:50:53 -0500
-Subject: [PATCH 48/57] hexagon: CPU expert split v2 - NEON kernel on the NPU's
- tiled Q6_K, persistent spin pool (experimental, off by default)
+Subject: [PATCH qwen4 16/38] hexagon: CPU expert split v2 - NEON kernel on the
+ NPU's tiled Q6_K, persistent spin pool (experimental, off by default)
 
 Plain decode +3-4% at k=2; gated MTP-3 slower. Not merged.
 
@@ -536,7 +536,7 @@ index 00000000..dffef2c4
 +hexagon_cpu_moe_job *  hexagon_cpu_moe_slot(hexagon_cpu_moe_pool * p, uint32_t seq);
 +void                   hexagon_cpu_moe_stop(hexagon_cpu_moe_pool * p);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index 9935b924..9b703f46 100644
+index 5822956c..20399e48 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -2050,7 +2050,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, struct htp_mm_
@@ -583,6 +583,3 @@ index 4336dc2a..83c8c042 100644
              }
          } else {
              const auto & file = files.at(weight->idx);
--- 
-2.55.0.windows.5
-

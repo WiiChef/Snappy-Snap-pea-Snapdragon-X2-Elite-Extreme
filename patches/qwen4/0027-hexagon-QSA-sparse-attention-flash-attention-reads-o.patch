@@ -1,0 +1,1475 @@
+From 33b1ec60ffe17a2efe35358773d61fd619ede89e Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:23:26 -0500
+Subject: [PATCH qwen4 27/38] hexagon: QSA sparse attention, flash attention
+ reads only the selected K/V cells
+
+ggml_top_k_rows (TOP_K_MASK with op_params[0] = 1) turns the QSA pool picks of a
+group of up to 8 tokens into one list of cells, plus each token's F16/F32 mask
+over that list. ggml_flash_attn_ext_rows (src[5] = kv_rows) then gathers only
+those K/V rows. qwen4exp uses it for decode and MTP verify when the cache is at
+least 4x the list (LLAMA_QSA_ROWS=0 turns it off, LLAMA_QSA_ROWS_MIN sets the
+ratio).
+
+Hexagon: a LIST kernel (HVX gathers into cached scratch, scalar passes there,
+since scalar VTCM access is slow; 30-90 us per call) and a K/V gather in
+flash-attn-ops.c (runs of consecutive cells as DMA descriptors from a per-queue
+pool chained into the ring). CPU reference implementation; CUDA rejects the
+row form.
+
+Qwen4 35B-A3B Q6_K + MTP: decode 33.4 -> 34.5 tok/s at 30k, 19.9 -> 24.6 tok/s
+at 253k. test-backend-ops TOP_K_MASK 62/62, FLASH_ATTN_EXT 60/60 on HTP0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/include/ggml.h                        |  23 ++
+ ggml/src/ggml-cpu/ops.cpp                  | 110 ++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu            |   3 +-
+ ggml/src/ggml-hexagon/htp-kparams.cpp      | 151 ++++++++++-
+ ggml/src/ggml-hexagon/htp-opnode.cpp       |   1 +
+ ggml/src/ggml-hexagon/htp/flash-attn-ops.c | 215 +++++++++++++--
+ ggml/src/ggml-hexagon/htp/flash-attn-ops.h |   1 +
+ ggml/src/ggml-hexagon/htp/top-k-mask-ops.c | 288 ++++++++++++++++++++-
+ ggml/src/ggml-hexagon/htp/top-k-mask-ops.h |  43 +++
+ ggml/src/ggml.c                            |  56 ++++
+ src/models/models.h                        |   5 +-
+ src/models/qwen4exp.cpp                    |  51 +++-
+ tests/test-backend-ops.cpp                 |  70 +++++
+ 13 files changed, 976 insertions(+), 41 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 4666b82d..c1818f11 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2581,6 +2581,29 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
+ 
++    // the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
++    // (GGML_OP_TOP_K_MASK with op_params = { 1, n_kv, n_group })
++    //
++    // top_k, score, blocks, extra: as in ggml_top_k_mask, with rows [n_top, n_rows] (ne2 = ne3 = 1)
++    // a group's list: the member cells of the picks live in any of its rows, in ascending pick order,
++    //                 then the extra cells of each of its rows in row order, then -1 padding
++    // type I32:       res [n_res, n_groups]:          the lists
++    // type F16, F32:  res [n_res, n_group, n_groups]: res[j, i, g] = 0 where entry j of list g is a cell that row g*n_group + i keeps,
++    //                                                 -inf elsewhere (padding, the other rows' cells, rows past n_rows)
++    // n_groups = ceil(n_rows / n_group), 1 <= n_group <= 8, n_res >= min(n_group*n_top, n_pick)*n_blk + n_group*n_extra
++    // cells out of [0, n_kv) are skipped; a row's picks and extra cells must not share a cell
++    //
++    GGML_API struct ggml_tensor * ggml_top_k_rows(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * top_k,
++            struct ggml_tensor  * score,
++            struct ggml_tensor  * blocks,
++            struct ggml_tensor  * extra,
++            int64_t               n_kv,
++            int64_t               n_res,
++            int64_t               n_group,
++            enum ggml_type        type);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d01b6c11..206ff72a 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <vector>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -11845,9 +11846,118 @@ void ggml_compute_forward_dsv4_hc_post(
+ 
+ // ggml_compute_forward_top_k_mask
+ 
++// ggml_top_k_rows: the kept cells of each group of rows as a list (I32) or each row's mask over it (F16, F32)
++static void ggml_compute_forward_top_k_rows(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * top_k  = dst->src[1];
++    const ggml_tensor * score  = dst->src[2];
++    const ggml_tensor * blocks = dst->src[3];
++    const ggml_tensor * extra  = dst->src[4];
++
++    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
++
++    const int64_t n_kv     = ggml_get_op_params_i32(dst, 1);
++    const int64_t n_group  = ggml_get_op_params_i32(dst, 2);
++    const int64_t n_res    = dst->ne[0];
++    const int64_t n_rows   = top_k->ne[1];
++    const int64_t n_groups = (n_rows + n_group - 1) / n_group;
++    const int64_t n_top    = top_k->ne[0];
++    const int64_t n_blk    = blocks ? blocks->ne[0] : 1;
++    const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
++    const int64_t n_extra  = extra ? extra->ne[0] : 0;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    std::vector<uint8_t> flags(n_pick);
++    std::vector<int32_t> cells;
++    std::vector<uint8_t> rmask;
++
++    for (int64_t g = ith; g < n_groups; g += nth) {
++        std::fill(flags.begin(), flags.end(), 0);
++        cells.clear();
++        rmask.clear();
++
++        const int64_t n_in = std::min(n_group, n_rows - g*n_group);
++
++        // the live picks of each row as bits of its pick's flag
++        for (int64_t i = 0; i < n_in; ++i) {
++            const int64_t r = g*n_group + i;
++            const char * top_k_row = (const char *) top_k->data + r*top_k->nb[1];
++            for (int64_t j = 0; j < n_top; ++j) {
++                const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
++                if (p < 0 || p >= n_pick) {
++                    continue;
++                }
++                if (score) {
++                    const float s = *(const float *) ((const char *) score->data + p*score->nb[0] + r*score->nb[1]);
++                    if (!(s > -INFINITY)) {
++                        continue;
++                    }
++                }
++                flags[p] |= (uint8_t) (1u << i);
++            }
++        }
++
++        auto keep = [&](int32_t c, uint8_t m) {
++            if (c >= 0 && c < n_kv) {
++                cells.push_back(c);
++                rmask.push_back(m);
++            }
++        };
++        for (int64_t p = 0; p < n_pick; ++p) {
++            if (!flags[p]) {
++                continue;
++            }
++            if (!blocks) {
++                keep((int32_t) p, flags[p]);
++                continue;
++            }
++            for (int64_t k = 0; k < n_blk; ++k) {
++                keep(*(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]), flags[p]);
++            }
++        }
++        if (extra) {
++            for (int64_t i = 0; i < n_in; ++i) {
++                const char * extra_row = (const char *) extra->data + (g*n_group + i)*extra->nb[1];
++                for (int64_t j = 0; j < n_extra; ++j) {
++                    keep(*(const int32_t *) (extra_row + j*extra->nb[0]), (uint8_t) (1u << i));
++                }
++            }
++        }
++        GGML_ASSERT((int64_t) cells.size() <= n_res);
++
++        const int64_t n_cells = (int64_t) cells.size();
++        if (dst->type == GGML_TYPE_I32) {
++            int32_t * out = (int32_t *) ((char *) dst->data + g*dst->nb[1]);
++            for (int64_t j = 0; j < n_res; ++j) {
++                out[j] = j < n_cells ? cells[j] : -1;
++            }
++            continue;
++        }
++        for (int64_t i = 0; i < n_group; ++i) {
++            char * row = (char *) dst->data + i*dst->nb[1] + g*dst->nb[2];
++            for (int64_t j = 0; j < n_res; ++j) {
++                const bool kept = j < n_cells && ((rmask[j] >> i) & 1);
++                if (dst->type == GGML_TYPE_F16) {
++                    ((ggml_fp16_t *) row)[j] = GGML_CPU_FP32_TO_FP16(kept ? 0.0f : -INFINITY);
++                } else {
++                    ((float *) row)[j] = kept ? 0.0f : -INFINITY;
++                }
++            }
++        }
++    }
++}
++
+ void ggml_compute_forward_top_k_mask(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 0) != 0) {
++        ggml_compute_forward_top_k_rows(params, dst);
++        return;
++    }
++
+     const ggml_tensor * mask   = dst->src[0];
+     const ggml_tensor * top_k  = dst->src[1];
+     const ggml_tensor * score  = dst->src[2];
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bae6013..80782bc0 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4646,7 +4646,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_LIGHTNING_INDEXER:
+             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
+         case GGML_OP_TOP_K_MASK:
+-            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
++            // op_params[0] != 0: the row-list form of ggml_top_k_rows, not implemented here
++            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && ggml_get_op_params_i32(op, 0) == 0;
+         case GGML_OP_SLEEP:
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+             return false;
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 24cbb7fa..87517d7c 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -348,11 +348,23 @@ static bool htp_kparams_solve_flash_attn(
+         return false;
+     }
+ 
+-    // K/V row lists and indexed bias are not supported
+-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
++    // indexed bias is not supported
++    if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+         return false;
+     }
+ 
++    // K/V row lists (HMX only): one I32 list per q slice over one K/V cache, the mask over list positions
++    const struct ggml_tensor * kv_rows = op->src[5];
++    if (kv_rows) {
++        const struct ggml_tensor * qq = op->src[0];
++        const struct ggml_tensor * mm = op->src[3];
++        static const bool opt_fa_rows = [] { const char * e = getenv("GGML_HEXAGON_FA_ROWS"); return !e || atoi(e) != 0; }();
++        if (!opt_fa_rows || kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) || kv_rows->ne[1] != qq->ne[3] ||
++            op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1 || !mm || mm->ne[0] < kv_rows->ne[0] || kv_rows->ne[0] == 0) {
++            return false;
++        }
++    }
++
+     memset(kparams, 0, sizeof(*kparams));
+ 
+     const struct ggml_tensor * q     = op->src[0];
+@@ -383,7 +395,8 @@ static bool htp_kparams_solve_flash_attn(
+     const uint32_t neq0 = q->ne[0];
+     const uint32_t neq1 = q->ne[1];
+     const uint32_t neq2 = q->ne[2];
+-    const uint32_t nek1 = k->ne[1];
++    // with K/V row lists the KV loop runs over the list positions
++    const uint32_t nek1 = kv_rows ? (uint32_t) kv_rows->ne[0] : (uint32_t) k->ne[1];
+     const uint32_t nev0 = v->ne[0];
+ 
+     const uint32_t DK = neq0;
+@@ -482,6 +495,9 @@ static bool htp_kparams_solve_flash_attn(
+         }
+ 
+         if (chunk_ok) {
++            if (kv_rows) {
++                kparams->flags |= HTP_FA_FLAG_KV_ROWS;
++            }
+             kparams->kernel_type = lp.kernel_type;
+             if (logit_softcap == 0.0f) {
+                 kparams->scale         = scale * (float) M_LOG2E;
+@@ -510,6 +526,10 @@ static bool htp_kparams_solve_flash_attn(
+         }
+     }
+ 
++    if (kv_rows) {
++        return false;
++    }
++
+     kparams->kernel_type = HTP_FA_KERNEL_HVX;
+     kparams->Br          = 1;
+     kparams->Bc          = 64;
+@@ -4286,6 +4306,127 @@ static bool htp_top_k_mask_row_flat(const struct ggml_tensor * t, const struct g
+            (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1] * t->ne[2]);
+ }
+ 
++// ggml_top_k_rows (op_params[0] = 1): one row per thread, the picks marked in a flag array and listed in ascending order
++static bool htp_kparams_solve_top_k_list(
++    const struct ggml_hexagon_session * sess,
++    const struct ggml_tensor * op,
++    struct htp_top_k_mask_kernel_params * kparams
++) {
++    const struct ggml_tensor * top_k  = op->src[1];
++    const struct ggml_tensor * score  = op->src[2];
++    const struct ggml_tensor * blocks = op->src[3];
++    const struct ggml_tensor * extra  = op->src[4];
++    const struct ggml_tensor * dst    = op;
++
++    if (dst->type != GGML_TYPE_I32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const size_t elem_size = ggml_type_size(dst->type);
++    if (dst->nb[0] != elem_size || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    // rows [n_top, n_rows]: score and extra follow the rows of top_k
++    const auto rows_ok = [&](const struct ggml_tensor * t) {
++        return t->nb[0] == 4 && t->ne[1] == top_k->ne[1] && t->ne[2] == 1 && t->ne[3] == 1;
++    };
++    if (top_k->type != GGML_TYPE_I32 || !rows_ok(top_k)) {
++        return false;
++    }
++    if (score && (score->type != GGML_TYPE_F32 || !rows_ok(score))) {
++        return false;
++    }
++    if (extra && (extra->type != GGML_TYPE_I32 || !rows_ok(extra))) {
++        return false;
++    }
++    if (blocks && (blocks->type != GGML_TYPE_I32 || blocks->nb[0] != 4 || blocks->nb[1] != (size_t) blocks->ne[0] * 4 || blocks->nb[1] > INT16_MAX)) {
++        return false;
++    }
++
++    const int64_t  n_kv    = ggml_get_op_params_i32(op, 1);
++    const uint32_t n_group = (uint32_t) ggml_get_op_params_i32(op, 2);
++    if (n_group < 1 || n_group > 8) {
++        return false;
++    }
++
++    struct htp_top_k_mask_shape S = {};
++    S.n_kv       = (uint32_t) n_kv;
++    S.elem_size  = (uint32_t) elem_size;
++    S.n_top      = (uint32_t) top_k->ne[0];
++    S.n_blk      = blocks ? (uint32_t) blocks->ne[0] : 0;
++    S.n_pick     = (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv);
++    S.n_extra    = extra ? (uint32_t) extra->ne[0] : 0;
++    S.has_score  = score  ? 1 : 0;
++    S.has_blocks = blocks ? 1 : 0;
++
++    const uint32_t n_rows   = (uint32_t) top_k->ne[1];
++    const uint32_t n_groups = (n_rows + n_group - 1) / n_group;
++    const uint32_t n_res    = (uint32_t) dst->ne[0];
++    if (n_kv <= 0 || n_rows == 0 || S.n_pick == 0 || S.n_top == 0 || (blocks && S.n_blk == 0) || (extra && S.n_extra == 0)) {
++        return false;
++    }
++    // every kept cell has a slot: picks are listed once, so n_pick bounds them as well as n_group * n_top
++    if ((uint64_t) (std::min)(n_group * S.n_top, S.n_pick) * (std::max)(S.n_blk, 1u) + (uint64_t) n_group * S.n_extra > n_res) {
++        return false;
++    }
++
++    uint32_t n_hvx = (std::max)(1u, (std::min)(htp_session_n_hvx(sess), n_groups));
++    struct htp_top_k_list_vtcm_layout L;
++    htp_top_k_list_vtcm_layout_build(&L, &S, n_res, (uint32_t) elem_size, n_hvx);
++    while (L.total_bytes > htp_session_vtcm_size(sess) && n_hvx > 1) {
++        n_hvx--;
++        htp_top_k_list_vtcm_layout_build(&L, &S, n_res, (uint32_t) elem_size, n_hvx);
++    }
++    if (L.total_bytes > htp_session_vtcm_size(sess)) {
++        return false;
++    }
++
++    const uint64_t off_extra = htp_top_k_mask_rowin_off_extra(S.n_top);
++    const uint64_t off_score = htp_top_k_mask_rowin_off_score(S.n_top, S.n_extra);
++    const uint64_t u16_max   = (uint64_t) UINT16_MAX * HTP_TOP_K_MASK_UNIT;
++    if (L.rowin_bytes > u16_max || off_extra > u16_max || off_score > u16_max || L.off_rowin > u16_max || L.off_blocks > u16_max) {
++        return false;
++    }
++    const auto units = [](uint64_t bytes) { return (uint16_t) (bytes / HTP_TOP_K_MASK_UNIT); };
++
++    kparams->n_hvx        = (uint8_t) n_hvx;
++    kparams->kernel_type  = (uint8_t) HTP_TOP_K_MASK_KERNEL_LIST;
++    kparams->flags        = (dst->type == GGML_TYPE_F16 ? HTP_TOP_K_MASK_F16 : 0) |
++                            (dst->type == GGML_TYPE_I32 ? HTP_TOP_K_MASK_OUT_I32 : 0) |
++                            (score  ? HTP_TOP_K_MASK_HAS_SCORE  : 0) |
++                            (blocks ? HTP_TOP_K_MASK_HAS_BLOCKS : 0) |
++                            (extra  ? HTP_TOP_K_MASK_HAS_EXTRA  : 0);
++    kparams->elem_size    = (uint8_t) elem_size;
++    kparams->vtcm_size    = (uint32_t) L.total_bytes;
++    kparams->n_kv         = S.n_kv;
++    kparams->n_top        = S.n_top;
++    kparams->n_pick       = S.n_pick;
++    kparams->n_extra      = S.n_extra;
++    kparams->blocks_bytes = (uint32_t) L.blocks_bytes;
++    kparams->score_bytes  = score ? S.n_pick * 4 : 0;
++    kparams->n_blk        = (uint16_t) S.n_blk;
++    kparams->blocks_nb1   = (uint16_t) (blocks ? blocks->nb[1] : 0);
++    kparams->off_blocks_u    = units(L.off_blocks);
++    kparams->off_rowin_u     = units(L.off_rowin);
++    kparams->rowin_units     = units(L.rowin_bytes);
++    kparams->off_extra_units = units(off_extra);
++    kparams->off_score_units = units(off_score);
++
++    kparams->u.list.total_rows  = n_groups;
++    kparams->u.list.n_rows      = n_rows;
++    kparams->u.list.n_group     = n_group;
++    kparams->u.list.rs_top      = (uint32_t) top_k->nb[1];
++    kparams->u.list.rs_extra    = extra ? (uint32_t) extra->nb[1] : 0;
++    kparams->u.list.rs_score    = score ? (uint32_t) score->nb[1] : 0;
++    kparams->u.list.rs_dst      = (uint32_t) dst->nb[1];
++    kparams->u.list.n_res       = n_res;
++    kparams->u.list.off_flags   = (uint32_t) L.off_flags;
++    kparams->u.list.off_out     = (uint32_t) L.off_out;
++    kparams->u.list.flags_bytes = (uint32_t) L.flags_bytes;
++    kparams->u.list.out_bytes   = (uint32_t) L.out_bytes;
++
++    return true;
++}
++
+ static bool htp_kparams_solve_top_k_mask(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * op,
+@@ -4293,6 +4434,10 @@ static bool htp_kparams_solve_top_k_mask(
+ ) {
+     memset(kparams, 0, sizeof(*kparams));
+ 
++    if (ggml_get_op_params_i32(op, 0) != 0) {
++        return htp_kparams_solve_top_k_list(sess, op, kparams);
++    }
++
+     const struct ggml_tensor * mask   = op->src[0];
+     const struct ggml_tensor * top_k  = op->src[1];
+     const struct ggml_tensor * score  = op->src[2];
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index 90aa080f..05e83d57 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -271,6 +271,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
+         switch (kparams->kernel_type) {
+             case HTP_TOP_K_MASK_KERNEL_ROWS:  ktype_str = "rows"; break;
+             case HTP_TOP_K_MASK_KERNEL_PICKS: ktype_str = "picks"; break;
++            case HTP_TOP_K_MASK_KERNEL_LIST:  ktype_str = "list"; break;
+         }
+         snprintf(str, max_size, "%s nhvx %u tile %u x%u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_cols, (unsigned int) kparams->n_col_tiles, (unsigned int) kparams->vtcm_size);
+     } else if (node.opcode == HTP_OP_FILL) {
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+index b79ca437..4a7c25ce 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -3,6 +3,7 @@
+ #include <HAP_farf.h>
+ #include <math.h>
+ #include <stdbool.h>
++#include <stdlib.h>
+ #include <stdatomic.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -143,6 +144,7 @@ struct hmx_fa_context {
+     uint32_t     DK, DV;
+     uint32_t     DK_pad, DV_pad;  // head_dim rounded up to 64 for HMX tiling
+     uint32_t     n_kv;        // kv_len
++    const int32_t * kv_list;  // K/V row list of the current q slice (DDR copy), NULL: cache rows
+     uint32_t     n_kv_heads;  // number of KV heads
+     uint32_t     n_heads;     // number of Q heads
+     uint32_t     G;           // GQA factor = n_heads / n_kv_heads
+@@ -209,6 +211,138 @@ struct hmx_fa_context {
+     dma_cache_fa * m_cache;
+ };
+ 
++// ============================================================================
++// K/V row lists (ggml_flash_attn_ext_rows): a block's rows are gathered as runs of consecutive cache cells.
++// All runs but the last go out as descriptors of a per-queue pool linked into the queue's chain, the last one as the
++// queue entry, so a block still costs one push and one pop. The engine completes a chain in order.
++// ============================================================================
++
++#define FA_GATHER_POOL 2048
++
++struct fa_gather_pool {
++    dma_queue *       q;
++    uint32_t          idx;
++    uint32_t          used;
++    dma_descriptor_2d desc[FA_GATHER_POOL] __attribute__((aligned(64)));
++};
++
++static struct fa_gather_pool fa_gather_pools[HTP_MAX_NTHREADS];
++
++// main thread, before any gather: map each thread's queue to its pool (pools keep their descriptors across ops)
++static void fa_gather_pools_init(struct htp_context * ctx) {
++    for (uint32_t i = 0; i < ctx->n_threads && i < HTP_MAX_NTHREADS; i++) {
++        if (fa_gather_pools[i].q != ctx->dma[i]) {
++            fa_gather_pools[i].q    = ctx->dma[i];
++            fa_gather_pools[i].idx  = 0;
++            fa_gather_pools[i].used = 0;
++        }
++    }
++}
++
++static inline struct fa_gather_pool * fa_gather_pool_of(dma_queue * q) {
++    for (uint32_t i = 0; i < HTP_MAX_NTHREADS; i++) {
++        if (fa_gather_pools[i].q == q) {
++            return &fa_gather_pools[i];
++        }
++    }
++    return NULL;
++}
++
++// the 2D descriptor dma_ring_push_single_2d builds, not linked
++static inline void fa_gather_desc_fill(dma_descriptor_2d * desc, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
++#if __HVX_ARCH__ > 79
++    const uint32_t src_hi = (uint32_t) (ddata.src >> 32);
++    const uint32_t dst_hi = (uint32_t) (ddata.dst >> 32);
++    const bool is_ext     = (src_hi | dst_hi) != 0;
++#endif
++    desc->next           = NULL;
++    desc->reserved1      = 0;
++    desc->desc_size      = 1; // 2d mode
++    desc->src_bypass     = 1;
++    desc->dst_bypass     = 1;
++    desc->src_comp       = 0;
++    desc->dst_comp       = 0;
++    desc->order          = 0;
++    desc->done           = 0;
++    desc->src_stride     = src_stride;
++    desc->dst_stride     = dst_stride;
++    desc->src            = (uint32_t) ddata.src;
++    desc->dst            = (uint32_t) ddata.dst;
++    desc->row_size       = row_size;
++#if __HVX_ARCH__ < 75
++    desc->reserved0      = 0;
++    desc->desc_type      = 0;
++    desc->nrows          = nrows;
++    desc->src_offset     = 0;
++    desc->dst_offset     = 0;
++#else
++#if __HVX_ARCH__ > 79
++    desc->src_upper      = src_hi;
++    desc->dst_upper      = dst_hi;
++    desc->allocation     = 0;
++    desc->reserved0      = 0;
++    desc->transform      = 0;
++    desc->desc_type      = is_ext ? 10 : 9;
++#else
++    desc->reserved0      = 0;
++    desc->desc_type      = 9;
++#endif
++    desc->nrows_lo       = (nrows & 0xff);
++    desc->nrows_hi       = (nrows >> 8);
++    desc->offset         = 0;
++#endif
++}
++
++// n rows of K or V into dst: list == NULL reads cache rows [start, start + n) from base, else cells list[start..start + n).
++// Negative cells (padding, masked by the caller) read cell 0. One queue entry whose dst is dst.
++static void fa_push_kv(dma_queue * q, void * dst, dma_addr_t base, size_t src_stride, size_t dst_stride, size_t row_size,
++                       const int32_t * list, uint32_t start, uint32_t n) {
++    if (!list) {
++        dma_queue_push(q, dma_make_data(dst, base + (dma_addr_t) start * src_stride), dst_stride, src_stride, row_size, n);
++        return;
++    }
++    if (n == 0) {
++        dma_queue_push(q, dma_make_data(dst, base), 0, 0, 0, 0);
++        return;
++    }
++
++    struct fa_gather_pool * p = fa_gather_pool_of(q);  // fa_gather_pools_init mapped every thread's queue
++    assert(p);
++    dma_ring *              r = q->ring0;
++    const int32_t *         l = list + start;
++
++    uint32_t j = 0;
++    while (j < n) {
++        const int32_t c0  = l[j] < 0 ? 0 : l[j];
++        uint32_t      len = 1;
++        while (j + len < n && l[j + len] == c0 + (int32_t) len && len < DMA_MAX_NROWS) {
++            len++;
++        }
++        const dma_data dd = dma_make_data((uint8_t *) dst + (size_t) j * dst_stride, base + (dma_addr_t) c0 * src_stride);
++        j += len;
++
++        if (j == n) {  // the queue entry, its pop hands back dst
++            dma_ring_push_single_2d(r, dd, dst_stride, src_stride, row_size, len);
++            r->data[(r->push_idx - 1) & r->idx_mask] = dma_make_data(dst, base);
++            break;
++        }
++
++        volatile dma_descriptor_2d * d = &p->desc[p->idx];
++        if (p->used < FA_GATHER_POOL) {
++            p->used++;
++        } else {
++            while (!d->done) {
++                dmpoll();
++            }
++        }
++        p->idx = (p->idx + 1) & (FA_GATHER_POOL - 1);
++
++        fa_gather_desc_fill((dma_descriptor_2d *) d, dd, dst_stride, src_stride, row_size, len);
++        dmlink(r->tail, (void *) d);
++        r->tail = (dma_descriptor_2d *) d;
++    }
++}
++
+ // Scan mask rows [q_start, q_start + n_rows_q) and build compact list of KV blocks with any entry != -inf.
+ static uint32_t fa_scan_active_blocks(
+         dma_queue *               dma_q,
+@@ -2842,6 +2976,8 @@ typedef struct {
+     size_t              k_nb1;      // DDR row stride
+     size_t              k_row;      // bytes per row
+     size_t              k_row_pad;  // VTCM row stride
++    // K/V row lists: the list from the k2/v2 block's first row, k2_src/v2_src are then cell 0 of the kv head (NULL: cache rows)
++    const int32_t *     kv_list;
+ } fa_dec_fused_args_t;
+ 
+ // K slice [start, end) of a block that worker w (of nw) re-lays out: same split as fa_k_interleave_thread.
+@@ -2874,8 +3010,7 @@ static void fa_dec_fused_thread(const htp_thread_t * th, unsigned int n, unsigne
+     if (a->k2_rows) {  // raw K buffer of block s was re-laid last step: free
+         fa_dec_k_slice(a->k2_rows, a->k2_rows_per_t, w, &s, &e);
+         if (s < e) {
+-            dma_queue_push(th->dma_q, dma_make_data(a->k2_dst + (size_t) s * a->k_row_pad, a->k2_src + (dma_addr_t) s * a->k_nb1),
+-                           a->k_row_pad, a->k_nb1, a->k_row, e - s);
++            fa_push_kv(th->dma_q, a->k2_dst + (size_t) s * a->k_row_pad, a->k2_src, a->k_nb1, a->k_row_pad, a->k_row, a->kv_list, s, e - s);
+         }
+     }
+     fa_v_interleave_thread(th, nw, w, a->vargs);
+@@ -2883,8 +3018,7 @@ static void fa_dec_fused_thread(const htp_thread_t * th, unsigned int n, unsigne
+         fa_dec_k_slice(a->v2_rows, a->v2_rows_per_t, w, &s, &e);
+         if (s < e) {
+             uint8_t * dst = (uint8_t *) a->vargs->v_src;
+-            dma_queue_push(th->dma_q, dma_make_data(dst + (size_t) s * a->v_row_pad, a->v2_src + (dma_addr_t) s * a->v_nb1),
+-                           a->v_row_pad, a->v_nb1, a->v_row, e - s);
++            fa_push_kv(th->dma_q, dst + (size_t) s * a->v_row_pad, a->v2_src, a->v_nb1, a->v_row_pad, a->v_row, a->kv_list, s, e - s);
+         }
+     }
+     if (a->kargs) {
+@@ -3414,13 +3548,12 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor
+     const uint32_t  prefetch_start = b * Bc;
+     const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
+     if (with_k) {
+-        const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+-        dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
++        fa_push_kv(dma_q, factx->vtcm_k_fp16[prefetch_buf], k->data + ik2 * k->nb[2] + ik3 * k->nb[3], k->nb[1], size_k_row_padded, size_k_row,
++                   factx->kv_list, prefetch_start, prefetch_rows);
+     }
+     if (with_v) {
+-        const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+-        dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row,
+-                      prefetch_rows);
++        fa_push_kv(dma_q, factx->vtcm_v_fp16[prefetch_buf], v->data + iv2 * v->nb[2] + iv3 * v->nb[3], v->nb[1], size_v_row_padded, size_v_row,
++                   factx->kv_list, prefetch_start, prefetch_rows);
+     }
+ 
+     if (mask && with_m) {
+@@ -3475,7 +3608,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     const uint32_t neq2 = q->ne[2];  // n_heads
+     const uint32_t neq3 = q->ne[3];  // n_seqs
+ 
+-    const uint32_t nek1 = k->ne[1];  // kv_len
++    uint32_t nek1 = k->ne[1];  // kv_len; K/V row lists: the used length of the current slice's list
+ 
+     const uint32_t nev0 = v->ne[0];  // head_dim (DV)
+ 
+@@ -3748,9 +3881,40 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     hmx_fa_o_update_job_t ou_job;
+     hmx_fa_o_norm_job_t   on_job;
+ 
++    // ======== K/V row lists ========
++    // one list per q slice (src[5]: [n_list, neq3] I32), copied to DDR scratch for the scalar run scan
++    const struct htp_tensor * kv_rows = (kparams->flags & HTP_FA_FLAG_KV_ROWS) ? octx->src[5] : NULL;
++    static int32_t * rows_buf      = NULL;
++    static size_t    rows_buf_size = 0;
++    uint32_t         n_list        = 0;
++    if (kv_rows) {
++        n_list = kv_rows->ne[0];
++        const size_t need = hex_round_up((size_t) n_list * kv_rows->ne[1] * sizeof(int32_t), 128);
++        if (need > rows_buf_size) {
++            free(rows_buf);
++            rows_buf      = (int32_t *) memalign(128, need);
++            rows_buf_size = rows_buf ? need : 0;
++        }
++        if (!rows_buf || htp_tensor_read(&ctx->main_th, rows_buf, rows_buf_size, kv_rows) == 0) {
++            return HTP_STATUS_INTERNAL_ERR;
++        }
++        fa_gather_pools_init(ctx);
++    }
++
+     // ======== Main loop ========
+     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
+         const uint32_t im3 = mask ? fastmodulo(ib3, mask->ne[3], &factx.src3_div3) : 0;
++        if (kv_rows) {
++            // the list's padding (-1) trails its cells: the KV loop stops at the last cell
++            factx.kv_list = rows_buf + (size_t) ib3 * n_list;
++            uint32_t n_used = n_list;
++            while (n_used > 0 && factx.kv_list[n_used - 1] < 0) {
++                n_used--;
++            }
++            nek1              = n_used;
++            factx.n_kv        = n_used;
++            factx.n_kv_blocks = (n_used + Bc - 1) / Bc;
++        }
+         for (uint32_t q_start = q_start_min; q_start < q_start_max; q_start += Br) {
+             const uint32_t n_rows_q       = hex_smin(Br, neq1 - q_start);
+             const size_t   n_rows_g       = n_rows_q * G;
+@@ -3795,11 +3959,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                     }
+ 
+                     if (n_active_blocks > 0) {
+-                        const dma_addr_t k_src = k->data + b0_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[0], k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
+-
+-                        const dma_addr_t v_src = v->data + b0_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
++                        fa_push_kv(dma_q, factx.vtcm_k_fp16[0], k->data + ik2 * k->nb[2] + ik3 * k->nb[3], k->nb[1], size_k_row_padded, size_k_row,
++                                   factx.kv_list, b0_start, b0_rows);
++                        fa_push_kv(dma_q, factx.vtcm_v_fp16[0], v->data + iv2 * v->nb[2] + iv3 * v->nb[3], v->nb[1], size_v_row_padded, size_v_row,
++                                   factx.kv_list, b0_start, b0_rows);
+ 
+                         if (factx.pipeline && mask) {
+                             if (__builtin_expect(factx.mask_broadcast, true)) {
+@@ -4026,14 +4189,15 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                                 const uint32_t b2_start = active_blocks[step + 2] * Bc;
+                                 const uint32_t b2_rows  = hex_smin(Bc, nek1 - b2_start);
+                                 const uint32_t nct2     = hmx_ceil_div(b2_rows, HMX_FP16_TILE_N_ROWS);
+-                                fargs.k2_src        = k->data + b2_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
++                                fargs.kv_list       = factx.kv_list ? factx.kv_list + b2_start : NULL;
++                                fargs.k2_src        = k->data + (factx.kv_list ? 0 : b2_start * k->nb[1]) + ik2 * k->nb[2] + ik3 * k->nb[3];
+                                 fargs.k2_dst        = (uint8_t *) factx.vtcm_k_fp16[buf_idx];
+                                 fargs.k2_rows       = b2_rows;
+                                 fargs.k2_rows_per_t = hmx_ceil_div(nct2, nw) * HMX_FP16_TILE_N_ROWS;
+                                 fargs.k_nb1         = k->nb[1];
+                                 fargs.k_row         = size_k_row;
+                                 fargs.k_row_pad     = size_k_row_padded;
+-                                fargs.v2_src        = v->data + b2_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
++                                fargs.v2_src        = v->data + (factx.kv_list ? 0 : b2_start * v->nb[1]) + iv2 * v->nb[2] + iv3 * v->nb[3];
+                                 fargs.v2_rows       = b2_rows;
+                                 fargs.v2_rows_per_t = v_rows_per_t;
+                                 fargs.v_nb1         = v->nb[1];
+@@ -4140,10 +4304,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                             const uint32_t  prefetch_start = prefetch_blk * Bc;
+                             const uint32_t  prefetch_rows  = hex_smin(Bc, nek1 - prefetch_start);
+                             const size_t    prefetch_buf   = 1 - buf_idx;
+-                            const dma_addr_t k_prefetch_src = k->data + prefetch_start * k->nb[1] + ik2 * k->nb[2] + ik3 * k->nb[3];
+-                            dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[prefetch_buf], k_prefetch_src), size_k_row_padded, k->nb[1], size_k_row, prefetch_rows);
+-                            const dma_addr_t v_prefetch_src = v->data + prefetch_start * v->nb[1] + iv2 * v->nb[2] + iv3 * v->nb[3];
+-                            dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[prefetch_buf], v_prefetch_src), size_v_row_padded, v->nb[1], size_v_row, prefetch_rows);
++                            fa_push_kv(dma_q, factx.vtcm_k_fp16[prefetch_buf], k->data + ik2 * k->nb[2] + ik3 * k->nb[3], k->nb[1], size_k_row_padded,
++                                       size_k_row, factx.kv_list, prefetch_start, prefetch_rows);
++                            fa_push_kv(dma_q, factx.vtcm_v_fp16[prefetch_buf], v->data + iv2 * v->nb[2] + iv3 * v->nb[3], v->nb[1], size_v_row_padded,
++                                       size_v_row, factx.kv_list, prefetch_start, prefetch_rows);
+                         }
+ 
+                         // Wait for current K DMA and interleave
+@@ -4281,11 +4445,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+                         const uint32_t next_ik2 = next_kv_head;
+                         const uint32_t next_iv2 = next_kv_head;
+ 
+-                        const dma_addr_t next_k_src = k->data + b0_start * k->nb[1] + next_ik2 * k->nb[2] + ik3 * k->nb[3];
+-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_k_fp16[0], next_k_src), size_k_row_padded, k->nb[1], size_k_row, b0_rows);
+-
+-                        const dma_addr_t next_v_src = v->data + b0_start * v->nb[1] + next_iv2 * v->nb[2] + iv3 * v->nb[3];
+-                        dma_queue_push(dma_q, dma_make_data(factx.vtcm_v_fp16[0], next_v_src), size_v_row_padded, v->nb[1], size_v_row, b0_rows);
++                        fa_push_kv(dma_q, factx.vtcm_k_fp16[0], k->data + next_ik2 * k->nb[2] + ik3 * k->nb[3], k->nb[1], size_k_row_padded, size_k_row,
++                                   factx.kv_list, b0_start, b0_rows);
++                        fa_push_kv(dma_q, factx.vtcm_v_fp16[0], v->data + next_iv2 * v->nb[2] + iv3 * v->nb[3], v->nb[1], size_v_row_padded, size_v_row,
++                                   factx.kv_list, b0_start, b0_rows);
+ 
+                         if (factx.pipeline && mask) {
+                             if (__builtin_expect(factx.mask_broadcast, true)) {
+diff --git a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+index f2d66da2..f0f722dc 100644
+--- a/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
++++ b/ggml/src/ggml-hexagon/htp/flash-attn-ops.h
+@@ -43,6 +43,7 @@ enum htp_fa_kernel_type {
+ // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
+ #define HTP_FA_FLAG_TEAM_SPLIT 0x01
+ #define HTP_FA_FLAG_MERGE_KV   0x02  // HMX: adjacent KV heads read as one head of n_kv*D (block-diagonal Q)
++#define HTP_FA_FLAG_KV_ROWS    0x04  // HMX: src[5] lists the K/V rows of each q slice (ggml_flash_attn_ext_rows), the KV loop runs over the list
+ 
+ static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
+                                      uint32_t * n_teams, uint32_t * team_size) {
+diff --git a/ggml/src/ggml-hexagon/htp/top-k-mask-ops.c b/ggml/src/ggml-hexagon/htp/top-k-mask-ops.c
+index 6fefd223..89f1ef4d 100644
+--- a/ggml/src/ggml-hexagon/htp/top-k-mask-ops.c
++++ b/ggml/src/ggml-hexagon/htp/top-k-mask-ops.c
+@@ -1,5 +1,7 @@
+ #include <HAP_farf.h>
+ #include <HAP_perf.h>
++#include <math.h>
++#include <stdlib.h>
+ #include <stdatomic.h>
+ 
+ #define GGML_COMMON_DECL_C
+@@ -33,6 +35,7 @@ struct htp_top_k_mask_context {
+     uint8_t * tiles;
+     uint8_t * mtiles;
+     uint8_t * scratch;
++    uint8_t * vtcm_base;
+ };
+ 
+ // DMA queue pop with a trace event around the wait
+@@ -261,6 +264,32 @@ static __attribute__((noinline)) void top_k_mask_select(uint8_t * restrict out,
+ }
+ 
+ // Push the row inputs of flat row r into slot: top_k, extra, score. Returns the push count.
++static inline uint32_t top_k_mask_push_rowin_strided(const struct htp_top_k_mask_context * tctx, dma_queue * dma_q, uint32_t r, uint8_t * slot,
++                                                     uint32_t rs_top, uint32_t rs_extra, uint32_t rs_score) {
++    const struct htp_ops_context *              octx  = tctx->octx;
++    const struct htp_top_k_mask_kernel_params * kp    = tctx->kparams;
++    const struct htp_tensor *                   top_k = octx->src[1];
++    const struct htp_tensor *                   score = octx->src[2];
++    const struct htp_tensor *                   extra = octx->src[4];
++
++    const uint32_t tk_bytes = kp->n_top * sizeof(int32_t);
++    dma_queue_push(dma_q, dma_make_data(slot, top_k->data + r * rs_top), tk_bytes, tk_bytes, tk_bytes, 1);
++    uint32_t n = 1;
++
++    if (kp->flags & HTP_TOP_K_MASK_HAS_EXTRA) {
++        const uint32_t ex_bytes = kp->n_extra * sizeof(int32_t);
++        dma_queue_push(dma_q, dma_make_data(slot + tctx->off_extra, extra->data + r * rs_extra), ex_bytes, ex_bytes, ex_bytes, 1);
++        n++;
++    }
++
++    if (kp->flags & HTP_TOP_K_MASK_HAS_SCORE) {
++        dma_queue_push(dma_q, dma_make_data(slot + tctx->off_score, score->data + r * rs_score), kp->score_bytes, kp->score_bytes, kp->score_bytes, 1);
++        n++;
++    }
++
++    return n;
++}
++
+ static inline uint32_t top_k_mask_push_rowin(const struct htp_top_k_mask_context * tctx, dma_queue * dma_q, uint32_t r, uint8_t * slot) {
+     const struct htp_ops_context *              octx  = tctx->octx;
+     const struct htp_top_k_mask_kernel_params * kp    = tctx->kparams;
+@@ -589,6 +618,238 @@ static void top_k_mask_thread_picks(const htp_thread_t * th, unsigned int nth, u
+     }
+ }
+ 
++// LIST (ggml_top_k_rows): per group of rows, mark each row's live picks as bits of a per-pick flag, list the cells of the flagged
++// picks in ascending pick order, then each row's extra cells, pad with -1 (I32) or write each row's mask over the list
++// (0 where the row keeps the entry, -inf elsewhere).
++// Scalar loads and stores to VTCM are slow, so HVX gathers the picks' scores and cells out of the VTCM inputs into cached
++// memory, the scalar passes run there, and the output row leaves from cached memory by DMA after a cache clean.
++
++// per thread cached scratch, grown by the main thread before the workers run
++struct top_k_list_scratch {
++    uint8_t * base;
++    size_t    size;
++};
++static struct top_k_list_scratch top_k_list_scr[HTP_MAX_NTHREADS];
++
++struct top_k_list_parts {
++    uint8_t *  fbits; // [n_pick]           rows keeping each pick
++    uint32_t * fidx;  // [n_pick]           slot of the pick's first keeping row
++    uint32_t * P;     // [J]                pick of slot (row i, j) = i * n_top + j, ~0 when out of range
++    float *    S;     // [J]                its score
++    int32_t *  Cl;    // [n_blk, J]         its cells
++    int32_t *  cells; // [n_res]            the list
++    uint8_t *  rb;    // [n_res]            rows keeping each entry
++    uint8_t *  out;   // [n_res * 4]        one output row
++    int32_t *  ext;   // [n_group * n_extra] extra cells of the group's rows
++    uint8_t *  extb;  // [n_group * n_extra] their row bit
++};
++
++static size_t top_k_list_parts_layout(const struct htp_top_k_mask_kernel_params * kp, struct top_k_list_parts * pp, uint8_t * base) {
++    const uint32_t J     = kp->u.list.n_group * kp->n_top;
++    const uint32_t n_blk = (kp->flags & HTP_TOP_K_MASK_HAS_BLOCKS) ? kp->n_blk : 1;
++    const uint32_t n_ext = kp->u.list.n_group * kp->n_extra;
++    const uint32_t n_res = kp->u.list.n_res;
++    size_t off = 0;
++#define TKL_PART(name, type, bytes) do { if (pp) { pp->name = (type) (base + off); } off += hex_round_up((size_t) (bytes), 128); } while (0)
++    TKL_PART(fbits, uint8_t *,  kp->n_pick);
++    TKL_PART(fidx,  uint32_t *, (size_t) kp->n_pick * 4);
++    TKL_PART(P,     uint32_t *, (size_t) J * 4 + 128);
++    TKL_PART(S,     float *,    (size_t) J * 4 + 128);
++    TKL_PART(Cl,    int32_t *,  (size_t) n_blk * (J * 4 + 128));
++    TKL_PART(cells, int32_t *,  (size_t) n_res * 4);
++    TKL_PART(rb,    uint8_t *,  n_res);
++    TKL_PART(out,   uint8_t *,  (size_t) n_res * 4);
++    TKL_PART(ext,   int32_t *,  (size_t) n_ext * 4 + 4);
++    TKL_PART(extb,  uint8_t *,  n_ext + 1);
++#undef TKL_PART
++    return off;
++}
++
++static void top_k_mask_thread_list(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    const struct htp_top_k_mask_context *       tctx  = (const struct htp_top_k_mask_context *) data;
++    const struct htp_top_k_mask_kernel_params * kp    = tctx->kparams;
++    const struct htp_ops_context *              octx  = tctx->octx;
++    dma_queue *                                 dma_q = th->dma_q;
++    struct htp_thread_trace *                   tr    = th->trace;
++
++    const uint32_t ig0 = tctx->row0 + ith * tctx->rows_per_hvx;
++    const uint32_t ig1 = MIN(ig0 + tctx->rows_per_hvx, tctx->row1);
++    if (ig0 >= ig1) {
++        return;
++    }
++
++    struct top_k_list_parts pp;
++    top_k_list_parts_layout(kp, &pp, top_k_list_scr[ith].base);
++
++    const uint32_t n_res   = kp->u.list.n_res;
++    const uint32_t esz     = kp->elem_size;
++    const uint32_t n_top   = kp->n_top;
++    const uint32_t n_kv    = kp->n_kv;
++    const uint32_t n_pick  = kp->n_pick;
++    const uint32_t n_group = kp->u.list.n_group;
++    const uint32_t J       = n_group * n_top;
++    const bool has_score   = (kp->flags & HTP_TOP_K_MASK_HAS_SCORE) != 0;
++    const bool has_blocks  = (kp->flags & HTP_TOP_K_MASK_HAS_BLOCKS) != 0;
++    const bool has_extra   = (kp->flags & HTP_TOP_K_MASK_HAS_EXTRA) != 0;
++    const uint32_t n_blk   = has_blocks ? kp->n_blk : 1;
++    const uint32_t Cstride = J + 32; // per cell index k, in words (the layout padded each by 128 bytes)
++
++    uint8_t *       slot  = tctx->rowin + ith * (kp->rowin_units * HTP_TOP_K_MASK_UNIT);
++    HVX_Vector *    tmp   = (HVX_Vector *) (tctx->vtcm_base + kp->u.list.off_out + ith * kp->u.list.out_bytes); // gather landing
++    const int32_t * top   = (const int32_t *) slot;
++    const int32_t * extra = (const int32_t *) (slot + tctx->off_extra);
++    const uint8_t * score = slot + tctx->off_score;
++
++    const uint32_t   nb1_h   = ((uint32_t) kp->blocks_nb1 << 16) | kp->blocks_nb1;
++    const HVX_Vector v_npick = Q6_V_vsplat_R(n_pick);
++    const HVX_Vector v_dead  = Q6_V_vsplat_R(0xffffffffu);
++
++    for (uint32_t g = ig0; g < ig1; g++) {
++        const uint32_t r0   = g * n_group;
++        const uint32_t n_in = MIN(n_group, kp->u.list.n_rows - r0);
++        uint32_t       n_ext = 0;
++
++        memset(pp.fbits, 0, n_pick);
++
++        for (uint32_t i = 0; i < n_in; i++) {
++            const uint32_t n_dma = top_k_mask_push_rowin_strided(tctx, dma_q, r0 + i, slot, kp->u.list.rs_top, kp->u.list.rs_extra, kp->u.list.rs_score);
++            for (uint32_t d = 0; d < n_dma; d++) {
++                top_k_mask_pop(dma_q, tr, (uint16_t) d);
++            }
++
++            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ith);
++            // HVX: gather the score and the cells of each pick into cached memory, 32 picks per vector
++            const uint32_t s0 = i * n_top;
++            for (uint32_t j = 0; j < n_top; j += 32) {
++                const HVX_Vector     p_raw = hvx_vmemu(top + j);
++                const HVX_VectorPred valid = Q6_Q_vcmp_gt_VuwVuw(v_npick, p_raw);
++                const HVX_Vector     p     = Q6_V_vmux_QVV(valid, p_raw, Q6_V_vzero());
++                if (has_score) {
++                    Q6_vgather_ARMVw(tmp, (size_t) score, kp->score_bytes - 1, Q6_Vw_vasl_VwR(p, 2));
++                    hvx_gather_sync(tmp);
++                    hvx_vmemu(pp.S + s0 + j) = tmp[0];
++                }
++                if (has_blocks) {
++                    const HVX_Vector boff = Q6_Vw_vmpyi_VwRh(p, nb1_h);
++                    for (uint32_t k0 = 0; k0 < n_blk; k0 += 8) {
++                        const uint32_t kn = MIN(8u, n_blk - k0);
++                        for (uint32_t t = 0; t < kn; t++) {
++                            Q6_vgather_ARMVw(tmp + t, (size_t) tctx->blocks, kp->blocks_bytes - 1, Q6_Vw_vadd_VwVw(boff, Q6_V_vsplat_R((k0 + t) * 4)));
++                        }
++                        hvx_gather_sync(tmp + kn - 1);
++                        for (uint32_t t = 0; t < kn; t++) {
++                            hvx_vmemu(pp.Cl + (size_t) (k0 + t) * Cstride + s0 + j) = tmp[t];
++                        }
++                    }
++                }
++                hvx_vmemu(pp.P + s0 + j) = Q6_V_vmux_QVV(valid, p_raw, v_dead);
++            }
++            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ith);
++
++            // scalar, cached: flag the live picks
++            const uint8_t bit = (uint8_t) (1u << i);
++            for (uint32_t j = 0; j < n_top; j++) {
++                const uint32_t p = pp.P[s0 + j];
++                if (p >= n_pick) {
++                    continue;
++                }
++                if (has_score && !(pp.S[s0 + j] > -INFINITY)) {
++                    continue;
++                }
++                if (!pp.fbits[p]) {
++                    pp.fidx[p] = s0 + j;
++                }
++                pp.fbits[p] |= bit;
++            }
++            if (has_extra) {
++                for (uint32_t j = 0; j < kp->n_extra; j++) {
++                    const uint32_t c = (uint32_t) extra[j]; // few: scalar VTCM reads
++                    if (c < n_kv) {
++                        pp.ext[n_ext]  = (int32_t) c;
++                        pp.extb[n_ext] = bit;
++                        n_ext++;
++                    }
++                }
++            }
++        }
++
++        // the cells of the flagged picks in ascending pick order, then the extra cells
++        uint32_t         n  = 0;
++        const uint64_t * fw = (const uint64_t *) pp.fbits;
++        const uint32_t   nw = (n_pick + 7) / 8;
++        for (uint32_t w = 0; w < nw; w++) {
++            uint64_t word = fw[w];
++            if (w + 1 == nw && (n_pick & 7)) {
++                word &= ((uint64_t) 1 << ((n_pick & 7) * 8)) - 1;
++            }
++            while (word) {
++                const uint32_t b = (uint32_t) __builtin_ctzll(word) >> 3;
++                const uint8_t  m = (uint8_t) (word >> (b * 8));
++                word &= ~((uint64_t) 0xff << (b * 8));
++                const uint32_t p = w * 8 + b;
++                if (!has_blocks) {
++                    if (p < n_kv) {
++                        pp.cells[n] = (int32_t) p;
++                        pp.rb[n]    = m;
++                        n++;
++                    }
++                    continue;
++                }
++                const uint32_t sl = pp.fidx[p];
++                for (uint32_t k = 0; k < n_blk; k++) {
++                    const uint32_t c = (uint32_t) pp.Cl[(size_t) k * Cstride + sl];
++                    if (c < n_kv) {
++                        pp.cells[n] = (int32_t) c;
++                        pp.rb[n]    = m;
++                        n++;
++                    }
++                }
++            }
++        }
++        for (uint32_t e = 0; e < n_ext; e++) {
++            pp.cells[n] = pp.ext[e];
++            pp.rb[n]    = pp.extb[e];
++            n++;
++        }
++
++        if (kp->flags & HTP_TOP_K_MASK_OUT_I32) {
++            for (uint32_t j = n; j < n_res; j++) {
++                pp.cells[j] = -1;
++            }
++            const uint32_t out_bytes = n_res * 4;
++            hex_l2flush(pp.cells, out_bytes);
++            dma_queue_push(dma_q, dma_make_data(octx->dst->data + g * kp->u.list.rs_dst, pp.cells), out_bytes, out_bytes, out_bytes, 1);
++            top_k_mask_pop(dma_q, tr, 0);
++            continue;
++        }
++
++        for (uint32_t i = 0; i < n_group; i++) {
++            const uint32_t m_i = i < n_in ? 1u << i : 0;
++            if (kp->flags & HTP_TOP_K_MASK_F16) {
++                uint16_t * mrow = (uint16_t *) pp.out;
++                for (uint32_t j = 0; j < n; j++) {
++                    mrow[j] = (pp.rb[j] & m_i) ? 0 : 0xfc00;
++                }
++                for (uint32_t j = n; j < n_res; j++) {
++                    mrow[j] = 0xfc00;
++                }
++            } else {
++                uint32_t * mrow = (uint32_t *) pp.out;
++                for (uint32_t j = 0; j < n; j++) {
++                    mrow[j] = (pp.rb[j] & m_i) ? 0 : 0xff800000u;
++                }
++                for (uint32_t j = n; j < n_res; j++) {
++                    mrow[j] = 0xff800000u;
++                }
++            }
++            const uint32_t out_bytes = n_res * esz;
++            hex_l2flush(pp.out, out_bytes);
++            dma_queue_push(dma_q, dma_make_data(octx->dst->data + (g * n_group + i) * kp->u.list.rs_dst, pp.out), out_bytes, out_bytes, out_bytes, 1);
++            top_k_mask_pop(dma_q, tr, 0);
++        }
++    }
++}
++
+ int op_top_k_mask(struct htp_ops_context * octx) {
+     const struct htp_top_k_mask_kernel_params * kp = (const struct htp_top_k_mask_kernel_params *) octx->kernel_params;
+ 
+@@ -597,17 +858,18 @@ int op_top_k_mask(struct htp_ops_context * octx) {
+     }
+ 
+     const bool picks = kp->kernel_type == HTP_TOP_K_MASK_KERNEL_PICKS;
++    const bool list  = kp->kernel_type == HTP_TOP_K_MASK_KERNEL_LIST;
+ 
+     // mdev: ROWS gives this device a contiguous share of the rows, DMA writes are exempt from the 128B rule.
+     // PICKS: every device scans the row, the write back is split by 64 column chunks.
+     uint32_t dev_row0 = 0;
+-    uint32_t dev_rows = picks ? 1 : kp->u.rows.total_rows;
++    uint32_t dev_rows = picks ? 1 : list ? kp->u.list.total_rows : kp->u.rows.total_rows;
+     uint32_t dev_c0   = 0;
+     uint32_t dev_cols = kp->n_kv;
+     if (octx->ctx->mdev.count > 1) {
+         const struct htp_tensor_mdev_range range = picks ?
+             htp_tensor_mdev_partition(kp->n_kv, 64, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div) :
+-            htp_tensor_mdev_partition(kp->u.rows.total_rows, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
++            htp_tensor_mdev_partition(dev_rows, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+         if (range.count == 0) {
+             return HTP_STATUS_OK;
+         }
+@@ -646,6 +908,28 @@ int op_top_k_mask(struct htp_ops_context * octx) {
+         .scratch   = VTCM_LAYOUT_PTR(uint8_t, vtcm, kp->off_scratch_u * HTP_TOP_K_MASK_UNIT),
+     };
+ 
++    tctx.vtcm_base = vtcm;
++
++    if (list) {
++        tctx.rows_per_hvx = fastdiv(dev_rows + n_hvx - 1, &octx->n_hvx_div);
++        const size_t need = top_k_list_parts_layout(kp, NULL, NULL);
++        for (uint32_t t = 0; t < n_hvx; t++) {
++            if (top_k_list_scr[t].size < need) {
++                free(top_k_list_scr[t].base);
++                top_k_list_scr[t].base = (uint8_t *) memalign(128, need);
++                top_k_list_scr[t].size = top_k_list_scr[t].base ? need : 0;
++                if (!top_k_list_scr[t].base) {
++                    return HTP_STATUS_INTERNAL_ERR;
++                }
++            }
++        }
++        if (kp->blocks_bytes) {
++            work_queue_run(octx->ctx->hvx_queue, top_k_mask_preload, &tctx, n_hvx);
++        }
++        work_queue_run(octx->ctx->hvx_queue, top_k_mask_thread_list, &tctx, n_hvx);
++        return HTP_STATUS_OK;
++    }
++
+     if (picks) {
+         atomic_init(&tctx.barrier, 0);
+         work_queue_run(octx->ctx->hvx_queue, top_k_mask_thread_picks, &tctx, n_hvx);
+diff --git a/ggml/src/ggml-hexagon/htp/top-k-mask-ops.h b/ggml/src/ggml-hexagon/htp/top-k-mask-ops.h
+index 9dcdfaa4..2c495625 100644
+--- a/ggml/src/ggml-hexagon/htp/top-k-mask-ops.h
++++ b/ggml/src/ggml-hexagon/htp/top-k-mask-ops.h
+@@ -14,6 +14,7 @@
+ enum htp_top_k_mask_kernel {
+     HTP_TOP_K_MASK_KERNEL_ROWS  = 0, // threads split rows, row inputs streamed per row
+     HTP_TOP_K_MASK_KERNEL_PICKS = 1, // one row with one resident mask row: threads split the picks, keep flags select mask or -inf
++    HTP_TOP_K_MASK_KERNEL_LIST  = 2, // ggml_top_k_rows: threads split rows, each row's kept cells as a list (I32) or its mask (F16, F32)
+ };
+ 
+ #define HTP_TOP_K_MASK_F16           (1u << 0)
+@@ -21,6 +22,7 @@ enum htp_top_k_mask_kernel {
+ #define HTP_TOP_K_MASK_HAS_BLOCKS    (1u << 2)
+ #define HTP_TOP_K_MASK_HAS_EXTRA     (1u << 3)
+ #define HTP_TOP_K_MASK_MASK_RESIDENT (1u << 4) // mask has exactly 1 row
++#define HTP_TOP_K_MASK_OUT_I32       (1u << 5) // LIST: the cell list, else its mask (F16 or F32 by HTP_TOP_K_MASK_F16)
+ 
+ #define HTP_TOP_K_MASK_UNIT 128 // unit of the compact u16 sizes in kernel_params
+ 
+@@ -87,6 +89,38 @@ static inline void htp_top_k_mask_vtcm_layout_build(struct htp_top_k_mask_vtcm_l
+     L->total_bytes  = off;
+ }
+ 
++// LIST: the blocks table, then per thread one row input slot, n_pick keep flags and one output row
++struct htp_top_k_list_vtcm_layout {
++    size_t total_bytes;
++    size_t off_blocks, off_rowin, off_flags, off_out;
++    size_t rowin_bytes, flags_bytes, out_bytes; // per thread
++    size_t blocks_bytes;                        // exact DMA size, 0 without blocks
++};
++
++static inline void htp_top_k_list_vtcm_layout_build(struct htp_top_k_list_vtcm_layout * L, const struct htp_top_k_mask_shape * S,
++        uint32_t n_res, uint32_t out_elem, uint32_t n_hvx) {
++    memset(L, 0, sizeof(*L));
++
++    const uint64_t blocks_exact = S->has_blocks ? (uint64_t) S->n_blk * S->n_pick * 4 : 0;
++    const uint64_t rowin_bytes  = htp_top_k_mask_rowin_off_score(S->n_top, S->n_extra) +
++                                  (S->has_score ? htp_top_k_mask_align128((uint64_t) S->n_pick * 4) : 0);
++    const uint64_t flags_bytes  = htp_top_k_mask_align128(S->n_pick);
++    const uint64_t out_bytes    = htp_top_k_mask_align128((uint64_t) n_res * 4) + htp_top_k_mask_align128(n_res) +
++                                  htp_top_k_mask_align128((uint64_t) n_res * out_elem);
++
++    size_t off = 0;
++    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_blocks, (size_t) htp_top_k_mask_align128(blocks_exact), blocks_exact > 0);
++    VTCM_LAYOUT_ALLOC(off, off_rowin, (size_t) (n_hvx * rowin_bytes));
++    VTCM_LAYOUT_ALLOC(off, off_flags, (size_t) (n_hvx * flags_bytes));
++    VTCM_LAYOUT_ALLOC(off, off_out,   (size_t) (n_hvx * out_bytes));
++
++    L->rowin_bytes  = (size_t) rowin_bytes;
++    L->flags_bytes  = (size_t) flags_bytes;
++    L->out_bytes    = (size_t) out_bytes;
++    L->blocks_bytes = (size_t) blocks_exact;
++    L->total_bytes  = off;
++}
++
+ // Set by the host, used as is by the NPU: no tensor shape, stride or layout is derived on the NPU.
+ // Sizes of one slot or tile, the slot parts and the VTCM offsets are in HTP_TOP_K_MASK_UNIT bytes as u16.
+ // Row strides: byte offset of flat row r of top_k, extra, score and dst is r * stride (the host requires row flattenable inputs).
+@@ -119,6 +153,15 @@ struct htp_top_k_mask_kernel_params {
+             uint32_t picks_per_hvx;                      // per virtual worker, multiple of the lanes of one vector
+             uint16_t blocks_slice_u, top_slice_u, extra_slice_u, score_slice_u, flags_slice_u; // per virtual worker slices
+         } picks;
++        struct {
++            uint32_t total_rows;                         // groups (of n_group input rows), split over threads and devices
++            uint32_t n_rows;                             // input rows
++            uint32_t n_group;                            // input rows per group, <= 8
++            uint32_t rs_top, rs_extra, rs_score, rs_dst; // row strides (bytes of row 1); dst: one output row
++            uint32_t n_res;                              // output row length
++            uint32_t off_flags, off_out;                 // VTCM offsets, bytes
++            uint32_t flags_bytes, out_bytes;             // per thread, bytes
++        } list;
+     } u;
+ };
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 7da6637b..34ac22ac 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6814,6 +6814,62 @@ struct ggml_tensor * ggml_top_k_mask(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_top_k_rows(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * top_k,
++        struct ggml_tensor  * score,
++        struct ggml_tensor  * blocks,
++        struct ggml_tensor  * extra,
++        int64_t               n_kv,
++        int64_t               n_res,
++        int64_t               n_group,
++        enum ggml_type        type) {
++    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(top_k->ne[2] == 1 && top_k->ne[3] == 1);
++    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
++    GGML_ASSERT(n_group >= 1 && n_group <= 8);
++
++    if (score) {
++        GGML_ASSERT(score->type == GGML_TYPE_F32);
++        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
++    }
++
++    if (blocks) {
++        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
++        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
++        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
++    }
++
++    if (extra) {
++        GGML_ASSERT(extra->type == GGML_TYPE_I32);
++        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
++    }
++
++    const int64_t n_blk    = blocks ? blocks->ne[0] : 1;
++    const int64_t n_extra  = extra  ? extra->ne[0]  : 0;
++    const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
++    const int64_t n_groups = (top_k->ne[1] + n_group - 1) / n_group;
++    GGML_ASSERT(n_res >= MIN(n_group*top_k->ne[0], n_pick)*n_blk + n_group*n_extra);
++
++    struct ggml_tensor * result = type == GGML_TYPE_I32 ?
++        ggml_new_tensor_2d(ctx, type, n_res, n_groups) :
++        ggml_new_tensor_3d(ctx, type, n_res, n_group, n_groups);
++
++    const int32_t params[3] = { 1, (int32_t) n_kv, (int32_t) n_group };
++    ggml_set_op_params(result, params, sizeof(params));
++
++    // src[0] is the mask in the dense form: here top_k stands in, an I32 that no dense handler takes as a mask
++    result->op     = GGML_OP_TOP_K_MASK;
++    result->src[0] = top_k;
++    result->src[1] = top_k;
++    result->src[2] = score;
++    result->src[3] = blocks;
++    result->src[4] = extra;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/models/models.h b/src/models/models.h
+index 26f9c077..77fef89e 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3136,6 +3136,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * k_cur,
+                     ggml_tensor * v_cur,
+                     ggml_tensor * sel,
++                    ggml_tensor * sel_rows,
+                         int64_t   n_sel,
+                           float   kq_scale,
+                             int   il);
+@@ -3143,12 +3144,14 @@ struct llama_model_qwen4exp : public llama_model_base {
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+ 
+-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
++        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail, or with few tokens
++        // (decode, drafts) one cell list for all tokens in *sel_rows and each token's mask over it
+         ggml_tensor * build_qsa_sel(
+   const llama_memory_hybrid_idx_context * mctx_hyb,
+           llm_graph_input_kpool * inp_kpool,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
++                    ggml_tensor ** sel_rows,
+                             int   il);
+ 
+         ggml_tensor * build_layer_attn_linear(
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 23f68487..d0e0c0a3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -861,6 +861,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         llm_graph_input_kpool *                 inp_kpool,
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
++        ggml_tensor **                          sel_rows,
+         int                                     il) {
+     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+ 
+@@ -927,6 +928,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
++    // decode and drafts: one list of the cells the tokens keep (the union of their picked pools, then each token's tail),
++    // flash attention then reads only those K/V rows instead of the n_kv-wide cache. Only where the cache is several
++    // times the list: below that the mask path reads about as much and skips the two list ops.
++    // LLAMA_QSA_ROWS=0 keeps the mask, LLAMA_QSA_ROWS_MIN sets the cache/list ratio (default 4)
++    static const bool    opt_qsa_rows     = [] { const char * e = getenv("LLAMA_QSA_ROWS"); return !e || atoi(e) != 0; }();
++    static const int64_t opt_qsa_rows_min = [] { const char * e = getenv("LLAMA_QSA_ROWS_MIN"); return e ? (int64_t) atoi(e) : (int64_t) 4; }();
++    const int64_t n_group = n_tokens;
++    const int64_t n_res   = GGML_PAD(std::min<int64_t>(n_group*n_top_pool, n_pool)*kpool + n_group*inp_kpool->tail_idxs->ne[0], 256);
++    if (sel_rows && opt_qsa_rows && cparams.flash_attn && cparams.fused_top_k_mask && n_tokens <= 8 && ubatch.n_seqs_unq == 1 &&
++        (int64_t) inp_kpool->n_kv >= opt_qsa_rows_min*n_res) {
++
++        *sel_rows = ggml_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
++                inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, 1]
++        cb(*sel_rows, "indexer_sel_rows", il);
++
++        ggml_tensor * sel = ggml_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
++                inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_tokens, 1]
++        cb(sel, "indexer_sel", il);
++
++        return sel;
++    }
++
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
+     if (cparams.fused_top_k_mask) {
+@@ -1000,6 +1023,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor *             k_cur,
+         ggml_tensor *             v_cur,
+         ggml_tensor *             sel,
++        ggml_tensor *             sel_rows,
+         int64_t                   n_sel,
+         float                     kq_scale,
+         int                       il) {
+@@ -1036,13 +1060,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+-    // the selection replaces the kq_mask: split it into the streams of the K view
+-    const int64_t n_stream = k->ne[3];
+-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+-    cb(sel, "kq_mask_qsa", il);
++    ggml_tensor * cur = nullptr;
++    if (sel_rows) {
++        // one slice over the tokens' shared list of cells
++        GGML_ASSERT(k->ne[3] == 1 && sel_rows->ne[1] == 1 && sel->ne[1] == q->ne[2]);
++        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
++        cb(sel, "kq_mask_qsa", il);
++
++        cur = build_attn_mha(q, k, v, nullptr, sel, sel_rows, nullptr, nullptr, 0, kq_scale, il);
++    } else {
++        // the selection replaces the kq_mask: split it into the streams of the K view
++        const int64_t n_stream = k->ne[3];
++        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
++        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
++        cb(sel, "kq_mask_qsa", il);
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++        cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    }
+     cb(cur, "kqv_out", il);
+ 
+     // the rotation is its own inverse, so undo it on the value side of the output
+@@ -1066,7 +1100,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
++    ggml_tensor * sel_rows = nullptr;
++    ggml_tensor * sel      = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
+ 
+     // Qwen3Next uses a single Q projection that outputs query + gate
+     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+@@ -1110,7 +1145,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+     if (sel) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
++        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b11f1073..43931e0a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11407,6 +11407,52 @@ struct test_top_k_mask : public test_case {
+     }
+ };
+ 
++// GGML_OP_TOP_K_MASK, row-list form (ggml_top_k_rows): the kept cells of each row as a list, or the mask over it
++struct test_top_k_rows : public test_top_k_mask {
++    const ggml_type out_type;
++    const int64_t   n_group;
++    const int64_t   n_res;
++
++    std::string vars() override {
++        return VARS_TO_STR10(out_type, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, n_group, n_res);
++    }
++
++    test_top_k_rows(ggml_type out_type = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
++            int64_t n_top = 16, int64_t n_extra = 3, bool score = true, int64_t nb = 1, int64_t n_group = 1, bool real = true, int64_t n_res = 0)
++        : test_top_k_mask(GGML_TYPE_F16, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, 1, 1, real, false),
++          out_type(out_type), n_group(n_group),
++          n_res(n_res ? n_res : GGML_PAD(std::min(n_group*n_top, n_blk ? n_pick : n_kv)*std::max<int64_t>(n_blk, 1) + n_group*n_extra, 256)) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t ns = 1;
++        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
++        ggml_set_name(top_k, "top_k");
++
++        ggml_tensor * s = nullptr;
++        if (score) {
++            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
++            ggml_set_name(s, "score");
++        }
++
++        ggml_tensor * blocks = nullptr;
++        if (n_blk > 0) {
++            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
++            ggml_set_name(blocks, "blocks");
++        }
++
++        ggml_tensor * extra = nullptr;
++        if (n_extra > 0) {
++            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
++            ggml_set_name(extra, "extra");
++        }
++
++        ggml_tensor * out = ggml_top_k_rows(ctx, top_k, s, blocks, extra, n_kv, n_res, n_group, out_type);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++};
++
+ // Deserializable generic test case
+ struct input_tensor {
+     ggml_type type;
+@@ -12494,6 +12540,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+     }
+ 
++    // the row-list form: QSA decode (one row, 512 pools of 4 cells + 3 tail cells), drafts, dead and out-of-range picks
++    for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
++        test_cases.emplace_back(new test_top_k_rows(type, 30000, 4, 7500, 512, 3, true, 1, 1, true));
++        test_cases.emplace_back(new test_top_k_rows(type, 30000, 4, 7500, 512, 3, true, 2, 2, true));
++        test_cases.emplace_back(new test_top_k_rows(type, 30000, 4, 7500, 512, 3, true, 2, 1, true));
++        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 250, 64, 3, true, 3, 1, false));
++        test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 250, 64, 3, true, 7, 4, false));
++        test_cases.emplace_back(new test_top_k_rows(type, 512, 0, 0, 40, 5, true, 2, 2, false));
++        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 0, false, 8, 8, false));
++        test_cases.emplace_back(new test_top_k_rows(type, 2048, 4, 512, 600, 3, true, 1, 1, false, 4096));
++    }
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+@@ -15221,6 +15279,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+ 
+     // flash attention over a list of K/V rows per slice (unified KV cache)
++    // QSA decode and 2-token verify (one shared list, the merged-KV NPU path): random cells, every run one row
++    for (int64_t nb : {1, 2}) {
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 30000, 2304, nb, 1));
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 30000, 4352, nb, 1));
++    }
+     for (int64_t nb : {1, 3, 8, 64, 512}) {
+         for (int64_t n_slices : {1, 4}) {
+             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));
+@@ -16449,6 +16512,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 0, 0, 2048, 0, false, nb, 1, 1, true));
+         }
+     }
++    // QSA decode / 2-token verify row lists at 30k and 128k cells
++    for (int64_t n_kv : {30000, 131072}) {
++        for (int64_t nb : {1, 2}) {
++            test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, n_kv, 4, n_kv/4, 512, 3, true, nb, nb, true));
++            test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_F16, n_kv, 4, n_kv/4, 512, 3, true, nb, nb, true));
++        }
++    }
+ 
+     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
+     // production shape (strided qkv views) -- perf-mode only, the eval list has its own

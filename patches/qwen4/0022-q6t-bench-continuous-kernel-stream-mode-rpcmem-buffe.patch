@@ -1,7 +1,7 @@
 From c9853dc9291e8c2fcd2e00dd6f57263c707e9833 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 22:19:02 -0500
-Subject: [PATCH 54/57] q6t-bench: continuous kernel/stream mode, rpcmem
+Subject: [PATCH qwen4 22/38] q6t-bench: continuous kernel/stream mode, rpcmem
  buffers; CPU split timing per op size
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -149,6 +149,3 @@ index 68fbb78d..0255fce7 100644
      for (int v = 0; v < 2; ++v) {
          auto f = v ? v1 : v0;
          double best = 0;
--- 
-2.55.0.windows.5
-

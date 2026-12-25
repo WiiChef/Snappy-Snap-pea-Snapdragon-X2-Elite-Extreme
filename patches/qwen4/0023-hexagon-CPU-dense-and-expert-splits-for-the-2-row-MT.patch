@@ -1,8 +1,8 @@
 From 36bd201bcf0830a43feeeaac54b0d415bae2b6b7 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 23:02:21 -0500
-Subject: [PATCH 55/57] hexagon: CPU dense and expert splits for the 2-row
- MTP-1 verify
+Subject: [PATCH qwen4 23/38] hexagon: CPU dense and expert splits for the
+ 2-row MTP-1 verify
 
 - Dense split: up to 2 activation rows (GGML_HEXAGON_CPU_DENSE_ROWS, default 2); the CPU reads each tile once from
   DRAM and again from L2 for the second token, the NPU stages both rows and DMAs both CPU row blocks back.
@@ -248,7 +248,7 @@ index 24ab45f4..d939ceda 100644
      uint8_t  dense_out[HTP_CPU_MM_ROWS_MAX * 4];
  };
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index a75fcb48..4f4885b4 100644
+index a564a9b2..e72739f7 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -2067,7 +2067,7 @@ static void hvx_mm_id_reduce(const struct htp_ops_context * octx, struct htp_mm_
@@ -361,6 +361,3 @@ index a75fcb48..4f4885b4 100644
          }
      }
      const int32_t * ids_data = (const int32_t *) ids_buf;
--- 
-2.55.0.windows.5
-

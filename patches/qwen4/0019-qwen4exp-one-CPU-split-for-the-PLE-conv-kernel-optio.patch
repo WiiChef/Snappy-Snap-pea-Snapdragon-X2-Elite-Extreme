@@ -1,7 +1,7 @@
 From cac7614a8f93a944d15822071935825a0ecd5081 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 20:56:40 -0500
-Subject: [PATCH 51/57] qwen4exp: one CPU split for the PLE conv kernel,
+Subject: [PATCH qwen4 19/38] qwen4exp: one CPU split for the PLE conv kernel,
  optional late n-gram gather; sched split timing
 
 - The f32 PLE conv kernel is built once at the start of the graph (LLAMA_PLE_CONV_OLD=1 restores the per-tap
@@ -167,6 +167,3 @@ index 2809359f..32494d99 100644
          }
  
          ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
--- 
-2.55.0.windows.5
-

@@ -1,7 +1,8 @@
 From 285bdfc38374592fc6afacc834c0679ddecbe654 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:11:36 -0500
-Subject: [PATCH 46/57] hexagon : measure CPU expert overlap and fence latency
+Subject: [PATCH qwen4 14/38] hexagon : measure CPU expert overlap and fence
+ latency
 
 Assisted-by: Codex
 
@@ -11,8 +12,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  ggml/src/ggml-hexagon/htp/main.c         |  22 ++
  scripts/snapdragon/cpu-split-compile.cmd |   6 +
  scripts/snapdragon/cpu-split-measure.cpp | 262 +++++++++++++++++++++++
- scripts/snapdragon/cpu-split-run.ps1     |  29 +++
- 5 files changed, 364 insertions(+)
+ scripts/snapdragon/cpu-split-run.ps1     |  27 +++
+ 5 files changed, 362 insertions(+)
  create mode 100644 scripts/snapdragon/cpu-split-compile.cmd
  create mode 100644 scripts/snapdragon/cpu-split-measure.cpp
  create mode 100644 scripts/snapdragon/cpu-split-run.ps1
@@ -110,7 +111,7 @@ index 613a8765..1b7c3315 100644
      while (1) {
 diff --git a/scripts/snapdragon/cpu-split-compile.cmd b/scripts/snapdragon/cpu-split-compile.cmd
 new file mode 100644
-index 00000000..612c7c49
+index 00000000..aac9aa66
 --- /dev/null
 +++ b/scripts/snapdragon/cpu-split-compile.cmd
 @@ -0,0 +1,6 @@
@@ -118,7 +119,7 @@ index 00000000..612c7c49
 +call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" arm64 >nul
 +setlocal
 +set "B=%~1"
-+if not defined B set "B=%~dp0..\..\build"
++if not defined B set "B=build"
 +clang-cl /nologo /O2 /EHsc /std:c++17 /I"%~dp0..\..\ggml\include" "%~dp0cpu-split-measure.cpp" /Fo"%B%\cpu-split-measure.obj" /Fe"%B%\bin\cpu-split-measure.exe" /link "%B%\ggml\src\ggml.lib" "%B%\ggml\src\ggml-base.lib" "%B%\ggml\src\ggml-cpu.lib"
 diff --git a/scripts/snapdragon/cpu-split-measure.cpp b/scripts/snapdragon/cpu-split-measure.cpp
 new file mode 100644
@@ -390,14 +391,14 @@ index 00000000..4fcaaab3
 +}
 diff --git a/scripts/snapdragon/cpu-split-run.ps1 b/scripts/snapdragon/cpu-split-run.ps1
 new file mode 100644
-index 00000000..bf36b8b1
+index 00000000..8d84d23c
 --- /dev/null
 +++ b/scripts/snapdragon/cpu-split-run.ps1
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,27 @@
 +param(
 +    [switch]$Blocking,
 +    [string]$Build = 'build',
-+    [string]$Model = 'model.gguf'
++    [string]$Model = 'Tiel-Coder-35B-A3B-MTP-q6kexp.gguf'
 +)
 +$ErrorActionPreference = 'Stop'
 +$bin = Join-Path $Build 'bin'
@@ -406,8 +407,6 @@ index 00000000..bf36b8b1
 +$stdout = Join-Path $Build ('cpu-split-' + $env:GGML_HEXAGON_OPPOLL + '.out.log')
 +$stderr = Join-Path $Build ('cpu-split-' + $env:GGML_HEXAGON_OPPOLL + '.err.log')
 +if (!(Test-Path (Join-Path $bin 'libggml-htp.cat'))) { throw 'Signed DSP build missing' }
-+$global:LASTEXITCODE = 0  # nothing else may use the NPU during the measurement
-+if ($LASTEXITCODE) { throw 'Could not acquire NPU lock' }
 +try {
 +    Get-Process -Name llama-* -ErrorAction SilentlyContinue | Stop-Process -Force
 +    $arguments = @('"' + $Model + '"')
@@ -421,8 +420,5 @@ index 00000000..bf36b8b1
 +    Get-Content $stderr -Tail 25
 +    if ($run.ExitCode -ne 0) { throw "NPU measurement exited with code $($run.ExitCode)" }
 +} finally {
-+    # nothing to release
++    Remove-Item Env:GGML_HEXAGON_MEASURE_CPU_SPLIT -ErrorAction SilentlyContinue
 +}
--- 
-2.55.0.windows.5
-

@@ -1,0 +1,78 @@
+From 8f1c218bb59c6d6293114e2d4c852d3b593bd4e0 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:25:14 -0500
+Subject: [PATCH qwen4 29/38] hexagon: CPU split workers back off after 50 ms
+ of wall time, not a spin count
+
+The 5M-spin limit was only ~2-5 ms on this CPU, so workers slept 1 ms in normal
+decode gaps and paid >= 1 ms per wake-up: -7% decode (36.6 vs 39.1 tok/s code).
+Time the wait like the leader does; decode never waits 50 ms, an idle server
+still drops to ~1% of one core.
+
+qwen4 split, MTP-1, 256 tok: code 39.2-39.5, prose 35.2-35.7 (pre-e6c47f04:
+39.1-39.3 / 35.3-35.5).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp | 31 ++++++++++++++++-----------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index 6554f5b5..f65708cc 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -242,27 +242,33 @@ struct pool {
+         }
+     }
+ 
+-    static void relax(int & spins) {
+-        // spin ~50 ms (one token is ~25 ms, so decode never gets here), then sleep 1 ms per check: a plain
+-        // yield returns at once on an idle machine, which kept all workers at 100% CPU between requests
+-        if (++spins < 5000000) {
+-#if defined(_M_ARM64) || defined(__aarch64__)
+-            __yield();
+-#endif
+-        } else {
++    // idle back-off for the workers, timed like the leader's: spin (yield hint) while the wait is shorter than
++    // 50 ms, then sleep 1 ms per check. Decode never waits that long (one token is ~25 ms), so it never sleeps;
++    // an idle server drops to ~0% CPU. (A spin-count limit was ~2-5 ms on this CPU, not 50: workers then slept
++    // in normal decode gaps and every wake-up cost >= 1 ms, -7% decode.)
++    struct backoff {
++        uint32_t spins = 0;
++        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++    };
++
++    static void relax(backoff & b) {
++        if ((++b.spins & 1023) == 0 && std::chrono::steady_clock::now() - b.t0 > std::chrono::milliseconds(50)) {
+             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-            spins = 5000000;
++            return;
+         }
++#if defined(_M_ARM64) || defined(__aarch64__)
++        __yield();
++#endif
+     }
+ 
+     void worker() {
+         uint32_t seen = 0;
+         while (!quit.load(std::memory_order_relaxed)) {
+-            int spins = 0;
++            backoff b;
+             uint32_t g;
+             while ((g = gen.load(std::memory_order_acquire)) == seen) {
+                 if (quit.load(std::memory_order_relaxed)) return;
+-                relax(spins);
++                relax(b);
+             }
+             seen = g;
+             if (dense_job.load(std::memory_order_acquire)) {
+@@ -270,7 +276,8 @@ struct pool {
+                 continue;
+             }
+             phase1_work(g);
+-            while (phase.load(std::memory_order_acquire) < 2 * (int) g && gen.load(std::memory_order_acquire) == g) { relax(spins); }
++            backoff bp;  // its own clock: the wait for this job may have been long
++            while (phase.load(std::memory_order_acquire) < 2 * (int) g && gen.load(std::memory_order_acquire) == g) { relax(bp); }
+             phase2_work(g);
+         }
+     }

@@ -1,0 +1,38 @@
+From 53830ca3b02af892ea92f5b7e9d71fef6a0258d3 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:09:09 -0500
+Subject: [PATCH qwen4 36/38] qwen4exp : read only the picked cells from 4k
+ context on
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/models/qwen4exp.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index d0e0c0a3..07709801 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -929,15 +929,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+     // decode and drafts: one list of the cells the tokens keep (the union of their picked pools, then each token's tail),
+-    // flash attention then reads only those K/V rows instead of the n_kv-wide cache. Only where the cache is several
+-    // times the list: below that the mask path reads about as much and skips the two list ops.
+-    // LLAMA_QSA_ROWS=0 keeps the mask, LLAMA_QSA_ROWS_MIN sets the cache/list ratio (default 4)
++    // flash attention then reads only those K/V rows instead of the n_kv-wide cache. On the NPU this pays from a cache of
++    // twice the cells one token picks (4 times for more than 4 tokens): below that the mask path reads about as much and
++    // skips the two list ops.
++    // LLAMA_QSA_ROWS=0 keeps the mask, LLAMA_QSA_ROWS_MIN sets the smallest cache in units of one token's cells (default 2)
+     static const bool    opt_qsa_rows     = [] { const char * e = getenv("LLAMA_QSA_ROWS"); return !e || atoi(e) != 0; }();
+-    static const int64_t opt_qsa_rows_min = [] { const char * e = getenv("LLAMA_QSA_ROWS_MIN"); return e ? (int64_t) atoi(e) : (int64_t) 4; }();
++    static const int64_t opt_qsa_rows_min = [] { const char * e = getenv("LLAMA_QSA_ROWS_MIN"); return e ? (int64_t) atoi(e) : (int64_t) 2; }();
++    const int64_t n_kv_rows = opt_qsa_rows_min*(hparams.indexer_top_k / kpool)*kpool*(n_tokens > 4 ? 2 : 1);
+     const int64_t n_group = n_tokens;
+     const int64_t n_res   = GGML_PAD(std::min<int64_t>(n_group*n_top_pool, n_pool)*kpool + n_group*inp_kpool->tail_idxs->ne[0], 256);
+     if (sel_rows && opt_qsa_rows && cparams.flash_attn && cparams.fused_top_k_mask && n_tokens <= 8 && ubatch.n_seqs_unq == 1 &&
+-        (int64_t) inp_kpool->n_kv >= opt_qsa_rows_min*n_res) {
++        (int64_t) inp_kpool->n_kv >= n_kv_rows) {
+ 
+         *sel_rows = ggml_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, 1]

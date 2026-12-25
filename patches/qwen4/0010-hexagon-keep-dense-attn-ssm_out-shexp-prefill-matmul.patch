@@ -1,0 +1,53 @@
+From 398e08c901e085ae50c685df62cde82b7b078f56 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:03:14 -0500
+Subject: [PATCH qwen4 10/38] hexagon: keep dense attn/ssm_out/shexp prefill
+ matmuls on FP16 HMX
+
+int8 activations in these W8A8 matmuls carry most of the prompt-path error on
+qwen4 (KLD vs CPU 0.051 -> 0.041) for ~1% of prefill time. Routed experts stay
+W8A8. GGML_HEXAGON_W8A8_SKIP=<regex> overrides; empty keeps all on W8A8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 0749f63f..24cbb7fa 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -1,5 +1,6 @@
+ #define _USE_MATH_DEFINES
+ 
++#include <regex>
+ #include "htp-kparams.h"
+ #include "htp-opnode.h"
+ #include "ggml-impl.h"
+@@ -708,6 +709,16 @@ static bool htp_kparams_solve_gated_delta_net(
+     return true;
+ }
+ 
++// Weights whose prompt-processing matmuls stay on FP16 HMX instead of int8-activation W8A8. The dense attention, ssm_out
++// and shared-expert matmuls carry most of the int8 activation error (qwen4 prompt KLD 0.051 -> 0.041) and are a small
++// share of prefill compute (512-token batch 0.82 -> 0.83 s); routed experts stay W8A8 (FP16 there: no gain, -37%).
++// GGML_HEXAGON_W8A8_SKIP=<regex> overrides the default list; an empty value keeps everything on W8A8.
++static bool htp_w8a8_skip(const struct ggml_tensor * w) {
++    static const char * e = getenv("GGML_HEXAGON_W8A8_SKIP");
++    static const std::regex * re = !e ? new std::regex("attn_|ssm_out|shexp") : (*e ? new std::regex(e) : nullptr);
++    return re && w && std::regex_search(w->name, *re);
++}
++
+ static bool htp_matmul_is_hmx_eligible(
+     const struct ggml_tensor * src0,
+     const struct ggml_tensor * src1,
+@@ -808,7 +819,8 @@ static bool htp_kparams_solve_hmx_mm(
+     const uint8_t  fp16_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_BATCHED : HTP_MM_KERNEL_HMX_2D;
+     uint8_t        kernel_type      = fp16_kernel_type;
+     const uint32_t min_k            = htp_int_hmx_min_k((int) wtype);
+-    const bool     allow_w8a8       = (opt_mm_select >= 3) && (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
++    const bool     allow_w8a8       = (opt_mm_select >= 3) && (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32)
++        && !htp_w8a8_skip(src0);
+     if (is_tiled && htp_is_int_hmx_weight_type((int) wtype) && allow_w8a8 &&
+         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
+         kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;

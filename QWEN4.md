@@ -1,50 +1,110 @@
 # Qwen4-35B-A3B on the Hexagon NPU
 
-**~44.6 tok/s on code and ~42.6 on prose at full Q6_K accuracy**, using the model's MTP head as a 1-token drafter with
-a 64k-token draft vocabulary, and the host CPU reading part of the weights while the NPU runs
-([NPU + CPU split](#npu--cpu-split-patches-0046-0057), patches 0046-0057). NPU only: ~40 / ~36.
+**~58-60 tok/s on code and ~55-58 on prose at full Q6_K accuracy, on the NPU alone** (short prompts, greedy). In agent
+chats with tools, thinking and normal sampling: **~50 tok/s at 3.5k tokens of context, ~48 at 29k**. The model's own MTP
+head drafts up to three tokens per step and the full model checks them.
 
-Model: [OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF)
+Model: [WarCollarIndustries/Qwen4-35B-A3B-Chiseled-GGUF](https://huggingface.co/WarCollarIndustries/Qwen4-35B-A3B-Chiseled-GGUF)
+at Q6_K, with its built-in MTP head. The earlier measurements used
+[OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF)
 `Q6_K.gguf` (47.5 GB, of which 21.8 GB is the Q8_0 per-layer embedding table that is read a few rows at a time),
 with the repo's `mtp` sidecar requantized to Q4_0. Full notes: [journal/qwen4-snapdragon.md](journal/qwen4-snapdragon.md).
 
 ## Numbers
 
-Greedy decode, 256 tokens, one code prompt and one prose prompt, NPU, `-fa on -lm mmap`. Runs alternate between
-settings, and each row is two rounds.
+Agent chats: tools, thinking, the model's default sampling (temp 1.0, top_k 20, top_p 0.95, min_p 0.05), 128k context, the same
+model file on both builds, one round per cell:
 
-| Setup | Code | Prose | KLD vs CPU Q6_K |
-|---|---|---|---|
-| Q6_K, no MTP | 28.2-29.5 | 28.5-29.6 | 0.051 |
-| Q6_K, MTP-1, full draft head | 37.7-38.1 | 34.2-34.4 | 0.051 |
-| Q6_K, MTP-1, 64k draft vocab, NPU only | 38.3-39.5 | 34.9-36.3 | 0.041 prompt / 0.053 decode |
-| **Same + NPU + CPU split (this config)** | **44.5-44.7** | **42.4-42.6** | **unchanged** (see below) |
+| Context | Before: 1 greedy draft | **Now: up to 3 sampled drafts** |
+|---|---|---|
+| 3.5k | 37.3 tok/s | **50.5 tok/s** |
+| 29k | 33.4 | **47.9** |
+| 48k | 28.2 | **~45** (51.5 measured, on text that was easy to draft) |
 
-- **Acceptance:** about 93% of drafts accepted on code, about 80% on prose.
-- **Output:** the target verifies every draft with its full head, so the text is the target's own greedy output.
-  The 64k draft head gave byte-identical text to the full one.
-- **KLD:** NPU logits against the same file on the CPU. Most of the 0.051 comes from the NPU's int8 activation
-  quantization in the W8A8 matmuls, not from the weights.
+A 29k-token prompt is read in ~39 s (46 s before).
+
+Short prompts: greedy decode, 256 tokens, one code prompt and one prose prompt
+([scripts/npu/mtp-bench.ps1](scripts/npu/mtp-bench.ps1)), two rounds per row:
+
+| Setup | Code | Prose |
+|---|---|---|
+| No MTP | 28.2-29.5 | 28.5-29.6 |
+| 1 draft, full draft head | 37.7-38.1 | 34.2-34.4 |
+| 1 draft, 64k draft vocab | 38.3-39.5 | 34.9-36.3 |
+| Same + [NPU + CPU split](#npu--cpu-split-qwen4-patches-0014-0025) | 44.5-44.7 | 42.4-42.6 |
+| **Up to 3 drafts, NPU only (this config)** | **57.8-60.2** | **55.2-57.8** |
+| This config, thinking `high`, 512 tokens | 52.4-54.9 | 43.9-46.2 |
+
+The last two rows are the current build with the Chiseled model, the others earlier builds with the OpenUncensored model.
+
+- **Output:** the full model checks every draft, so drafting doesn't change what it says beyond the rounding between
+  batch sizes: 98.2% of 654 greedy choices were the same without drafts, the rest were near-ties. Sampled drafts go
+  through rejection sampling, which keeps the model's own distribution.
+- **Accuracy:** mean KLD against exact math (same Q6_K weights, 32-bit activations) is **0.021 for replies and 0.035 for
+  prompts**. llama.cpp's own CPU path scores 0.033. The KLD numbers further down are against that CPU path.
 
 ## Run it
 
-```powershell
-$env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
-llama-server -m Q6_K.gguf --mmproj mmproj-BF16.gguf -ngl 99 -t 8 -fa on -lm mmap -c 8192 -np 1 `
-  --spec-type draft-mtp -md mtp-Q4_0.gguf --spec-draft-n-max 1 --spec-draft-p-min 0.0 --backend-sampling
-```
+1. Apply both patch folders to upstream llama.cpp 918fe468, in this order, and build it as in the
+   [README](README.md#run-it):
 
-- `--spec-draft-n-max 1`: one draft token per step. 2-4 were slower on this model.
-- `LLAMA_MTP_DRAFT_VOCAB`: the draft head scores only the 64k listed tokens (built by
-  [scripts/npu/draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance.
-- Needs llama.cpp with qwen4exp support and our Hexagon patches, including
-  [patch 0045](#long-prompts-input-race-fixed-in-patch-0045). Without 0045, prompts longer than one ubatch lose
-  content.
+   ```powershell
+   git am (Get-Item path\to\this-repo\patches\npu\*.patch).FullName
+   git am (Get-Item path\to\this-repo\patches\qwen4\*.patch).FullName
+   ```
+
+2. Start the server:
+
+   ```powershell
+   $env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
+   $env:LLAMA_MTP_GATE = "0.4"
+   $env:LLAMA_PREFETCH_SYNC = "1"
+   llama-server -m Qwen4-35B-A3B-Chiseled-Q6_K.gguf -ngl 99 -t 1 -tb 8 -fa on -lm mmap --jinja `
+     -c 131072 -b 4096 -ub 1024 -np 3 -kvu --no-cache-idle-slots --cache-ram 0 -ctxcp 16 `
+     --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling probabilistic --spec-draft-p-min 0.0 `
+     --spec-draft-n-ubatch 512
+   ```
+
+| Setting | Why |
+|---|---|
+| `--spec-draft-n-max 3`, `LLAMA_MTP_GATE=0.4` | Up to 3 drafts per step; the 2nd and 3rd only while the draft's own cumulative probability stays at or above 0.4. Before patches 0032-0037, 2-4 drafts were slower than 1 |
+| `--spec-draft-sampling probabilistic` | Samples the drafts like the model samples its tokens. Greedy drafts throw many good ones away at temp 1.0 |
+| `LLAMA_MTP_DRAFT_VOCAB` | The draft head scores only the 64k listed tokens (built by [draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance |
+| `LLAMA_PREFETCH_SYNC=1` | Waits for the per-layer embedding rows of each prompt batch: new text reads at ~700-780 tok/s instead of 108-158 |
+| no `--backend-sampling` | A token sampled on the NPU comes without the probabilities that rejection sampling needs: 40 instead of 48 tok/s |
+| `-ub 1024` | Smaller compute buffers than with 4096, for 128k context in 48 GB of RAM |
+| `-np 3 -kvu --no-cache-idle-slots` | Three slots sharing one context: the chat, a side request (title, memory) and the keepalive |
+
+- **Keepalive:** Qualcomm's `libcdsprpc` takes an idle process's weights out of NPU memory after 8-150 s, and the next
+  request then starts 30-60 s late. A one-token request every 2 s to the emptiest slot prevents it.
+- **Images:** add `--mmproj` with a Qwen4-35B-A3B projector ([Vision](#vision)).
+- **Patch 0045 matters:** without it, prompts longer than one ubatch lose content
+  ([details](#long-prompts-input-race-fixed-in-patch-0045)).
+
+## Patches
+
+[patches/qwen4](patches/qwen4/) continues [patches/npu](patches/npu/) 0001-0045:
+
+| Patches | What |
+|---|---|
+| 0001, 0011, 0012 | Upstream llama.cpp's Qwen4 support and two MTP fixes (PRs 33626, 33702, 33778), by their authors |
+| 0002-0010, 0013 | Qwen4 on the NPU: hyper-connection weights on the NPU instead of the CPU (2.5 -> 29.1 tok/s), 64k draft vocab, per-layer embedding prefetch, faster 2-row checks, dense prompt matmuls on FP16 HMX |
+| 0014-0025 | [NPU + CPU split](#npu--cpu-split-qwen4-patches-0014-0025); these were `patches/npu` 0046-0057 until 2026-12-24 |
+| 0026 | Short convolution fused again with the merged qkv+gate matmul: 4.1k-token prompt 768 -> 836 tok/s |
+| 0027 | Sparse attention (QSA) reads only the K/V cells the model picked: 33.4 -> 34.5 tok/s at 30k, 19.9 -> 24.6 at 253k |
+| 0028, 0029 | CPU split workers sleep when idle |
+| 0030, 0031 | `LLAMA_PREFETCH_SYNC` for prompt batches; top_k taken straight from the logits |
+| 0032-0034 | Kernels for 1-4 row batches; faster short convolution and Q6_K unpacking for prompts; no LTO for HVX v79+ (it corrupted zeros and tiny values) |
+| 0035-0037 | One graph per small batch size; sparse attention from 4k context on; draft length by confidence, sampled drafts with the model's top_p and min_p |
+| 0038 | Op tests |
+
+*The sections from here on were measured on earlier builds with one greedy draft per step.*
 
 ## Thinking on
 
 Thinking defaults to `high` (`reasoning_effort`: `low`, `high`, `xhigh`, or `off`; pass it as
-`chat_template_kwargs` in the request or `--chat-template-kwargs` on the server). Same config, 512 tokens, two
+`chat_template_kwargs` in the request or `--chat-template-kwargs` on the server; the Chiseled template wants
+`enable_thinking: false` together with `off`). Same config, 512 tokens, two
 alternating rounds:
 
 | Setup | Code | Prose | Draft acceptance (code / prose) |
@@ -124,7 +184,10 @@ not list them all. The cause was a race, not precision:
 - Diagnosis tip: `GGML_HEXAGON_BREAK_AFTER='.*'` ends the op batch after every op. If that fixes an accuracy
   problem, look for a batching or ordering bug rather than a kernel bug.
 
-## NPU + CPU split (patches 0046-0057)
+## NPU + CPU split (qwen4 patches 0014-0025)
+
+Not part of the config above: in the server config it added 2-6 tok/s for 12 busy CPU cores, and it hasn't been measured
+with three drafts.
 
 The NPU can't read DRAM much faster than ~145 GB/s, and the SoC's limit is ~228 GB/s
 (LPDDR5X-9523, 192-bit). The split adds the host CPU's spare bandwidth during decode: the NPU runs as before, and 12 CPU
@@ -135,7 +198,7 @@ extra RAM.
 $env:LLAMA_PLE_LATE = "1"; $env:LLAMA_LOCK_TOK_EMBD = "1"
 $env:GGML_HEXAGON_CPU_EXPERTS = "2"; $env:GGML_HEXAGON_CPU_THREADS = "12"
 $env:GGML_HEXAGON_CPU_DENSE = "28"; $env:GGML_HEXAGON_CPU_PF = "12"
-llama-server ... -t 1 -tb 8    # same arguments as above
+llama-server ... -t 1 -tb 8 --spec-draft-n-max 1 --spec-draft-p-min 0.0 --backend-sampling    # one greedy draft
 ```
 
 | Variable | What it does |
@@ -198,7 +261,7 @@ Averaged over a whole token, which includes non-matmul ops and host gaps, decode
 | 3 or 4 CPU experts | slower; the CPU runs out of bandwidth |
 | Synchronous token-row prefetch (`LLAMA_TOK_PREFETCH=1`) | no gain; the lock fixes the same misses |
 
-## Why the NPU alone stops near 40 tok/s
+## What limits the speed
 
 Decode reads about **3.2 GB of weights per token**, and the NPU already reads at **120-140 GB/s**, close to its
 ~145 GB/s read limit (the SoC allows ~228 GB/s; see the split above). Single-token profile: 28.4 ms of NPU ops in a ~34 ms token, no gaps between ops.
@@ -216,7 +279,8 @@ Decode reads about **3.2 GB of weights per token**, and the NPU already reads at
 Qwen4 adds the hyper-connection (HC) weights, ~0.68 GB more per token: about 3.2 GB against 2.5 GB. That ratio
 predicts ~38 tok/s, which matches what we measure.
 
-An MTP step costs ~45 ms of NPU time against ~31 ms for a plain token. The 2-row dense matmuls cost only +10%
+Drafting gets past this because the tokens of one step share a single read of the dense weights.
+With one draft, a step costs ~45 ms of NPU time against ~31 ms for a plain token. The 2-row dense matmuls cost only +10%
 (Q6_K: 148 us at 1 row, 163 at 2), so most of the extra is the second token's own experts.
 
 ## What didn't help (at Q6 accuracy)
@@ -236,9 +300,9 @@ An MTP step costs ~45 ms of NPU time against ~31 ms for a plain token. The 2-row
 Requantizing with `llama-quantize ... Q6_K` silently converts the BF16 HC, `ssm_beta_alpha` and `ple_conv1d`
 tensors. Pin them with `--tensor-type` or the control alone loses ~0.027 KLD.
 
-## Chosen default
+## Accuracy settings that cost speed
 
-Fastest config with dense prefill matmuls on FP16 HMX: ~39 / 36 tok/s, prompt KLD 0.041, decode KLD 0.053. Every
+The default keeps dense prompt matmuls on FP16 HMX (KLD against the CPU: 0.041 for prompts, 0.053 for decode). Every
 remaining accuracy gain costs speed:
 - `GGML_HEXAGON_MM_SELECT=2`: prompt KLD 0.031, 37% slower prompt processing.
 - Router on the CPU: decode KLD 0.034, 31% slower decode.

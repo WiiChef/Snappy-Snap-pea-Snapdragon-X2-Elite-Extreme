@@ -1,0 +1,182 @@
+From a3a889317d8cbff941404558d94b2ed487451c7f Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:25:33 -0500
+Subject: [PATCH qwen4 06/38] qwen4: faster MTP verify on stock Q6_K
+
+hexagon: small-batch (N=2..8) flat matmul path ring-prefetches weight row
+pairs and stages outputs for one DMA (BF16 K=8192 HC projections were
+1.7x their N=1 cost).
+qwen4exp: queue the rs_replay conv-history store after SSM_CONV+SILU so
+cols stays live and the CONT(transpose) fuses into the conv (24/30 layers
+missed it). LLAMA_NO_DEFER_CONV=1 restores the old order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 52 +++++++++++++++++++++++++-
+ src/models/delta-net-base.cpp          |  7 +++-
+ src/models/models.h                    |  4 ++
+ src/models/qwen4exp.cpp                |  7 ++++
+ tests/test-backend-ops.cpp             | 20 ++++++++++
+ 5 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 9086f8dc..8715e404 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1382,7 +1382,6 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+     const uint32_t n_prefetch = kparams->n_prefetch;
+     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
+-    (void) n_prefetch;
+ 
+     const uint32_t act_nrows = mmctx->cur_m_rows ? mmctx->cur_m_rows : mmctx->act_nrows;
+     const uint32_t cur_m_start = mmctx->cur_m_start;
+@@ -1412,6 +1411,57 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+         return;
+     }
+ 
++    // Small-batch fast path (MTP verify, N = 2..8): ring-prefetch src0 row pairs so DMA overlaps compute,
++    // and stage all outputs of this thread in VTCM with one DMA at the end.
++    {
++        const uint32_t ncols    = src0_end_row - src0_start_row;
++        const size_t   pitch    = hex_round_up((size_t) ncols * dst_elem_size, 16);
++        const uint32_t pmask    = n_prefetch - 1;
++        if (act_nrows >= 2 && act_nrows <= 8 && pitch * act_nrows <= mmctx->vtcm_dst_size_per_hvx) {
++            for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2 && ir0 - src0_start_row < n_prefetch; ir0 += 2) {
++                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + (ir0 - src0_start_row) * src0_stride,
++                                                    src0_row + (dma_addr_t) ir0 * src0_row_size),
++                               src0_stride, src0_row_size, src0_row_size, 2);
++            }
++            for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
++                const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++                uint8_t * dcol = vtcm_dst_ptr + (size_t) (ir0 - src0_start_row) * dst_elem_size;
++                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
++                uint32_t r = 0;
++                for (; r + 1 < act_nrows; r += 2) {
++                    mmctx->vec_dot_2x2(ne00, dcol + r * pitch, dcol + (r + 1) * pitch, ss0, ss0 + src0_stride,
++                                       act_data + r * act_stride, act_data + (r + 1) * act_stride, mmctx->flat_store_2x1);
++                }
++                if (r < act_nrows) {
++                    mmctx->vec_dot_2x1(ne00, dcol + r * pitch, ss0, ss0 + src0_stride, act_data + r * act_stride,
++                                       mmctx->flat_store_2x1);
++                }
++                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
++                const uint32_t pr0 = ir0 + n_prefetch;
++                if (pr0 < src0_end_row_x2) {
++                    dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + ((pr0 - src0_start_row) & pmask) * src0_stride,
++                                                        src0_row + (dma_addr_t) pr0 * src0_row_size),
++                                   src0_stride, src0_row_size, src0_row_size, 2);
++                }
++            }
++            if (src0_end_row != src0_end_row_x2) {
++                const uint32_t ir0 = src0_end_row_x2;
++                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + ((ir0 - src0_start_row) & pmask) * src0_stride,
++                                                    src0_row + (dma_addr_t) ir0 * src0_row_size),
++                               src0_stride, src0_row_size, src0_row_size, 1);
++                const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++                uint8_t * dcol = vtcm_dst_ptr + (size_t) (ir0 - src0_start_row) * dst_elem_size;
++                for (uint32_t r = 0; r < act_nrows; ++r) {
++                    mmctx->vec_dot_1x1(ne00, dcol + r * pitch, ss0, act_data + r * act_stride, mmctx->flat_store_1x1);
++                }
++            }
++            const dma_addr_t dst_addr = dst->data + (dma_addr_t) cur_m_start * dst_row_size + (size_t) src0_start_row * dst_elem_size;
++            dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, pitch, (size_t) ncols * dst_elem_size, act_nrows);
++            dma_queue_pop(dma_q);
++            return;
++        }
++    }
++
+     if (src0_start_row < src0_end_row_x2) {
+         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) src0_start_row * src0_row_size),
+                        src0_stride, src0_row_size, src0_row_size, 2);
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4ea6fb75..897bb6be 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -192,7 +192,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
+             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
++    ggml_tensor * store = ggml_cpy(ctx0, tail, hist_dst);
++    if (defer_conv_store) {
++        deferred_conv_store = store;
++    } else {
++        ggml_build_forward_expand(gf, store);
++    }
+ 
+     return conv_input;
+ }
+diff --git a/src/models/models.h b/src/models/models.h
+index 128722e6..4385f17c 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -86,6 +86,10 @@ struct llm_build_delta_net_base : public llm_graph_context {
+     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
+     // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
+     // blk picks one, and hist_rows are the rows of the ubatch cells (build_rs) shared by the blocks, nullptr gathers them
++    // set by callers that want the conv-history store queued after their SSM_CONV (keeps cols alive)
++    bool          defer_conv_store = false;
++    ggml_tensor * deferred_conv_store = nullptr;
++
+     ggml_tensor * build_conv_state_replay(
+             llm_graph_input_rs * inp,
+             ggml_tensor *        conv_states_all,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 65f77b1c..d9e08a1c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1164,8 +1164,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
+     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+ 
++    defer_conv_store = getenv("LLAMA_NO_DEFER_CONV") == nullptr;
+     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+             conv_kernel_size - 1, conv_channels, il);
++    defer_conv_store = false;
+ 
+     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+@@ -1176,6 +1178,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+     cb(conv_output_silu, "conv_output_silu", il);
++    if (deferred_conv_store) {
++        ggml_build_forward_expand(gf, conv_output_silu);
++        ggml_build_forward_expand(gf, deferred_conv_store);
++        deferred_conv_store = nullptr;
++    }
+ 
+     ggml_tensor * conv_qkv_mix = conv_output_silu;
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 78830c99..3aba5068 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12149,6 +12149,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         return test_cases;
+     }
+     if (getenv("TBO_FN")) {  // Flash-Next (qwen4exp) dense matmul shapes
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 3, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 4, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 8, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 259, 1, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 259, 2, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 259, 3, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 259, 4, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 259, 8, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 260, 1, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 260, 2, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 260, 3, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 260, 4, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 260, 8, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 259, 1, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 259, 2, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 259, 3, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 259, 4, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F16, 259, 8, 8192, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, 1, 2560, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, 7, 2560, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 48, 64, 2560, {1, 1}, {1, 1}));

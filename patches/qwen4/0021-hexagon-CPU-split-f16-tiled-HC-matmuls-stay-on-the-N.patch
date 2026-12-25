@@ -1,8 +1,8 @@
 From 7c695863eac2837cc8c42b39b9124ab9172891bc Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 22:05:08 -0500
-Subject: [PATCH 53/57] hexagon: CPU split - f16-tiled (HC) matmuls stay on the
- NPU by default, optional Prime-core pinning
+Subject: [PATCH qwen4 21/38] hexagon: CPU split - f16-tiled (HC) matmuls stay
+ on the NPU by default, optional Prime-core pinning
 
 - GGML_HEXAGON_CPU_DENSE_F16 now defaults to 0: splitting the 78 HC up matmuls cost ~0.6 tok/s (31.1 vs 31.7).
 - GGML_HEXAGON_CPU_PIN=1 pins the pool to the fastest efficiency class (12 Prime cores): slower and noisier
@@ -82,6 +82,3 @@ index a89c60af..0e83ebbd 100644
      return h;
  }
  
--- 
-2.55.0.windows.5
-

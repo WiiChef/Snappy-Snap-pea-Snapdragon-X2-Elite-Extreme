@@ -1,0 +1,31 @@
+From b07a8e6fc06976a39a72023f53399cb28994ac4a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:50:42 -0500
+Subject: [PATCH qwen4 13/38] llama: LLAMA_NO_ROW_PREFETCH turns off async
+ n-gram row prefetch
+
+A PrefetchVirtualMemory call from this path was on the stack when Windows
+bugchecked (0x4E/7 PFN_LIST_CORRUPT) during an NPU run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-impl.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index f86aa805..2a101b3d 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -42,6 +42,12 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+ 
+     // PrefetchVirtualMemory costs ~0.2 ms per row batch even when the pages are resident, which sits on the decode
+     // critical path; issue it from a worker thread so the reads still run concurrently but the caller does not wait
++    // LLAMA_NO_ROW_PREFETCH=1 turns this off: on Windows build 28000 a PrefetchVirtualMemory call here bugchecked the
++    // kernel (0x4E/7 PFN_LIST_CORRUPT in MiFinishMdlForMappedFileFault, 2026-12-10) while the NPU/GPU used the weights
++    static const bool no_pf = getenv("LLAMA_NO_ROW_PREFETCH") != nullptr;
++    if (no_pf) {
++        return;
++    }
+     static const bool sync_pf = getenv("LLAMA_PREFETCH_SYNC") != nullptr;
+     if (sync_pf) {
+         llama_prefetch(std::move(mr));

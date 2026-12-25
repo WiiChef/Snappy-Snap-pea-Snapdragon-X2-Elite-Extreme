@@ -1,8 +1,8 @@
 From a9bd0d550b4569f6b78e8a1538ffadfae606a321 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 18:56:19 -0500
-Subject: [PATCH 50/57] hexagon: CPU row split for large dense decode matmuls,
- NPU DRAM probes
+Subject: [PATCH qwen4 18/38] hexagon: CPU row split for large dense decode
+ matmuls, NPU DRAM probes
 
 - GGML_HEXAGON_CPU_DENSE=p: the host CPU computes the last p% of rows of 1-row tiled Q6_K MUL_MATs with at least
   GGML_HEXAGON_CPU_DENSE_MIN rows (default 8192: attn_qkv_gate, output head, ple_key) from the NPU's own tiled
@@ -503,7 +503,7 @@ index 2f384a51..24ab45f4 100644
  
  // Op descriptor
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index 9b703f46..a75fcb48 100644
+index 20399e48..a564a9b2 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -3109,6 +3109,44 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
@@ -621,6 +621,3 @@ index 429dde38..b11f1073 100644
      if (getenv("TBO_SK") || getenv("TBO_LUT") || getenv("TBO_FA")) {
          return make_test_cases_eval();  // the env-selected shape lists, timed
      }
--- 
-2.55.0.windows.5
-

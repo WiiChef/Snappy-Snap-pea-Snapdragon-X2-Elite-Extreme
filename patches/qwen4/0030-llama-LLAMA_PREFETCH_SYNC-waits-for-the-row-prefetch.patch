@@ -1,0 +1,36 @@
+From 4178cf051ebe007c7755e67ae422841606539f9f Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:29 -0500
+Subject: [PATCH qwen4 30/38] llama: LLAMA_PREFETCH_SYNC waits for the row
+ prefetch on prompt batches only
+
+Racing the async prefetch left the per-layer embedding lookup faulting rows in
+one at a time: new-text prompt reading was 108-158 tok/s on qwen4 Chiseled Q6_K
+(NPU, -ub 4096). Waiting for the batched PrefetchVirtualMemory on batches of
+>= 256 rows reads new text at ~700-780 tok/s when the NPU is warm. Decode
+batches stay async. LLAMA_PREFETCH_SYNC=all keeps the old wait-always mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-impl.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index 2a101b3d..eb36ee13 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -48,8 +48,12 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+     if (no_pf) {
+         return;
+     }
+-    static const bool sync_pf = getenv("LLAMA_PREFETCH_SYNC") != nullptr;
+-    if (sync_pf) {
++    // LLAMA_PREFETCH_SYNC=1 waits for the prefetch on prompt batches (>= 256 rows), where racing it leaves the lookup
++    // faulting rows in one at a time (new-text prompt reading 108-158 -> ~730 tok/s on qwen4, 2026-12-23); decode
++    // batches stay async so the wait does not sit on every token. LLAMA_PREFETCH_SYNC=all waits on every batch.
++    static const char * sync_env = getenv("LLAMA_PREFETCH_SYNC");
++    static const size_t sync_min = !sync_env ? SIZE_MAX : strcmp(sync_env, "all") == 0 ? 0 : 256;
++    if (n_rows >= sync_min) {
+         llama_prefetch(std::move(mr));
+         return;
+     }

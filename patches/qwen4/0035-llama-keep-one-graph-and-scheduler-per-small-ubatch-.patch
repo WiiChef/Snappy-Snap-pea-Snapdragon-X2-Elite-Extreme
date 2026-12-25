@@ -1,0 +1,141 @@
+From 9bc69196ac34fed6abf59ded1ebe1a5027aceb7d Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:09:09 -0500
+Subject: [PATCH qwen4 35/38] llama : keep one graph and scheduler per small
+ ubatch size (LLAMA_GRAPH_SHAPES)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp | 46 +++++++++++++++++++++++++++++++++++++++++++
+ src/llama-context.h   | 19 ++++++++++++++++++
+ 2 files changed, 65 insertions(+)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 663a6de3..20dbb821 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -471,6 +471,9 @@ llama_context::llama_context(
+         for (auto & res : gf_res_prev) {
+             res = std::make_unique<llm_graph_result>(max_nodes);
+         }
++
++        const char * LLAMA_GRAPH_SHAPES = getenv("LLAMA_GRAPH_SHAPES");
++        graph_shape_max = !graph_reuse_disable && !cparams.pipeline_parallel ? (LLAMA_GRAPH_SHAPES ? std::max(0, atoi(LLAMA_GRAPH_SHAPES)) : 4) : 0;
+     }
+ 
+     if (!hparams.vocab_only) {
+@@ -795,6 +798,41 @@ void llama_context::sched_new(const sched_params & params) {
+     sched_params_cur = params;
+ }
+ 
++void llama_context::graph_shape_select(uint32_t n_tokens) {
++    const uint32_t key = n_tokens <= graph_shape_max ? n_tokens : 0;
++    if (key == graph_shape_cur) {
++        return;
++    }
++
++    auto swap_with = [&](graph_shape & shape) {
++        std::swap(shape.sched,              sched);
++        std::swap(shape.gf_res_prev,        gf_res_prev);
++        std::swap(shape.gf_res_prev_active, gf_res_prev_active);
++    };
++
++    swap_with(graph_shapes[graph_shape_cur]); // park the current one
++    swap_with(graph_shapes[key]);
++    graph_shape_cur = key;
++
++    if (!sched) {
++        sched.reset(ggml_backend_sched_new(
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
++
++        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
++        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
++
++        for (auto & res : gf_res_prev) {
++            res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
++        }
++    }
++}
++
++void llama_context::graph_shape_clear() {
++    graph_shape_select(UINT32_MAX);
++    graph_shapes.clear();
++}
++
+ void llama_context::sched_reserve() {
+     if (!sched_need_reserve) {
+         return;
+@@ -806,6 +844,8 @@ void llama_context::sched_reserve() {
+ 
+     synchronize();
+ 
++    graph_shape_clear();
++
+     const int64_t t_start_us = ggml_time_us();
+ 
+     const uint32_t n_seqs = cparams.n_seq_max;
+@@ -1077,6 +1117,7 @@ bool llama_context::memory_update(bool optimize) {
+ 
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
++        graph_shape_clear();
+         for (auto & res : gf_res_prev) {
+             res->reset();
+         }
+@@ -1844,6 +1885,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     const int64_t stt_t0 = llama_step_timing() ? ggml_time_us() : 0;
+     bool stt_reused = false;
+     int64_t stt_build_us = 0, stt_alloc_us = 0;
++
++    graph_shape_select(ubatch.n_tokens);
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -3041,6 +3085,8 @@ ggml_cgraph * llama_context::graph_reserve(
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    graph_shape_clear();
++
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c7..2f348c42 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -313,6 +313,12 @@ private:
+     // create a new backend scheduler with the given parameters, unless the current one can be reused
+     void sched_new(const sched_params & params);
+ 
++    // make the scheduler and the graphs of an ubatch of n_tokens the current ones, see graph_shapes
++    void graph_shape_select(uint32_t n_tokens);
++
++    // back to the main scheduler, the others are dropped
++    void graph_shape_clear();
++
+     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+ 
+@@ -456,6 +462,19 @@ private:
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    // Decode and draft verification alternate between a few small ubatch sizes. Every size up to graph_shape_max keeps its
++    // own scheduler and graph, so that switching back reuses the graph (rebuilding and allocating it takes ~2 ms for a
++    // 40-layer hybrid model). sched, gf_res_prev and gf_res_prev_active belong to graph_shape_cur (0: any larger ubatch),
++    // the map holds the parked ones. LLAMA_GRAPH_SHAPES=0 turns it off.
++    struct graph_shape {
++        ggml_backend_sched_ptr              sched;
++        std::array<llm_graph_result_ptr, 2> gf_res_prev;
++        llm_graph_result *                  gf_res_prev_active = nullptr;
++    };
++    std::map<uint32_t, graph_shape> graph_shapes;
++    uint32_t graph_shape_cur = 0;
++    uint32_t graph_shape_max = 0;
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 

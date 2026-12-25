@@ -1,8 +1,8 @@
 From e7819e802ccf344e8839faae2883ddac96087742 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 14:34:09 -0500
-Subject: [PATCH 49/57] hexagon: CPU expert split - read each tiled Q6_K tile
- once (k tiles outer)
+Subject: [PATCH qwen4 17/38] hexagon: CPU expert split - read each tiled Q6_K
+ tile once (k tiles outer)
 
 q6t-bench: 1 thread 17 -> 35 GB/s, 8 threads 83 -> 111 GB/s, bit-identical. qwen4 Q6_K tg128 on HTP:
 NPU only 26.98, CPU_EXPERTS=3 THREADS=10 29.41 (+9%; old kernel best was k=2 29.00). During decode the CPU
@@ -239,6 +239,3 @@ index 00000000..68fbb78d
 +        printf("v%d threads %2d: %.1f GB/s\n", v, nth, best);
 +    }
 +}
--- 
-2.55.0.windows.5
-

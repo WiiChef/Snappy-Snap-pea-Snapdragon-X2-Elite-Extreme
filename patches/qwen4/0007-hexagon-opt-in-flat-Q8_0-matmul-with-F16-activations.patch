@@ -1,0 +1,258 @@
+From 7162998d952247d0bc26a0bc19b5252adb4c411e Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:05:57 -0500
+Subject: [PATCH qwen4 07/38] hexagon: opt-in flat Q8_0 matmul with F16
+ activations
+
+HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM: untiled Q8_0 rows are DMAed into F16-sized
+VTCM slots and dequantized in place, so activations stay F16 (no Q8
+activation quantization). Qwen4 HC weights at Q8_0 then keep KLD 0.057
+(vs 0.086 on the tiled w8a8 path) but run slower than BF16 (dequant cost,
+per-pair DMAs for K=256), so it is off by default: GGML_HEXAGON_HC_Q8_FLAT=1
+(or GGML_HEXAGON_Q8_FLAT_ALL=1 for tests).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp  |  8 ++++++--
+ ggml/src/ggml-hexagon/htp-opnode.cpp   |  2 +-
+ ggml/src/ggml-hexagon/htp-repack.h     |  8 ++++++++
+ ggml/src/ggml-hexagon/htp/matmul-ops.c | 28 +++++++++++++++++++++++++-
+ ggml/src/ggml-hexagon/htp/matmul-ops.h |  9 +++++++++
+ tests/test-backend-ops.cpp             | 10 +++++++++
+ 6 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index e40e8c24..0749f63f 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -998,10 +998,14 @@ static void htp_kparams_solve_hvx_mm(
+     } else if (is_matmul_id) {
+         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 3 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+         return;
+-    } else if (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16) {
++    } else if (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16 ||
++               (wtype == GGML_TYPE_Q8_0 && bias_row_size == 0 && ne10 % 128 == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
++                src1->ne[2] == 1 && src1->ne[3] == 1)) {
+         int32_t ktype = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
+         int32_t act_elem = 2;
+-        if (wtype == GGML_TYPE_F32) {
++        if (wtype == GGML_TYPE_Q8_0) {
++            ktype = HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM;
++        } else if (wtype == GGML_TYPE_F32) {
+             ktype    = HTP_MM_KERNEL_HVX_F32_F32_VTCM;
+             act_elem = 4;
+         } else if (wtype == GGML_TYPE_BF16) {
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index c3da4c91..90aa080f 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -166,7 +166,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
+             const char * path = "unknown";
+             if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
+                 path = (kparams->tile_size > 0) ? "hmx-tiled" : "hmx-flat";
+-            } else if (type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
++            } else if (type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || type == HTP_MM_KERNEL_HVX_F32_F32_VTCM || type == HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM ||
+                        type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM) {
+                 path = "hvx-flat";
+             } else if (type == HTP_MM_KERNEL_HVX_QUANT_ROW || type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
+diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
+index 164d8f3c..cf3b9fac 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -1,6 +1,8 @@
+ #ifndef HTP_REPACK_H
+ #define HTP_REPACK_H
+ 
++#include <stdlib.h>
++#include <string.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -36,6 +38,12 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
+     if (t->ne[0] < 32 || (t->ne[0] % 32 != 0) || t->ne[3] != 1) {
+         return false;
+     }
++    // Opt-in (GGML_HEXAGON_HC_Q8_FLAT=1): Qwen4 hyper-connection weights stored as Q8_0 kept untiled so the flat kernel dequantizes them to F16
++    // and the F16 activations stay unquantized (Q8 activations cost ~0.03 KLD on these projections)
++    if (t->type == GGML_TYPE_Q8_0 && ((strstr(t->name, "hc_") != NULL && getenv("GGML_HEXAGON_HC_Q8_FLAT")) || getenv("GGML_HEXAGON_Q8_FLAT_ALL")) && t->ne[0] % 128 == 0 && t->ne[2] == 1 &&
++        true) {
++        return false;
++    }
+     if (!ggml_is_quantized(t->type)) {
+         // small float weights (e.g. 4-row routers) use the untiled HVX path; so do wide ones (Qwen4 hyper-connection
+         // projections, K = 8192): a tiled F16 strip spans all of K per HVX thread and does not fit VTCM
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 8715e404..377aa107 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -189,6 +189,7 @@ static inline void hvx_mm_iq2xxs_lut_init(uint8_t * restrict base, const struct
+ #include "hvx-mm-kernels-float.h"
+ #include "hmx-mm-kernels-tiled-fp.h"
+ #include "hmx-mm-kernels-tiled-int.h"
++#include "hvx-quant.h"
+ 
+ struct htp_mm_context {
+     const char * type;
+@@ -233,6 +234,7 @@ struct htp_mm_context {
+     hvx_tiled_store_row_fn_t store_row;
+     hvx_flat_store_1x1_fn_t  flat_store_1x1;
+     hvx_flat_store_2x1_fn_t  flat_store_2x1;
++    uint32_t                 src0_q8_0;  // flat src0 rows arrive as Q8_0 and are dequantized in place to F16
+ 
+     // Precomputed values
+     uint32_t src0_nrows_per_hvx;
+@@ -1376,6 +1378,19 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+     }
+ }
+ 
++// Q8_0 flat weights (HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM): the DMA put the raw Q8_0 row at the start of each
++// F16-sized VTCM slot; expand it in place so the F16 dot products see F16 weights.
++static inline void hvx_mm_flat_deq_q8_0(const struct htp_mm_context * mmctx, const uint8_t * ss0, uint32_t nrows,
++                                        uint32_t ne00, size_t stride) {
++    if (!mmctx->src0_q8_0) {
++        return;
++    }
++    for (uint32_t r = 0; r < nrows; ++r) {
++        __fp16 * row = (__fp16 *) (ss0 + r * stride);
++        hvx_dequantize_row_flat_q8_0_f16(row, row, ne00);
++    }
++}
++
+ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+ 
+@@ -1425,6 +1440,7 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+             }
+             for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
+                 const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++                hvx_mm_flat_deq_q8_0(mmctx, ss0, 2, ne00, src0_stride);
+                 uint8_t * dcol = vtcm_dst_ptr + (size_t) (ir0 - src0_start_row) * dst_elem_size;
+                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+                 uint32_t r = 0;
+@@ -1450,6 +1466,7 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+                                                     src0_row + (dma_addr_t) ir0 * src0_row_size),
+                                src0_stride, src0_row_size, src0_row_size, 1);
+                 const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++                hvx_mm_flat_deq_q8_0(mmctx, ss0, 1, ne00, src0_stride);
+                 uint8_t * dcol = vtcm_dst_ptr + (size_t) (ir0 - src0_start_row) * dst_elem_size;
+                 for (uint32_t r = 0; r < act_nrows; ++r) {
+                     mmctx->vec_dot_1x1(ne00, dcol + r * pitch, ss0, act_data + r * act_stride, mmctx->flat_store_1x1);
+@@ -1470,6 +1487,7 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+     // Process src0 rows
+     for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
+         const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++        hvx_mm_flat_deq_q8_0(mmctx, ss0, 2, ne00, src0_stride);
+         const size_t ir0_dst_off = (size_t) ir0 * dst_elem_size;
+ 
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+@@ -1507,6 +1525,7 @@ static void hvx_mm_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ir0 * src0_row_size),
+                        src0_stride, src0_row_size, src0_row_size, 1);
+         const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++        hvx_mm_flat_deq_q8_0(mmctx, ss0, 1, ne00, src0_stride);
+ 
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+         for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
+@@ -1586,6 +1605,7 @@ static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+     // Process src0 rows
+     for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
+         const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++        hvx_mm_flat_deq_q8_0(mmctx, ss0, 2, ne00, src0_stride);
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+         mmctx->vec_dot_2x1(ne00, &tmp[ir0 - src0_start_row], ss0, ss0 + src0_stride, act_col, hvx_flat_store_2x1_f32);
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+@@ -1606,6 +1626,7 @@ static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
+         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + ir0 * src0_row_size),
+                        src0_stride, src0_row_size, src0_row_size, 1);
+         const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
++        hvx_mm_flat_deq_q8_0(mmctx, ss0, 1, ne00, src0_stride);
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+         mmctx->vec_dot_1x1(ne00, &tmp[ir0 - src0_start_row], ss0, act_col, hvx_flat_store_1x1_f32);
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+@@ -2909,6 +2930,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+     bool need_quant = true;
+ 
+     switch (kparams->kernel_type) {
++        case HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM:
++            mmctx->src0_q8_0       = 1;
++            // fallthrough
+         case HTP_MM_KERNEL_HVX_F16_F16_VTCM:
+             quant_task_func        = (act->type == HTP_TYPE_F32) ? quantize_f32_f16 : quantize_f16_f16;
+             need_quant             = (act->type == HTP_TYPE_F32);
+@@ -2987,6 +3011,7 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+     }
+ 
+     if (kparams->kernel_type == HTP_MM_KERNEL_HVX_F16_F16_VTCM ||
++        kparams->kernel_type == HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM ||
+         kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
+         kparams->kernel_type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM ||
+         kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW ||
+@@ -3022,11 +3047,12 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
+     mmctx->vtcm_act_raw  = VTCM_LAYOUT_PTR(uint8_t, base, L.off_act_raw);
+     hvx_mm_iq2xxs_lut_init(base, &L);
+ 
+-    mmctx->vtcm_src0_stride = src0_row_size_padded;
++    mmctx->vtcm_src0_stride = mmctx->src0_q8_0 ? hex_round_up((size_t) ne00 * 2, 128) : src0_row_size_padded;
+     mmctx->vtcm_act_stride  = act_row_size;
+     if (kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK || kparams->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW) {
+         mmctx->vtcm_act_raw_stride = htp_mm_act_raw_row_size(ne10, act_elem_size);
+     } else if (kparams->kernel_type == HTP_MM_KERNEL_HVX_F16_F16_VTCM ||
++               kparams->kernel_type == HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM ||
+                ((kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
+                  kparams->kernel_type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM) &&
+                 act_elem_size == sizeof(__fp16))) {
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index b3c73420..74f60772 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -58,6 +58,7 @@ enum htp_mm_kernel_type {
+     HTP_MM_KERNEL_HVX_F16_F16_VTCM,
+     HTP_MM_KERNEL_HVX_F32_F32_VTCM,
+     HTP_MM_KERNEL_HVX_BF16_F32_VTCM,
++    HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM,  // untiled Q8_0 rows, dequantized in VTCM to F16 (F16 activations)
+ 
+     // HVX quantized paths
+     HTP_MM_KERNEL_HVX_QUANT_ROW,      // standard row-wise parallel quantization
+@@ -668,6 +669,10 @@ static inline void htp_mm_hvx_vtcm_layout_build(
+     bool is_matmul_id,
+     bool is_fused_nx
+ ) {
++    if (kernel_type == HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM) {
++        src0_row_size = (size_t) ne10 * 2;
++        kernel_type   = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
++    }
+     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
+     const size_t hvx_dst_stage_bytes = 32u * 128u; // 4KB per HVX for DMA output staging
+     size_t src0_sz    = 0;
+@@ -819,6 +824,10 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
+     struct htp_mm_hvx_vtcm_layout * L_out,
+     uint32_t * m_chunk_out
+ ) {
++    if (kernel_type == HTP_MM_KERNEL_HVX_Q8_0_F16_VTCM) {
++        src0_row_size = (size_t) ne10 * 2;
++        kernel_type   = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
++    }
+     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
+     struct htp_mm_hvx_vtcm_layout L;
+     htp_mm_hvx_vtcm_layout_build(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3aba5068..07257cff 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12149,6 +12149,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         return test_cases;
+     }
+     if (getenv("TBO_FN")) {  // Flash-Next (qwen4exp) dense matmul shapes
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 2, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 3, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 8, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 64, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 2, 256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 3, 256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 8, 256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 64, 256, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 2, 8192, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, 3, 8192, {1, 1}, {1, 1}));

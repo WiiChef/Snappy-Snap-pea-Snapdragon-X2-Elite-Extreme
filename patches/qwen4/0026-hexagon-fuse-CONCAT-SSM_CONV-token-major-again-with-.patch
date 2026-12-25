@@ -1,0 +1,46 @@
+From 7d479a207b08cddc5296b4ed854b3dd9b45efaa1 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 01:28:32 -0500
+Subject: [PATCH qwen4 26/38] hexagon: fuse CONCAT+SSM_CONV token-major again
+ with the merged qkv+gate matmul
+
+htp_unwrap_transpose_01 returned the root of the view chain. With the merged
+qkv_gate matmul the conv input is an 8192-wide column view of the 12288-wide
+qkvz output, so the token-major solver rejected the shape and every GDN layer
+ran CONCAT + CPY + channel-major SSM_CONV. Return the transposed tensor's
+src[0] instead.
+
+Qwen4-35B-A3B Q6_K, 4134-token prefill at ub 2048: SSM_CONV+CONCAT+CPY
+~490 -> 65 ms, 768 -> 836 tok/s. PPL (4 x 2048) unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-fusion.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 8547b2f9..6fb7c291 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -1011,8 +1011,11 @@ static bool htp_unwrap_transpose_01(const ggml_tensor * t, const ggml_tensor **
+     if (!t || !t->view_src || t->view_offs != 0) {
+         return false;
+     }
++    // the transposed tensor itself (src[0]), not the root of its view chain: with a merged qkv+gate
++    // matmul, src[0] is a column view of a wider tensor and its shape is what the conv reads
++    const ggml_tensor * src = t->src[0] ? t->src[0] : t->view_src;
+     if (t->op == GGML_OP_TRANSPOSE) {
+-        *out_src = t->view_src;
++        *out_src = src;
+         return true;
+     }
+     if (t->op == GGML_OP_PERMUTE) {
+@@ -1020,7 +1023,7 @@ static bool htp_unwrap_transpose_01(const ggml_tensor * t, const ggml_tensor **
+             ggml_get_op_params_i32(t, 1) == 0 &&
+             ggml_get_op_params_i32(t, 2) == 2 &&
+             ggml_get_op_params_i32(t, 3) == 3) {
+-            *out_src = t->view_src;
++            *out_src = src;
+             return true;
+         }
+     }

@@ -1,0 +1,37 @@
+From c0b5bd2d340b9a5acf5a8284536bedc80eee90ea Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:08:11 -0500
+Subject: [PATCH qwen4 28/38] hexagon: CPU split workers sleep 1 ms when idle >
+ 50 ms
+
+The workers' wait fell back to std::this_thread::yield(), which returns at once on an idle
+machine, so all 12 workers stayed at 100% CPU between requests (11 cores at idle). Sleep 1 ms
+per check after the 50 ms spin, as the leader already does. Idle: 11 cores -> 0; decode is
+unchanged (39.5-39.9 vs 40.1-40.5 tok/s), since tokens are ~25 ms apart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-cpu-moe.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+index eb920ed4..6554f5b5 100644
+--- a/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
++++ b/ggml/src/ggml-hexagon/htp-cpu-moe.cpp
+@@ -243,13 +243,14 @@ struct pool {
+     }
+ 
+     static void relax(int & spins) {
+-        // spin ~50 ms (one token is ~25 ms), then yield; never sleep (Windows sleeps are >= 1 ms)
++        // spin ~50 ms (one token is ~25 ms, so decode never gets here), then sleep 1 ms per check: a plain
++        // yield returns at once on an idle machine, which kept all workers at 100% CPU between requests
+         if (++spins < 5000000) {
+ #if defined(_M_ARM64) || defined(__aarch64__)
+             __yield();
+ #endif
+         } else {
+-            std::this_thread::yield();
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+             spins = 5000000;
+         }
+     }

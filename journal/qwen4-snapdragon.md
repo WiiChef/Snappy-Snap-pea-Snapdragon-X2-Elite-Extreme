@@ -723,3 +723,11 @@ title, memory) took that slot: the pings stopped, or the side request pushed the
 Not done: start-up cost of the ~280 small matmuls per step (~1.3 ms), merging tiny ops (~1.2 ms), 4 drafts (needs 5-row kernels,
 ~1%), drafting by copying earlier text (helps only when code is quoted at length), reading the next batch's per-layer embeddings from
 the SSD while the NPU computes (~5% of prompt time).
+
+**Short prompts** on this build, greedy, the two prompts of `mtp-bench.ps1`, two rounds: 57.8-60.2 tok/s on code and 55.2-57.8 on prose
+(256 tokens, thinking off), 52.4-54.9 and 43.9-46.2 with thinking `high` (512 tokens).
+
+**Patches.** `patches/qwen4` now holds the whole Qwen4 series: 38 patches on top of `patches/npu` 0001-0045. Together they give the
+source of this build, apart from one comment and two measuring scripts. This section's work is 0032-0038. Until today the repo only had the
+NPU + CPU split part of it, as `patches/npu` 0046-0057. Those build on Qwen4 patches that were missing, so `git am` on the whole
+folder stopped at 0050.

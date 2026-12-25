@@ -1,0 +1,76 @@
+From c93433451a8d05adb94e766196f4a1e31b741a0a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:20:38 -0500
+Subject: [PATCH qwen4 02/38] hexagon: keep float weights wider than 4096
+ untiled; log HVX matmul rejections
+
+Qwen4's hyper-connection projections (BF16, K = 8192) were tiled as F16, and the tiled HVX kernel stages a
+full-K strip per thread that does not fit VTCM, so all 80 per-token HC matmuls ran on the CPU with a weight
+copy each. Qwen4-35B-A3B Q4_K_M decode: 2.5 -> 29.1 tok/s. GGML_HEXAGON_VERBOSE=1 now logs each rejected exit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-kparams.cpp | 10 +++++-----
+ ggml/src/ggml-hexagon/htp-repack.h    |  4 +++-
+ 2 files changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 418fa67d..e40e8c24 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -912,7 +912,7 @@ static void htp_kparams_solve_hvx_mm(
+     struct htp_mm_kernel_params * kparams
+ ) {
+     if (opt_mm_select < 1) {
+-        kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
++        kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 0 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+         return;
+     }
+ 
+@@ -952,7 +952,7 @@ static void htp_kparams_solve_hvx_mm(
+                 }
+             }
+             if (L.total_bytes > vtcm_budget) {
+-                kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
++                kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 1 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+                 return;
+             }
+             kparams->n_prefetch     = best_n_prefetch;
+@@ -992,11 +992,11 @@ static void htp_kparams_solve_hvx_mm(
+                 }
+             }
+ 
+-            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
++            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 2 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+             return;
+         }
+     } else if (is_matmul_id) {
+-        kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
++        kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 3 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+         return;
+     } else if (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16) {
+         int32_t ktype = HTP_MM_KERNEL_HVX_F16_F16_VTCM;
+@@ -1024,7 +1024,7 @@ static void htp_kparams_solve_hvx_mm(
+         }
+     }
+ 
+-    kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
++    kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED; HEX_VERBOSE("ggml-hex: hvx_mm unsup exit 4 wtype %d tiled %d ne10 %d ne01 %d\n", wtype, (int) is_tiled, ne10, (int) src0->ne[1]);
+ }
+ 
+ static bool htp_kparams_solve_matmul_impl(
+diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
+index a2dc36df..164d8f3c 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -37,7 +37,9 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
+         return false;
+     }
+     if (!ggml_is_quantized(t->type)) {
+-        return t->ne[1] >= 32;  // small float weights (e.g. 4-row routers) use the untiled HVX path
++        // small float weights (e.g. 4-row routers) use the untiled HVX path; so do wide ones (Qwen4 hyper-connection
++        // projections, K = 8192): a tiled F16 strip spans all of K per HVX thread and does not fit VTCM
++        return t->ne[1] >= 32 && t->ne[0] <= 4096;
+     }
+     return true;
+ }

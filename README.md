@@ -13,9 +13,9 @@ speculative drafter.
 > elsewhere, gated MTP-3, **55.3 / 44.4 tok/s** (patch 0043), and to 262k context (patch 0044). See
 > [NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043).
 
-**Qwen4-35B-A3B:** ~44.6 tok/s on code and ~42.6 on prose at full Q6_K accuracy (MTP-1 with a 64k draft vocab),
-with the host CPU reading part of the weights alongside the NPU (patches 0046-0057; NPU alone ~40 / ~36). See
-[QWEN4.md](QWEN4.md#npu--cpu-split-patches-0046-0057).
+**Qwen4-35B-A3B:** ~58-60 tok/s on code and ~55-58 on prose at full Q6_K accuracy, on the NPU alone, with up to three MTP
+drafts per step. In agent chats with tools and thinking: ~50 tok/s at 3.5k tokens of context and ~48 at 29k. See
+[QWEN4.md](QWEN4.md).
 
 This repo is not llama.cpp. It holds the patches, scripts, measurements and the list of things that didn't help.
 
@@ -46,8 +46,10 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 
    ```powershell
    git clone https://github.com/ggml-org/llama.cpp; cd llama.cpp; git checkout 918fe468
-   git am path\to\this-repo\patches\npu\*.patch
+   git am (Get-Item path\to\this-repo\patches\npu\*.patch).FullName
    ```
+
+   For Qwen4, apply `patches\qwen4\*.patch` on top of these ([QWEN4.md](QWEN4.md#run-it)).
 
    Then build with [scripts/npu/build-npu-latest.cmd](scripts/npu/build-npu-latest.cmd). It needs Hexagon SDK 6.7
    and a self-signed test certificate to sign `libggml-htp.cat`; put your cert's SHA1 in the script.

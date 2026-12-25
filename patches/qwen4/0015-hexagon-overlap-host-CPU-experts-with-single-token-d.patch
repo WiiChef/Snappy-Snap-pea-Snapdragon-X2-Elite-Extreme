@@ -1,8 +1,8 @@
 From 1e95757d2b9c02b90f602430314ad9d1be918af6 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:50:54 -0500
-Subject: [PATCH 47/57] hexagon : overlap host CPU experts with single-token
- decode
+Subject: [PATCH qwen4 15/38] hexagon : overlap host CPU experts with
+ single-token decode
 
 Assisted-by: Codex
 
@@ -388,7 +388,7 @@ index 0ed4e1ed..2f384a51 100644
  struct htp_op_desc {
      uint32_t opcode;                    // GGML/HTP Op
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index eee81ab9..9935b924 100644
+index 677b6f24..5822956c 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -1,5 +1,6 @@
@@ -560,6 +560,3 @@ index 83c8c042..4336dc2a 100644
              }
          } else {
              const auto & file = files.at(weight->idx);
--- 
-2.55.0.windows.5
-

@@ -1,8 +1,8 @@
 From c035af4d62a1651d3cfe768a6f546cc916f59b92 Mon Sep 17 00:00:00 2001
 From: snap-pea <snap-pea@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 23:36:28 -0500
-Subject: [PATCH 56/57] hexagon: CPU splits take up to 3 activation rows (MTP-2
- verify)
+Subject: [PATCH qwen4 24/38] hexagon: CPU splits take up to 3 activation rows
+ (MTP-2 verify)
 
 MTP-2 with the splits 41.8/39.4, 41.7/39.4 vs MTP-1 with the splits 44.6/42.6, 44.6/42.4 and MTP-2 without them
 40.7/38.1 (code/prose): the second draft is accepted too rarely, MTP-1 stays the config.
@@ -50,7 +50,7 @@ index d939ceda..30b1727b 100644
      float output[HTP_CPU_MOE_MAX][HTP_CPU_MOE_HIDDEN];      // [token * k + j]: token-major CPU experts
      // dense row split (GGML_HEXAGON_CPU_DENSE): the CPU computes the last rows of a 1-row tiled Q6_K MUL_MAT
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index 4f4885b4..03da6be8 100644
+index e72739f7..baa88ff3 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -3119,7 +3119,7 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
@@ -62,6 +62,3 @@ index 4f4885b4..03da6be8 100644
                  cpu_rows >= src0_nrows || cpu_rows * act_nrows > HTP_CPU_MM_ROWS_MAX || act_bytes > HTP_CPU_MM_K_MAX * 4 ||
                  cpu_t->size < sizeof(struct htp_cpu_moe_mailbox) || htp_tensor_is_extended(cpu_t)) {
                  return HTP_STATUS_INVAL_PARAMS;
--- 
-2.55.0.windows.5
-
