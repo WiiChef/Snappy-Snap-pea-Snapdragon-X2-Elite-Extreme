@@ -805,3 +805,48 @@ and DFlash2 57%. MTP stays the default.
   `LLAMA_DFLASH_GATE=0.2` (stop when the drafts' joint probability falls below that, patch 0052) and `LLAMA_MTP_DRAFT_VOCAB`.
 
 Not tested: [incoai's drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), the same one trained further on long contexts.
+
+## 2026-12-25 — Fewer, bigger NPU steps: 51 -> 62 tok/s at 29k, same results bit for bit
+
+Draft verification runs 2 to 4 rows at a time. Reading the weights for 2 rows takes 24.5 ms at the ~150 GB/s the NPU can read; the whole pass
+took 36.9 ms. The rest went into the ~2000 ops of a pass, most of them small: each one costs a round trip of ~1 µs between the threads, sets up its own buffers and
+leaves the memory port idle until its first read arrives. Patches 0058-0069 take most of those gaps out, 718 ops are left. The merged ops give the same results as the separate ones.
+
+| Tool chats, default sampling, up to 3 drafts | before (0001-0057) | now (0001-0069) |
+|---|---:|---:|
+| 29k context, 8 texts | 51.0 | 62.5 |
+| 48k context | 47.2 | 57.9 |
+| 3.5k context, 8 texts | 50.2 | 62.8 |
+
+What gave how much, per verification of 2 / 4 rows:
+
+- *Merged ops.* One op does the work of a whole block, with the next weights always on their way: `HC_MIX` (6 ops of a hyper-connection block, 80 per
+  pass, 1.4 / 2.0 ms), `MOE_BLOCK` (a layer's experts and the shared one, 2.0 / 2.8 ms), `LA_BLOCK` (the 22 ops of a linear attention layer behind its
+  input projections, 1.4 ms).
+- *Less waiting for the host*, ~5% of a step: the NPU's data cache is no longer emptied around every batch, the first 128 ops of a graph go out while
+  the rest is still being queued, op descriptors are fetched four at a time, and small batches no longer wake eight CPU threads.
+- *Recurrent step*: small inputs of four heads read together, 0.4 / 0.7 ms.
+- *Fewer graph rebuilds*: 8% of the verifications built and planned their graph again as the context grew. With the cell count rounded up to 1024 none did.
+- *The drive falls asleep.* The n-gram table (20.8 GB) stays on the NVMe drive. After ~30 ms without work the next read takes ~1.7 ms, which hit every
+  step with new text and stayed hidden in benchmarks that repeat a text. A small read when drafting starts wakes it up; with
+  `LLAMA_PREFETCH_SYNC=all` new text now costs ~0.6 ms per step instead of 1.6.
+
+A pass of 2 / 3 / 4 rows takes 28.3 / 32.5 / 37.7 ms now, before 36.9 / 42.1 / 48.1. The same two prompts as in the table of 2026-12-24 at temperature 0: code 76-83 tok/s
+(64-67 before) and prose 66-69 (52-55) with thinking off, 61-67 (54-57) and 54-60 (47-50) with thinking `high`, over two servers. Prompts are read as fast as before.
+Correction: the note under that table says these are not the texts of `mtp-bench.ps1`. They are, only the server settings differ.
+
+Checks: 176 decode steps of 1 to 4 tokens with one, two and three chats give the same logits, bit for bit, as the build before. About 2000 results of single ops are identical too, and
+the benchmarks above write the same number of tokens and keep the same drafts. One setting does change the rounding: with context sizes rounded up to 1024 cells, chats below ~4k tokens (dense
+attention) differ from the old padding by a mean KLD of 0.011; runs of one build with other batch sizes differ by 0.015-0.018. The checks and the 3.5k row above used
+`LLAMA_KV_PAD_SMALL=256`, the old padding. The new one is ~2% faster on the same text.
+
+Lessons:
+
+- A merged op has to round like the separate ones, including which rows they take four at a time. `LA_BLOCK` passed its 25 tests and the first 41
+  steps in the real model, then differed: with 3 tokens the separate norm starts a new group of rows at every token, and one row at a time rounds
+  differently from four at a time about once in 30 random inputs. 1500 random cases found it in two minutes; one case per shape never did.
+- Check in the real model that a merge happens at all. The graph has empty copies there that count as readers, and the op list showed the separate ops.
+- Reading the weights of big ops ahead of time (while small ops run) gave nothing: the small ops slowed down by as much as the big ones gained.
+- Reads whose addresses in memory and VTCM differ by 128 modulo 256 are slower and hold each other up: move the buffer by 128 bytes.
+
+Part of the list of merges came from a review by GPT-6.3 (Astra), which read the profile and the kernels.

@@ -1,0 +1,43 @@
+From 8cc73ae0001ebe4db1ef34bb29091cff7b90748e Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:53:31 -0500
+Subject: [PATCH 60/69] hexagon : fetch op descriptors a few ops ahead
+
+A full batch of descriptors takes half of the L2 cache and pushes out the code and the queues. Fetch the next four instead of all.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/main.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index df5d1576..7100029f 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1428,8 +1428,10 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ 
+     prep_tensors(ctx, bufs, tens, n_tens);
+ 
+-    // op descriptors are read cold one by one in the op loop: pull them into L2 in the background
+-    hex_l2fetch_block(ops, o_size);
++    // Op descriptors are read cold, one by one, in the op loop. Keep the next few on their way into L2: a full batch of them
++    // takes half of it and pushes out the code and the queues.
++    const uint32_t n_ahead = 4;
++    hex_l2fetch_block(ops, hex_smin(n_ops, n_ahead) * sizeof(ops[0]));
+ 
+     struct htp_ops_context *octx = &ctx->octx;
+     htp_ops_context_reset(octx, ctx);
+@@ -1449,6 +1451,10 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ 
+         profile_start(ctx->profiler, &prof);
+ 
++        if (i + n_ahead < n_ops) {
++            hex_l2fetch_block(&ops[i + n_ahead], sizeof(ops[0]));
++        }
++
+         if (req->dbg_flags & 16) {
+             memset(ctx->vtcm_base, (req->dbg_flags & 32) ? 0x7f : 0, ctx->vtcm_size);
+         }
+-- 
+2.55.0.windows.5
+

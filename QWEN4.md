@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on the Hexagon NPU
 
-**~58-60 tok/s on code and ~55-58 on prose at full Q6_K accuracy, on the NPU alone** (short prompts, greedy). In agent
-chats with tools, thinking and normal sampling: **~50 tok/s at 3.5k tokens of context, ~48 at 29k**. The model's own MTP
+**76-83 tok/s on code and 66-69 on prose at full Q6_K accuracy, on the NPU alone** (short prompts, greedy). In agent
+chats with tools, thinking and normal sampling: **~63 tok/s at 3.5k tokens of context, 56-62 at 29k**. The model's own MTP
 head drafts up to three tokens per step and the full model checks them.
 
 Model: [WarCollarIndustries/Qwen4-35B-A3B-Chiseled-GGUF](https://huggingface.co/WarCollarIndustries/Qwen4-35B-A3B-Chiseled-GGUF)
@@ -15,11 +15,14 @@ with the repo's `mtp` sidecar requantized to Q4_0. Full notes: [journal/qwen4-sn
 Agent chats: tools, thinking, the model's default sampling (temp 1.0, top_k 20, top_p 0.95, min_p 0.05), 128k context, the same
 model file on both builds, one round per cell:
 
-| Context | Before: 1 greedy draft | **Now: up to 3 sampled drafts** |
-|---|---|---|
-| 3.5k | 37.3 tok/s | **50.5 tok/s** |
-| 29k | 33.4 | **47.9** |
-| 48k | 28.2 | **~45** (51.5 measured, on text that was easy to draft) |
+| Context | 1 greedy draft | Up to 3 sampled drafts | **Now: + merged NPU ops (patches 0058-0069)** |
+|---|---|---|---|
+| 3.5k | 37.3 tok/s | 50.8 tok/s | **60.9 tok/s** |
+| 29k | 33.4 | 45.8 | **56.0** |
+| 48k | 28.2 | 47.2 | **57.9** |
+
+The last two columns wrote the same text. Eight other texts: 50.2 -> 62.8 at 3.5k, 51.0 -> 62.5 at 29k. The new 3.5k numbers were measured
+with `LLAMA_KV_PAD_SMALL=256`, because the new default (1024) rounds a little differently there and writes other text.
 
 A 29k-token prompt is read in ~39 s (46 s before).
 
@@ -32,21 +35,25 @@ Short prompts: greedy decode, 256 tokens, one code prompt and one prose prompt
 | 1 draft, full draft head | 37.7-38.1 | 34.2-34.4 |
 | 1 draft, 64k draft vocab | 38.3-39.5 | 34.9-36.3 |
 | Same + [NPU + CPU split](#npu--cpu-split-qwen4-patches-0014-0025) | 44.5-44.7 | 42.4-42.6 |
-| **Up to 3 drafts, NPU only (this config)** | **57.8-60.2** | **55.2-57.8** |
-| This config, thinking `high`, 512 tokens | 52.4-54.9 | 43.9-46.2 |
+| Up to 3 drafts, NPU only | 57.8-60.2 | 55.2-57.8 |
+| Same, on the 128k server below | 64.0-67.2 | 52.1-54.9 |
+| **128k server + patches 0058-0069 (this config)** | **75.7-83.2** | **65.6-68.6** |
+| Thinking `high`, 400 tokens, before -> with 0058-0069 | 54.0-56.7 -> 61.0-67.1 | 47.4-50.1 -> 54.4-60.0 |
 
-The last two rows are the current build with the Chiseled model, the others earlier builds with the OpenUncensored model.
+The last four rows are the Chiseled model, the others earlier builds with the OpenUncensored model. The last three were measured on the server of
+[Run it](#run-it) with a 128k context, the others with 8k. The prompts are the same.
 
 - **Output:** the full model checks every draft, so drafting doesn't change what it says beyond the rounding between
   batch sizes: 98.2% of 654 greedy choices were the same without drafts, the rest were near-ties. Sampled drafts go
   through rejection sampling, which keeps the model's own distribution.
 - **Accuracy:** mean KLD against exact math (same Q6_K weights, 32-bit activations) is **0.021 for replies and 0.035 for
   prompts**. llama.cpp's own CPU path scores 0.033. The KLD numbers further down are against that CPU path.
+  Measured before patches 0058-0069 and not repeated since: their kernels give the same results bit for bit.
 
 ## Run it
 
 1. Apply both patch folders to upstream llama.cpp 918fe468, in this order, and build it as in the
-   [README](README.md#run-it):
+   [README](README.md#run-it-qwen36):
 
    ```powershell
    git am (Get-Item path\to\this-repo\patches\npu\*.patch).FullName
@@ -58,7 +65,7 @@ The last two rows are the current build with the Chiseled model, the others earl
    ```powershell
    $env:LLAMA_MTP_DRAFT_VOCAB = "scripts\npu\qwen4-draft-vocab-64k.txt"
    $env:LLAMA_MTP_GATE = "0.4"
-   $env:LLAMA_PREFETCH_SYNC = "1"
+   $env:LLAMA_PREFETCH_SYNC = "all"
    llama-server -m Qwen4-35B-A3B-Chiseled-Q6_K.gguf -ngl 99 -t 1 -tb 8 -fa on -lm mmap --jinja `
      -c 131072 -b 4096 -ub 1024 -np 3 -kvu --no-cache-idle-slots --cache-ram 0 -ctxcp 16 `
      --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling probabilistic --spec-draft-p-min 0.0 `
@@ -70,7 +77,7 @@ The last two rows are the current build with the Chiseled model, the others earl
 | `--spec-draft-n-max 3`, `LLAMA_MTP_GATE=0.4` | Up to 3 drafts per step; the 2nd and 3rd only while the draft's own cumulative probability stays at or above 0.4. Before patches 0032-0037, 2-4 drafts were slower than 1 |
 | `--spec-draft-sampling probabilistic` | Samples the drafts like the model samples its tokens. Greedy drafts throw many good ones away at temp 1.0 |
 | `LLAMA_MTP_DRAFT_VOCAB` | The draft head scores only the 64k listed tokens (built by [draft-vocab.ps1](scripts/npu/draft-vocab.ps1)), +4-6%. A 32k list was as fast but lost prose acceptance |
-| `LLAMA_PREFETCH_SYNC=1` | Waits for the per-layer embedding rows of each prompt batch: new text reads at ~700-780 tok/s instead of 108-158 |
+| `LLAMA_PREFETCH_SYNC=all` | Waits for the per-layer embedding rows of each batch: new text reads at ~700-780 tok/s instead of 108-158, and replies lose ~0.6 ms per step to the drive instead of 1.6 (with patch 0067). `1` waits for prompt batches only |
 | no `--backend-sampling` | A token sampled on the NPU comes without the probabilities that rejection sampling needs: 40 instead of 48 tok/s |
 | `-ub 1024` | Smaller compute buffers than with 4096, for 128k context in 48 GB of RAM |
 | `-np 3 -kvu --no-cache-idle-slots` | Three slots sharing one context: the chat, a side request (title, memory) and the keepalive |
@@ -100,6 +107,9 @@ The last two rows are the current build with the Chiseled model, the others earl
 | 0039-0050, 0053-0055, 0057 | Fixes from newer upstream llama.cpp, by their authors: tool calls (an empty text value swallowed the next parameter), grammar, server, scheduler, DFlash2 input ([which and why](journal/qwen4-snapdragon.md)) |
 | 0051 | NPU: integers cast to F32 are no longer rounded to F16 (port of the open upstream PR 35591) |
 | 0052, 0056 | DFlash2 drafts: stop level `LLAMA_DFLASH_GATE`, sampled with the model's cuts, 64k-row head. 44 tok/s in tool chats against 51 with MTP, level on short code at temperature 0 |
+| 0058-0061 | Less waiting between host and NPU: data cache kept between batches, first ops sent early, decode threads for small batches (~5%) |
+| 0062-0065, 0068, 0069 | A hyper-connection block, a layer's experts and a linear attention layer each run as one op for up to 4 tokens, same results bit for bit |
+| 0066, 0067 | Fewer graph rebuilds (context sizes of small batches rounded up to 1024 cells, `LLAMA_KV_PAD_SMALL=256` for the old rounding); the drive is woken before rows of the per-layer table are read |
 
 *The sections from here on were measured on earlier builds with one greedy draft per step.*
 

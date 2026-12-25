@@ -1,0 +1,218 @@
+From b3dc89b0a7a7422866b890b6198ce713d2027f2c Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 05:48:30 -0500
+Subject: [PATCH 67/69] model : wake the drive before rows of an embedding
+ table are read
+
+A model with a memory-mapped n-gram table reads a few rows of it per token. An NVMe drive that had nothing to do for ~30 ms takes ~1.7 ms for
+the next read, which every verification of a draft ran into. llama_model_wake_storage() starts one small read when the drafting begins, so that
+the drive is awake when the rows are needed. LLAMA_NO_DRIVE_WAKE=1 turns it off. Windows only for now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/speculative.cpp |   5 +-
+ include/llama.h        |   4 ++
+ src/llama-impl.cpp     |   4 +-
+ src/llama-mmap.cpp     | 102 +++++++++++++++++++++++++++++++++++++++++
+ src/llama-mmap.h       |   4 ++
+ src/llama-model.cpp    |   8 ++++
+ 6 files changed, 125 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 96699e2d..b293f07e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2459,7 +2459,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
+-            n_drafting++;
++            if (n_drafting++ == 0) {
++                // the target decodes again after the drafts: have the drive awake for the table rows it then looks up
++                llama_model_wake_storage(llama_get_model(params.ctx_tgt));
++            }
+             drafting[seq_id] = true;
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+             if (!params.probabilistic) {
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82..5d069f85 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -668,6 +668,10 @@ extern "C" {
+     // Returns the total number of parameters in the model
+     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+ 
++    // Hint that a decode follows in a few ms. A model with tables that are read from the file as needed (per-layer or n-gram
++    // embeddings) wakes the drive for it, others ignore the hint. Does not wait.
++    LLAMA_API void llama_model_wake_storage(const struct llama_model * model);
++
+     // Returns true if the model contains an encoder that requires llama_encode() call
+     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
+ 
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index eb36ee13..96498593 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -50,7 +50,9 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
+     }
+     // LLAMA_PREFETCH_SYNC=1 waits for the prefetch on prompt batches (>= 256 rows), where racing it leaves the lookup
+     // faulting rows in one at a time (new-text prompt reading 108-158 -> ~730 tok/s on qwen4, 2026-12-23); decode
+-    // batches stay async so the wait does not sit on every token. LLAMA_PREFETCH_SYNC=all waits on every batch.
++    // batches stay async so the wait does not sit on every token. LLAMA_PREFETCH_SYNC=all waits on every batch: with the
++    // drive awake (llama_model_wake_storage()) that is ~0.5 ms for new rows and nothing for rows in memory, and the reads
++    // are over before the NPU starts.
+     static const char * sync_env = getenv("LLAMA_PREFETCH_SYNC");
+     static const size_t sync_min = !sync_env ? SIZE_MAX : strcmp(sync_env, "all") == 0 ? 0 : 256;
+     if (n_rows >= sync_min) {
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 02e4ede7..20c39154 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -31,7 +31,13 @@
+     #endif
+     #include <malloc.h>
+     #include <windows.h>
++    #include <psapi.h>
+     #include <io.h>
++
++    #include <condition_variable>
++    #include <mutex>
++    #include <string>
++    #include <thread>
+ #endif
+ 
+ #if defined(__APPLE__)
+@@ -1136,3 +1142,99 @@ void llama_prefetch(llama_memory_ranges mr) {
+     GGML_UNUSED(mr);
+ #endif
+ }
++
++#if defined(_WIN32)
++struct llama_drive_waker {
++    std::mutex              m;
++    std::condition_variable cv;
++    const void *            want = nullptr;
++
++    HANDLE   file     = INVALID_HANDLE_VALUE;
++    uint64_t n_blocks = 0;
++
++    static constexpr DWORD block_size = 4096;
++
++    void open_mapped(const void * addr) {
++        if (file != INVALID_HANDLE_VALUE) {
++            CloseHandle(file);
++        }
++        file     = INVALID_HANDLE_VALUE;
++        n_blocks = 0;
++
++        std::vector<wchar_t> name(32768);
++        const DWORD len = K32GetMappedFileNameW(GetCurrentProcess(), const_cast<void *>(addr), name.data(), (DWORD) name.size());
++        if (len == 0) {
++            return; // not a mapped file
++        }
++
++        // past the page cache, or a block that is in memory would leave the drive asleep
++        const std::wstring path = L"\\\\?\\GLOBALROOT" + std::wstring(name.data(), len);
++        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
++        LARGE_INTEGER size = {};
++        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size)) {
++            LLAMA_LOG_WARN("llama_wake_drive: cannot open the mapped file: %s\n", llama_format_win_err(GetLastError()).c_str());
++            return;
++        }
++        n_blocks = (uint64_t) size.QuadPart / block_size;
++    }
++
++    void run() {
++        alignas(block_size) static char buf[block_size];
++
++        const void * cur = nullptr;
++        uint64_t     pos = 0;
++        for (;;) {
++            const void * addr;
++            {
++                std::unique_lock<std::mutex> lk(m);
++                cv.wait(lk, [this] { return want != nullptr; });
++                addr = want;
++                want = nullptr;
++            }
++            if (addr != cur) {
++                cur = addr;
++                open_mapped(addr);
++            }
++            if (n_blocks == 0) {
++                continue;
++            }
++
++            pos = (pos + 104729) % n_blocks; // each time another place, the drive may keep the last ones in its own memory
++
++            OVERLAPPED at = {};
++            at.Offset     = (DWORD) (pos * block_size);
++            at.OffsetHigh = (DWORD) (pos * block_size >> 32);
++
++            DWORD got = 0;
++            if (!ReadFile(file, buf, block_size, &got, &at)) {
++                LLAMA_LOG_WARN("llama_wake_drive: read failed: %s\n", llama_format_win_err(GetLastError()).c_str());
++                n_blocks = 0;
++            }
++        }
++    }
++
++    void wake(const void * addr) {
++        static std::once_flag once;
++        std::call_once(once, [this] { std::thread([this] { run(); }).detach(); });
++        {
++            std::lock_guard<std::mutex> lk(m);
++            want = addr;
++        }
++        cv.notify_one();
++    }
++};
++#endif
++
++void llama_wake_drive(const void * addr) {
++#if defined(_WIN32)
++    static const bool off = getenv("LLAMA_NO_DRIVE_WAKE") != nullptr;
++    if (off || !addr) {
++        return;
++    }
++    static auto * waker = new llama_drive_waker(); // leaked on purpose: the detached thread outlives static destruction
++    waker->wake(addr);
++#else
++    GGML_UNUSED(addr);
++#endif
++}
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 39715bfc..6cbae7cc 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -88,3 +88,7 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
+ 
+ // Prefetch the host pages covering these memory ranges.
+ void llama_prefetch(llama_memory_ranges mr);
++
++// Wake the drive of the file that is mapped at addr, for reads that follow in a few ms: a drive that has been idle for some
++// 10 ms needs 1-2 ms for the next read. A worker thread reads one block from the drive itself, the caller does not wait.
++void llama_wake_drive(const void * addr);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index af8177f8..9fdace25 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4129,6 +4129,14 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
+     return it->second.c_str();
+ }
+ 
++void llama_model_wake_storage(const llama_model * model) {
++    for (const auto * tensor : model->can_prefetch) {
++        if (tensor->data && tensor->buffer && ggml_backend_buffer_is_host(tensor->buffer)) {
++            llama_wake_drive(tensor->data);
++        }
++    }
++}
++
+ uint64_t llama_model_n_params(const llama_model * model) {
+     return model->n_elements();
+ }
+-- 
+2.55.0.windows.5
+

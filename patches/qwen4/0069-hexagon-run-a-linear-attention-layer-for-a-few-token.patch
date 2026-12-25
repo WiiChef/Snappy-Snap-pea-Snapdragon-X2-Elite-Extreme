@@ -1,0 +1,1702 @@
+From 47b9d66529d3c8ab987ce3009e7ee11a088d0d5a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 05:48:35 -0500
+Subject: [PATCH 69/69] hexagon : run a linear attention layer for a few tokens
+ as one op
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+LA_BLOCK does the 22 ops of build_layer_attn_linear behind the input projections: history and convolution, the pending tokens that were
+accepted, norms, gates, delta net, output norm and gate, for 2 to 4 tokens of one sequence that can be rolled back. All inputs are read at
+the start and nothing goes through memory in between. Fusion flag 1 << 25. µs per layer for 2/3/4 tokens: 83.1/110.7/122.6 -> 37.2/62.9/72.0.
+
+The results are the same bit for bit. That includes the rows of q and k that RMS_NORM takes one by one instead of four at a time: the two ways
+round differently now and then.
+
+An op descriptor can now have 16 inputs and 8 outputs, and says how many it uses. Ops that take in others of their kind keep the old limits.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp        |   2 +
+ ggml/src/ggml-hexagon/htp-fusion.cpp          | 264 +++++++++++-
+ ggml/src/ggml-hexagon/htp-fusion.h            |   1 +
+ ggml/src/ggml-hexagon/htp-kparams.cpp         |   2 +-
+ ggml/src/ggml-hexagon/htp-opnode.cpp          |   6 +
+ ggml/src/ggml-hexagon/htp/CMakeLists.txt      |   1 +
+ .../src/ggml-hexagon/htp/gated-delta-net-kb.h |  49 +++
+ .../ggml-hexagon/htp/gated-delta-net-ops.c    | 116 ++---
+ ggml/src/ggml-hexagon/htp/htp-ops.h           |   9 +-
+ ggml/src/ggml-hexagon/htp/hvx-sigmoid.h       |   9 +
+ ggml/src/ggml-hexagon/htp/la-block-ops.c      | 403 ++++++++++++++++++
+ ggml/src/ggml-hexagon/htp/la-block-ops.h      | 121 ++++++
+ ggml/src/ggml-hexagon/htp/main.c              |  14 +-
+ ggml/src/ggml-hexagon/htp/matmul-ops.c        |  10 +-
+ ggml/src/ggml-hexagon/htp/unary-ops.c         |  21 +
+ ggml/src/ggml-hexagon/htp/unary-ops.h         |   8 +
+ tests/test-backend-ops.cpp                    | 217 ++++++++++
+ 17 files changed, 1183 insertions(+), 70 deletions(-)
+ create mode 100644 ggml/src/ggml-hexagon/htp/gated-delta-net-kb.h
+ create mode 100644 ggml/src/ggml-hexagon/htp/la-block-ops.c
+ create mode 100644 ggml/src/ggml-hexagon/htp/la-block-ops.h
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 9805bf29..75204b73 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -1669,11 +1669,13 @@ struct ggml_hexagon_opbatch {
+         o.opcode = node.opcode;
+ 
+         const auto & inputs = node.get_inputs();
++        o.n_src = (uint16_t) inputs.size();
+         for (unsigned int i = 0; i < HTP_OP_MAX_INPUTS; i++) {
+             o.src[i] = (i < inputs.size() && inputs[i]) ? add_tensor(inputs[i]) : 0xffff;
+         }
+ 
+         const auto & outputs = node.get_outputs();
++        o.n_dst = (uint16_t) outputs.size();
+         for (unsigned int i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
+             o.dst[i] = (i < outputs.size() && outputs[i]) ? add_tensor(outputs[i]) : 0xffff;
+         }
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index 83b176be..72075005 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -6,6 +6,7 @@
+ #include "htp/argsort-ops.h"
+ #include "htp/gated-delta-net-ops.h"
+ #include "htp/htp-tensor.h"
++#include "htp/la-block-ops.h"
+ #include "htp/moe-block-ops.h"
+ #include <algorithm>
+ #include <cstring>
+@@ -110,7 +111,7 @@ static bool fuse_allreduce_add(const ggml_hexagon_session * sess, htp_opnode & p
+     }
+     if (ggml_is_contiguous(ar_local) != ggml_is_contiguous(add_dst)) return false;
+ 
+-    const bool is_shard_ok = n_ranks <= HTP_OP_MAX_OUTPUTS && add_dst->data == ar_local->data;
++    const bool is_shard_ok = n_ranks <= HTP_OP_MAX_NX_OUTPUTS && add_dst->data == ar_local->data;
+ 
+     struct htp_allreduce_kernel_params kparams;
+     if (!htp_kparams_solve_allreduce(sess, add_dst, rank, n_ranks, true, is_row_bcast, is_shard_ok, &kparams)) {
+@@ -291,7 +292,7 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
+     if (prev.opcode != HTP_OP_MUL_MAT && prev.opcode != HTP_OP_MUL_MAT_NX) return false;
+ 
+     const uint32_t curr_n = (uint32_t) prev.outputs.size();
+-    if (curr_n >= HTP_OP_MAX_OUTPUTS || curr_n + 1 >= HTP_OP_MAX_INPUTS) return false;
++    if (curr_n >= HTP_OP_MAX_NX_OUTPUTS || curr_n + 1 >= HTP_OP_MAX_NX_INPUTS) return false;
+ 
+     const ggml_tensor * w0     = prev.inputs[0];
+     const ggml_tensor * x_orig = prev.node->src[1];
+@@ -439,7 +440,7 @@ static bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & p
+     if (prev.opcode != HTP_OP_MUL_MAT_ID && prev.opcode != HTP_OP_MUL_MAT_ID_NX) return false;
+ 
+     const uint32_t curr_n = (uint32_t) prev.outputs.size();
+-    if (curr_n >= HTP_OP_MAX_OUTPUTS || curr_n + 2 >= HTP_OP_MAX_INPUTS) return false;
++    if (curr_n >= HTP_OP_MAX_NX_OUTPUTS || curr_n + 2 >= HTP_OP_MAX_NX_INPUTS) return false;
+ 
+     const ggml_tensor * w0     = prev.inputs[0];
+     const ggml_tensor * x      = prev.inputs[curr_n];
+@@ -724,7 +725,7 @@ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev,
+     if (prev.opcode != cur.opcode) return false;
+ 
+     const uint32_t curr_n = (uint32_t) prev.inputs.size();
+-    if (curr_n < 2 || curr_n >= HTP_OP_MAX_INPUTS) return false;
++    if (curr_n < 2 || curr_n >= HTP_OP_MAX_NX_INPUTS) return false;
+ 
+     const auto * k0 = prev.kparams<htp_binary_kernel_params>();
+     const auto * k1 = cur.kparams<htp_binary_kernel_params>();
+@@ -2123,12 +2124,262 @@ static bool htp_match_moe_block(const struct ggml_hexagon_session * sess, const
+     return true;
+ }
+ 
++// Nodes without elements do nothing, but the counts of the graph have what they read. build_rs always adds a copy of the states of the other
++// sequences, most often of none
++struct htp_empty_reads {
++    std::unordered_map<const ggml_tensor *, int> reads;
++
++    explicit htp_empty_reads(const struct ggml_cgraph * graph) {
++        for (int i = 0; graph && i < graph->n_nodes; ++i) {
++            const ggml_tensor * t = graph->nodes[i];
++            for (int k = 0; ggml_is_empty(t) && k < GGML_MAX_SRC; ++k) {
++                if (t->src[k]) reads[t->src[k]]++;
++            }
++        }
++    }
++
++    int count(const ggml_tensor * t) const {
++        const auto it = reads.find(t);
++        return it == reads.end() ? 0 : it->second;
++    }
++};
++
++// The tensors that ends are computed from, back to those in begins, are read by nothing but each other and ends
++static bool htp_only_read_in_block(const struct ggml_cgraph * graph, const htp_empty_reads & empty, std::initializer_list<const ggml_tensor *> ends,
++                                   std::initializer_list<const ggml_tensor *> begins) {
++    htp_opvec<const ggml_tensor *, 64> block;
++    int                                reads[64] = {};
++    for (const ggml_tensor * t : ends) {
++        block.push_back(t);
++    }
++    for (size_t i = 0; i < block.size(); ++i) {
++        const int n_src = block[i]->op == GGML_OP_CPY ? 1 : GGML_MAX_SRC;  // the second one is the place to write to
++        for (int k = 0; k < n_src; ++k) {
++            const ggml_tensor * s = block[i]->src[k];
++            const auto is_begin = [&](const ggml_tensor * b) { return b == s || (s->view_src && b == s->view_src); };
++            if (!s || std::any_of(begins.begin(), begins.end(), is_begin)) {
++                continue;
++            }
++            const size_t j = (size_t) (std::find(block.begin(), block.end(), s) - block.begin());
++            if (j == block.size()) {
++                if (j == 64) return false;
++                block.push_back(s);
++            }
++            reads[j]++;
++        }
++    }
++    for (size_t i = 0; i < block.size(); ++i) {
++        const size_t pos = ggml_hash_find(&graph->visited_hash_set, block[i]);
++        if ((block[i]->flags & GGML_TENSOR_FLAG_OUTPUT) || pos == GGML_HASHSET_FULL || !ggml_bitset_get(graph->visited_hash_set.used, pos) ||
++            (i >= ends.size() && graph->use_counts[pos] != reads[i] + empty.count(block[i]))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// A linear attention layer behind its input projections (build_layer_attn_linear of qwen4exp with rs_replay) for a few tokens that can be
++// rolled back, 22 adjacent nodes. The second of them, the projections, stays and goes first.
++#define HTP_LA_BLOCK_NODES 22
++
++static bool htp_match_la_block(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, const htp_empty_reads & empty,
++                               const htp_opnode * n, htp_opnode & out) {
++    static const struct { htp_op_code op; size_t n_fused; } ops[HTP_LA_BLOCK_NODES] = {
++        { HTP_OP_GET_ROWS,        0 },  // the columns of the history in front of the new tokens
++        { HTP_OP_MUL_MAT_NX,      1 },  // q, k, v, z; beta, alpha
++        { HTP_OP_CONCAT,          0 },
++        { HTP_OP_SSM_CONV,        1 },  // + SILU
++        { HTP_OP_CPY,             0 },  // history
++        { HTP_OP_GET_ROWS,        0 }, { HTP_OP_GET_ROWS, 0 }, { HTP_OP_GET_ROWS, 0 },  // pending k, v, gates and betas
++        { HTP_OP_RMS_NORM,        1 }, { HTP_OP_RMS_NORM, 1 },                          // q, k, + SCALE
++        { HTP_OP_ADD,             0 }, { HTP_OP_UNARY_SOFTPLUS, 0 }, { HTP_OP_MUL, 0 }, { HTP_OP_UNARY_SIGMOID, 0 },
++        { HTP_OP_GATED_DELTA_NET, 1 },  // + CPY of the state
++        { HTP_OP_CPY,             0 }, { HTP_OP_CPY, 0 }, { HTP_OP_CPY, 0 }, { HTP_OP_CPY, 0 },
++        { HTP_OP_RMS_NORM_MUL,    1 }, { HTP_OP_UNARY_SIGMOID, 0 }, { HTP_OP_MUL, 0 },
++    };
++    for (int i = 0; i < HTP_LA_BLOCK_NODES; ++i) {
++        if (n[i].opcode != ops[i].op || n[i].fused.size() != ops[i].n_fused || !n[i].node) return false;
++    }
++
++    // the tensors of the graph, see htp_match_hc_mix
++    const ggml_tensor * win    = n[0].node;
++    const ggml_tensor * qkvz   = n[1].node;
++    const ggml_tensor * ba     = n[1].fused[0];
++    const ggml_tensor * cat    = n[2].node;
++    const ggml_tensor * conv   = n[3].node;
++    const ggml_tensor * qkv    = n[3].fused[0];
++    const ggml_tensor * hist   = n[4].node;
++    const ggml_tensor * pend_k = n[5].node;
++    const ggml_tensor * pend_v = n[6].node;
++    const ggml_tensor * pend_g = n[7].node;
++    const ggml_tensor * q_rms  = n[8].node;
++    const ggml_tensor * q      = n[8].fused[0];
++    const ggml_tensor * k_rms  = n[9].node;
++    const ggml_tensor * k      = n[9].fused[0];
++    const ggml_tensor * alpha  = n[10].node;
++    const ggml_tensor * soft   = n[11].node;
++    const ggml_tensor * gate   = n[12].node;
++    const ggml_tensor * beta   = n[13].node;
++    const ggml_tensor * gdn    = n[14].node;
++    const ggml_tensor * state  = n[14].fused[0];
++    const ggml_tensor * new_k  = n[15].node;
++    const ggml_tensor * new_v  = n[16].node;
++    const ggml_tensor * new_g  = n[17].node;
++    const ggml_tensor * new_b  = n[18].node;
++    const ggml_tensor * rms    = n[19].node;
++    const ggml_tensor * norm   = n[19].fused[0];
++    const ggml_tensor * z      = n[20].node;
++    const ggml_tensor * res    = n[21].node;
++    if (win->op != GGML_OP_GET_ROWS || qkvz->op != GGML_OP_MUL_MAT || ba->op != GGML_OP_MUL_MAT || conv->op != GGML_OP_SSM_CONV ||
++        conv->src[0]->op != GGML_OP_CONT || qkv->op != GGML_OP_UNARY || hist->op != GGML_OP_CPY || pend_k->op != GGML_OP_GET_ROWS ||
++        pend_v->op != GGML_OP_GET_ROWS || pend_g->op != GGML_OP_GET_ROWS || q->op != GGML_OP_SCALE || k->op != GGML_OP_SCALE ||
++        gdn->op != GGML_OP_GATED_DELTA_NET || state->op != GGML_OP_CPY || new_k->op != GGML_OP_CPY || new_v->op != GGML_OP_CPY ||
++        new_g->op != GGML_OP_CPY || new_b->op != GGML_OP_CPY || norm->op != GGML_OP_MUL || n[14].outputs.size() != 2 || !gdn->src[9]) {
++        return false;
++    }
++    const ggml_tensor * past   = win->src[0];
++    const ggml_tensor * cols   = win->src[1];
++    const ggml_tensor * turned = conv->src[0]->src[0];
++    const ggml_tensor * kernel = conv->src[1];
++    const ggml_tensor * dt     = alpha->src[1];
++    const ggml_tensor * a      = gate->src[1];
++    const ggml_tensor * row    = pend_k->src[1];
++    const ggml_tensor * n_rep  = gdn->src[9];
++    const ggml_tensor * gamma  = norm->src[0] == rms ? norm->src[1] : norm->src[0];
++
++    const int64_t n_tok  = qkvz->ne[1];
++    const int64_t n_pend = ggml_get_op_params_i32(gdn, 1);
++    const int64_t n_head = HTP_LA_BLOCK_HEAD;
++    const int64_t n_k    = HTP_LA_BLOCK_K_HEADS * n_head;  // q, k and the halves of v and z have as many channels
++    const int64_t n_hist = HTP_LA_BLOCK_CONV - 1;
++    if (n_tok < 2 || n_tok > HTP_LA_BLOCK_MAX_TOKENS || n_pend < n_tok || n_pend > HTP_LA_BLOCK_MAX_PEND ||
++        htp_session_n_hvx(sess) != HTP_LA_BLOCK_HVX) {
++        return false;
++    }
++
++    // t starts at value offs of the computed tensor of, with ne1 rows of ne0 values that lie stride1 values apart, ne2 times
++    const auto is_part = [](const ggml_tensor * t, const ggml_tensor * of, int64_t offs, int64_t ne0, int64_t ne1, int64_t stride1,
++                            int64_t ne2 = 1, int64_t stride2 = 0) {
++        const size_t size = ggml_type_size(of->type);
++        return t && (t == of || t->view_src == of) && t->type == of->type && t->view_offs == (size_t) offs * size && t->nb[0] == size &&
++               t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 && t->nb[1] == (size_t) stride1 * size &&
++               (ne2 == 1 || t->nb[2] == (size_t) stride2 * size);
++    };
++    // n values of f32 or i32 in a row, for all rows
++    const auto is_dense = [](const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t nrows) {
++        return t && t->type == type && htp_effective_type(t) == type && !ggml_hexagon_tensor_is_tiled(t) && t->ne[0] == ne0 &&
++               ggml_nrows(t) == nrows && ggml_is_contiguous(t);
++    };
++    // a row of the cache per cell
++    const auto is_cache = [](const ggml_tensor * t, int64_t ne0) {
++        return t->type == GGML_TYPE_F32 && htp_effective_type(t) == GGML_TYPE_F32 && t->ne[0] == ne0 && t->nb[0] == sizeof(float) &&
++               t->nb[1] >= (size_t) ne0 * sizeof(float) && ggml_is_matrix(t);
++    };
++    const int64_t n_v = 2 * n_k;
++    if (!is_part(qkvz, qkvz, 0, 6 * n_k, n_tok, 6 * n_k) || !is_part(ba, ba, 0, 2 * HTP_LA_BLOCK_V_HEADS, n_tok, 2 * HTP_LA_BLOCK_V_HEADS) ||
++        // history and convolution
++        !is_dense(past, GGML_TYPE_F32, 4 * n_k, past->ne[1]) || !is_dense(cols, GGML_TYPE_I32, n_hist, 1) ||
++        ggml_get_op_params_i32(cat, 0) != 1 || cat->src[0] != win || !is_part(cat->src[1], qkvz, 0, 4 * n_k, n_tok, 6 * n_k) ||
++        !is_dense(cat, GGML_TYPE_F32, 4 * n_k, n_hist + n_tok) || turned->view_src != cat || turned->view_offs != 0 ||
++        turned->nb[0] != cat->nb[1] || turned->nb[1] != cat->nb[0] || turned->ne[0] != n_hist + n_tok || turned->ne[1] != 4 * n_k ||
++        !is_dense(kernel, GGML_TYPE_F32, HTP_LA_BLOCK_CONV, 4 * n_k) || ggml_get_unary_op(qkv) != GGML_UNARY_OP_SILU || qkv->src[0] != conv ||
++        !is_part(qkv, qkv, 0, 4 * n_k, n_tok, 4 * n_k) || !is_part(hist->src[0], cat, 0, 4 * n_k, n_hist + n_tok, 4 * n_k) ||
++        !is_dense(hist, GGML_TYPE_F32, 4 * n_k, n_hist + n_tok) ||
++        // pending inputs
++        !is_cache(pend_k->src[0], n_k * n_pend) || !is_cache(pend_v->src[0], n_v * n_pend) ||
++        !is_cache(pend_g->src[0], 2 * HTP_LA_BLOCK_V_HEADS * n_pend) || !is_dense(row, GGML_TYPE_I32, 1, 1) ||
++        pend_v->src[1] != row || pend_g->src[1] != row ||
++        // norms, gates and betas
++        !is_part(q_rms->src[0], qkv, 0, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_tok, 4 * n_k) ||
++        !is_part(k_rms->src[0], qkv, n_k, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_tok, 4 * n_k) || q->src[0] != q_rms || k->src[0] != k_rms ||
++        n[8].params[0] != n[9].params[0] || n[8].params[1] != n[9].params[1] ||
++        !is_part(alpha->src[0], ba, HTP_LA_BLOCK_V_HEADS, HTP_LA_BLOCK_V_HEADS, n_tok, 2 * HTP_LA_BLOCK_V_HEADS) ||
++        !is_dense(dt, GGML_TYPE_F32, HTP_LA_BLOCK_V_HEADS, 1) || !is_dense(a, GGML_TYPE_F32, HTP_LA_BLOCK_V_HEADS, 1) ||
++        soft->src[0] != alpha || gate->src[0] != soft || !is_dense(gate, GGML_TYPE_F32, HTP_LA_BLOCK_V_HEADS, n_tok) ||
++        !is_part(beta->src[0], ba, 0, 1, HTP_LA_BLOCK_V_HEADS, 1, n_tok, 2 * HTP_LA_BLOCK_V_HEADS) ||
++        !is_dense(beta, GGML_TYPE_F32, 1, HTP_LA_BLOCK_V_HEADS * n_tok)) {
++        return false;
++    }
++    for (int i : { 11, 13, 20 }) {
++        if (n[i].kparams<htp_unary_kernel_params>()->has_scale_bias) return false;
++    }
++
++    const auto * gk = n[14].kparams<htp_gdn_kernel_params>();
++    if (gk->kernel_type != HTP_GDN_KERNEL_HVX_RECURRENT || gk->reserved0 || gk->kda || gk->n_seqs != 1 || gk->n_hvx != HTP_LA_BLOCK_HVX ||
++        gk->K != 1 || gk->S_v != n_head || gk->H != HTP_LA_BLOCK_V_HEADS || gk->n_tokens != n_tok || ggml_get_op_params_i32(gdn, 2) == 0 ||
++        !is_part(gdn->src[0], q, 0, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_tok, n_k) ||
++        !is_part(gdn->src[1], k, 0, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_tok, n_k) ||
++        !is_part(gdn->src[2], qkv, n_v, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_tok, 4 * n_k) ||
++        !is_part(gdn->src[3], gate, 0, 1, HTP_LA_BLOCK_V_HEADS, 1, n_tok, HTP_LA_BLOCK_V_HEADS) || gdn->src[4] != beta ||
++        !is_dense(gdn->src[5], GGML_TYPE_F32, n_head, n_head * HTP_LA_BLOCK_V_HEADS) ||
++        !is_part(gdn->src[6], pend_k, 0, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_pend, n_k) ||
++        !is_part(gdn->src[7], pend_v, 0, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_pend, n_v) ||
++        !is_part(gdn->src[8], pend_g, 0, 1, HTP_LA_BLOCK_V_HEADS, 1, 2 * n_pend, HTP_LA_BLOCK_V_HEADS) || !is_dense(n_rep, GGML_TYPE_I32, 1, 1) ||
++        !is_dense(n[14].outputs[1], GGML_TYPE_F32, n_head * n_head * HTP_LA_BLOCK_V_HEADS, 1) ||
++        // the new inputs that become pending ones
++        !is_part(new_k->src[0], k, 0, n_head, HTP_LA_BLOCK_K_HEADS, n_head, n_tok, n_k) ||
++        !is_part(new_v->src[0], qkv, n_v, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_tok, 4 * n_k) ||
++        !is_part(new_g->src[0], gate, 0, 1, HTP_LA_BLOCK_V_HEADS, 1, n_tok, HTP_LA_BLOCK_V_HEADS) ||
++        !is_part(new_b->src[0], beta, 0, 1, HTP_LA_BLOCK_V_HEADS, 1, n_tok, HTP_LA_BLOCK_V_HEADS) ||
++        !is_dense(new_k, GGML_TYPE_F32, n_head, HTP_LA_BLOCK_K_HEADS * n_tok) || !is_dense(new_v, GGML_TYPE_F32, n_head, HTP_LA_BLOCK_V_HEADS * n_tok) ||
++        !is_dense(new_g, GGML_TYPE_F32, 1, HTP_LA_BLOCK_V_HEADS * n_tok) || !is_dense(new_b, GGML_TYPE_F32, 1, HTP_LA_BLOCK_V_HEADS * n_tok) ||
++        // output
++        !is_part(rms->src[0], gdn, 0, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_tok, n_v) || (norm->src[0] != rms && norm->src[1] != rms) ||
++        !is_dense(gamma, GGML_TYPE_F32, n_head, 1) || !is_part(z->src[0], qkvz, 4 * n_k, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_tok, 6 * n_k) ||
++        res->src[0] != norm || res->src[1] != z || !is_part(res, res, 0, n_head, HTP_LA_BLOCK_V_HEADS, n_head, n_tok, n_v)) {
++        return false;
++    }
++
++    // the rounding of the separate ops
++    for (const ggml_tensor * t : { win, ba, cat, pend_k, pend_v, pend_g, alpha, soft, gate, beta }) {
++        if (htp_effective_type(t) != GGML_TYPE_F32) return false;
++    }
++    for (const ggml_tensor * t : { qkvz, qkv, q, k, gdn, norm, z, res }) {
++        if (htp_effective_type(t) != GGML_TYPE_F16) return false;
++    }
++
++    // Nothing else sees the results in between. The projections are written before the columns of the history are read
++    if (htp_tensors_overlap(qkvz, cols) || htp_tensors_overlap(ba, cols) || htp_tensors_overlap(qkvz, past) || htp_tensors_overlap(ba, past) ||
++        !htp_only_read_in_block(graph, empty, { res, hist, state, new_k, new_v, new_g, new_b },
++                                { qkvz, ba, past, cols, kernel, dt, a, pend_k->src[0], pend_v->src[0], pend_g->src[0], row, gdn->src[5], n_rep, gamma })) {
++        return false;
++    }
++
++    htp_la_block_kernel_params kp {};
++    kp.n_hvx     = HTP_LA_BLOCK_HVX;
++    kp.n_tokens  = (uint32_t) n_tok;
++    kp.n_pend    = (uint32_t) n_pend;
++    kp.gdn_scale = gk->scale;
++    memcpy(&kp.qk_eps,   &n[8].params[0],  sizeof(float));
++    memcpy(&kp.qk_scale, &n[8].params[1],  sizeof(float));
++    memcpy(&kp.eps,      &n[19].params[0], sizeof(float));
++    memcpy(&kp.scale,    &n[19].params[1], sizeof(float));
++    htp_la_block_layout L;
++    htp_la_block_layout_build(&L, &kp);
++    kp.vtcm_size = L.total;
++    if (L.total > htp_session_vtcm_size(sess)) {
++        return false;
++    }
++
++    out         = htp_opnode(HTP_OP_LA_BLOCK);
++    out.node    = cat;
++    out.fused   = { qkv, q, k, gate, beta, gdn, norm, z, res };
++    out.inputs  = { out.add_dummy(htp_tensor_lower_f16(qkvz)), ba, past, cols, kernel, dt, a,
++                    pend_k->src[0], pend_v->src[0], pend_g->src[0], row, gdn->src[5], n_rep, gamma };
++    out.outputs = { out.add_dummy(htp_tensor_lower_f16(res)), hist, n[14].outputs[1], new_k, new_v, new_g, new_b };
++    static_assert(HTP_LA_N_SRC <= HTP_OP_MAX_INPUTS && HTP_LA_N_DST <= HTP_OP_MAX_OUTPUTS, "LA_BLOCK tensors");
++    out.set_kparams(kp);
++    return true;
++}
++
+ void htp_fusion_optimize_lowered(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
+     const bool hc_mix    = htp_fusion_enabled(HTP_FUSE_HC_MIX);
+     const bool moe_block = htp_fusion_enabled(HTP_FUSE_MOE_BLOCK) && !htp_session_cpu_moe(sess);
+-    if ((!hc_mix && !moe_block) || htp_session_mdev_count(sess) > 1) {
++    const bool la_block  = htp_fusion_enabled(HTP_FUSE_LA_BLOCK);
++    if ((!hc_mix && !moe_block && !la_block) || htp_session_mdev_count(sess) > 1) {
+         return;
+     }
++    const htp_empty_reads empty(la_block ? graph : nullptr);
+     size_t n = 0;
+     for (size_t i = 0; i < nodes.size(); ++n) {
+         const size_t left = nodes.size() - i;
+@@ -2154,6 +2405,9 @@ void htp_fusion_optimize_lowered(const struct ggml_hexagon_session * sess, const
+                     nodes[n++] = std::move(nodes[k]);
+                 }
+             }
++        } else if (la_block && left >= HTP_LA_BLOCK_NODES && htp_match_la_block(sess, graph, empty, &nodes[i], block)) {
++            len = HTP_LA_BLOCK_NODES;
++            nodes[n++] = std::move(nodes[i + 1]);
+         }
+         if (len > 0) {
+             nodes[n] = std::move(block);
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index a143435d..d3923a65 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -28,6 +28,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_TOP_K_ROWS       = (1 << 22), // 4194304
+     HTP_FUSE_HC_MIX           = (1 << 23), // 8388608
+     HTP_FUSE_MOE_BLOCK        = (1 << 24), // 16777216
++    HTP_FUSE_LA_BLOCK         = (1 << 25), // 33554432
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 4c1b5eb6..bf763d87 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -1657,7 +1657,7 @@ static bool htp_kparams_solve_binary_nx(
+     struct htp_binary_kernel_params * kparams
+ ) {
+     const uint32_t n_srcs = (uint32_t) node.inputs.size();
+-    if (n_srcs <= 2 || n_srcs > HTP_OP_MAX_INPUTS || node.outputs.size() != 1) {
++    if (n_srcs <= 2 || n_srcs > HTP_OP_MAX_NX_INPUTS || node.outputs.size() != 1) {
+         return false;
+     }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index c433e69b..41ea8f49 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -11,6 +11,7 @@
+ #include "htp/gated-delta-net-ops.h"
+ #include "htp/get-rows-ops.h"
+ #include "htp/glu-ops.h"
++#include "htp/la-block-ops.h"
+ #include "htp/lightning-indexer-ops.h"
+ #include "htp/matmul-ops.h"
+ #include "htp/moe-block-ops.h"
+@@ -51,6 +52,7 @@ std::string htp_opnode::name() const {
+         case HTP_OP_MUL_MAT_ID_NX:  return "MUL_MAT_ID_NX";
+         case HTP_OP_HC_MIX:         return "HC_MIX";
+         case HTP_OP_MOE_BLOCK:      return "MOE_BLOCK";
++        case HTP_OP_LA_BLOCK:       return "LA_BLOCK";
+         case HTP_OP_ADD:
+         case HTP_OP_SUB:
+         case HTP_OP_MUL:
+@@ -242,6 +244,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
+         const auto * kparams = node.kparams<htp_moe_block_kernel_params>();
+         snprintf(str, max_size, "nhvx %u tok %u experts %u of %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens,
+                  (unsigned int) kparams->n_used, (unsigned int) kparams->n_expert, (unsigned int) kparams->vtcm_size);
++    } else if (node.opcode == HTP_OP_LA_BLOCK) {
++        const auto * kparams = node.kparams<htp_la_block_kernel_params>();
++        snprintf(str, max_size, "nhvx %u tok %u pend %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens,
++                 (unsigned int) kparams->n_pend, (unsigned int) kparams->vtcm_size);
+     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
+         const auto * kparams = node.kparams<htp_lid_kernel_params>();
+         snprintf(str, max_size, "%s nhvx %u tok %u bc %u vtcm %u",
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+index 3473abc4..a0f67f9f 100644
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -56,6 +56,7 @@ add_library(${HTP_LIB} SHARED
+     allreduce-ops.c
+     dsv4-hc-ops.c
+     moe-block-ops.c
++    la-block-ops.c
+     hvx-mm-kernels-q6k.c
+     lightning-indexer-ops.c
+ )
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-kb.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-kb.h
+new file mode 100644
+index 00000000..9a0d2278
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-kb.h
+@@ -0,0 +1,49 @@
++#ifndef HTP_GATED_DELTA_NET_KB_H
++#define HTP_GATED_DELTA_NET_KB_H
++
++#include <stdint.h>
++
++#include "hex-common.h"
++#include "hvx-base.h"
++
++// Delta net of one head with S_v = 128 for a few tokens whose state can be rolled back: R pending tokens are replayed and committed, T new
++// ones only read from the state. See gated_delta_net_f32_keep_blk_thread
++
++#define GDN_KB_ROWS  32  // rows of the state at a time
++#define GDN_KB_MAX_R 8
++#define GDN_KB_MAX_T 4
++
++// 128 f32 each. Meant for the stack: a pointer takes much longer to arrive from VTCM
++struct gdn_kb_rows {
++    const HVX_Vector * rk[GDN_KB_MAX_R];  // pending tokens: key, value
++    const HVX_Vector * rv[GDN_KB_MAX_R];
++    const HVX_Vector * k[GDN_KB_MAX_T];   // new tokens
++    const HVX_Vector * q[GDN_KB_MAX_T];
++    const HVX_Vector * v[GDN_KB_MAX_T];
++};
++
++struct gdn_kb_head {
++    HVX_Vector rg[GDN_KB_MAX_R], rb[GDN_KB_MAX_R], rgp[GDN_KB_MAX_R + 1];  // pending tokens: gate, beta, product of the first r gates
++    HVX_Vector g[GDN_KB_MAX_T], b[GDN_KB_MAX_T], gp[GDN_KB_MAX_T + 1];     // new tokens
++    HVX_Vector rkk[GDN_KB_MAX_R][GDN_KB_MAX_R];                            // products of the keys and queries, see gdn_kb_keys
++    HVX_Vector kk[GDN_KB_MAX_T][GDN_KB_MAX_T], kq[GDN_KB_MAX_T][GDN_KB_MAX_T];
++    HVX_Vector scale;
++    HVX_Vector out[GDN_KB_MAX_T][4];
++    HVX_Vector sum[MAX(GDN_KB_MAX_R, 2 * GDN_KB_MAX_T)];
++};
++
++HVX_Vector gdn_vec_exp_f32(HVX_Vector v);
++
++// n values of f32 -> f16, clamped to its range
++void gdn_store_vec_f16(void * dst, const HVX_Vector * src, uint32_t n);
++
++// Once per key head: h->rkk, h->kk and h->kq
++void gdn_kb_keys(struct gdn_kb_head * h, const struct gdn_kb_rows * p, uint32_t R, uint32_t T);
++
++// Once per head, with h->rg, h->rb, h->g and h->b set: h->rgp and h->gp
++void gdn_kb_gates(struct gdn_kb_head * h, uint32_t R, uint32_t T);
++
++// Rows [32 b, 32 b + 32) of the state s: the pending tokens, then lanes [32 b, 32 b + 32) of h->out for the new ones
++void gdn_kb_block(struct gdn_kb_head * h, const struct gdn_kb_rows * p, HVX_Vector * s, uint32_t b, uint32_t R, uint32_t T);
++
++#endif // HTP_GATED_DELTA_NET_KB_H
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 0d776c8a..c926abdf 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -18,6 +18,7 @@
+ #include "hmx-utils.h"
+ #include "hmx-fa-kernels.h"
+ #include "hmx-queue.h"
++#include "gated-delta-net-kb.h"
+ #include "gated-delta-net-ops.h"
+ 
+ struct htp_gdn_context;
+@@ -1045,7 +1046,7 @@ static __attribute__((noinline)) void gdn_load_vec_f32(HVX_Vector * restrict dst
+     }
+ }
+ 
+-static __attribute__((noinline)) void gdn_store_vec_f16(void * restrict dst, const HVX_Vector * restrict src, uint32_t n) {
++__attribute__((noinline)) void gdn_store_vec_f16(void * restrict dst, const HVX_Vector * restrict src, uint32_t n) {
+     __fp16 * restrict d16 = (__fp16 *) dst;
+     const HVX_Vector v_min = hvx_vec_splat_f32(-65504.0f);
+     const HVX_Vector v_max = hvx_vec_splat_f32(65504.0f);
+@@ -1077,7 +1078,7 @@ static __attribute__((noinline)) void gdn_store_vec_f32(void * restrict dst, con
+     }
+ }
+ 
+-static __attribute__((noinline)) HVX_Vector gdn_vec_exp_f32(HVX_Vector v) {
++__attribute__((noinline)) HVX_Vector gdn_vec_exp_f32(HVX_Vector v) {
+     return hvx_vec_exp_f32(v);
+ }
+ 
+@@ -2169,22 +2170,6 @@ static void gated_delta_net_f32_tg_blk_thread(const htp_thread_t * th, unsigned
+ //   G_t * row + sum_{i <= t} e_i * k_i     (G_t: product of the gates so far, e_i: one scalar per row and token)
+ // and every dot with it follows from the dots of the committed row and the k.k and k.q products. The replay works the same way, so the
+ // state is read once for the pending keys and once for its update and the new tokens' dots, 32 rows at a time as they arrive.
+-#define GDN_KB_ROWS  32
+-#define GDN_KB_MAX_R 4
+-#define GDN_KB_MAX_T 4
+-struct gdn_kb_head {
+-    const HVX_Vector * rk[GDN_KB_MAX_R];                                   // pending tokens: key, value,
+-    const HVX_Vector * rv[GDN_KB_MAX_R];
+-    HVX_Vector rg[GDN_KB_MAX_R], rb[GDN_KB_MAX_R], rgp[GDN_KB_MAX_R + 1];  // gate, beta, product of the first r gates
+-    HVX_Vector rkk[GDN_KB_MAX_R][GDN_KB_MAX_R];
+-    HVX_Vector k[GDN_KB_MAX_T][4], q[GDN_KB_MAX_T][4], v[GDN_KB_MAX_T][4]; // new tokens
+-    HVX_Vector g[GDN_KB_MAX_T], b[GDN_KB_MAX_T], gp[GDN_KB_MAX_T + 1];
+-    HVX_Vector kk[GDN_KB_MAX_T][GDN_KB_MAX_T], kq[GDN_KB_MAX_T][GDN_KB_MAX_T];
+-    HVX_Vector scale;
+-    HVX_Vector out[GDN_KB_MAX_T][4];
+-    HVX_Vector sum[MAX(GDN_KB_MAX_R, 2 * GDN_KB_MAX_T)];
+-};
+-
+ // a . b as 32 partial sums. qf32 values stay in registers: from v79 on they have bits there that a store or a permute drops, which
+ // turns values below the f32 range into garbage.
+ static inline __attribute__((always_inline)) HVX_Vector gdn_kb_dot(HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
+@@ -2256,15 +2241,42 @@ static __attribute__((noinline)) void gdn_kb_update2(HVX_Vector * restrict s, HV
+ #undef GDN_KB_ROW
+ }
+ 
+-// rows [32 b, 32 b + 32) of the state: R pending tokens, then T new ones
+-static __attribute__((noinline)) void gdn_kb_block(struct gdn_kb_head * restrict h, HVX_Vector * restrict s, uint32_t b, uint32_t R, uint32_t T) {
++void gdn_kb_keys(struct gdn_kb_head * restrict h, const struct gdn_kb_rows * restrict p, uint32_t R, uint32_t T) {
++    for (uint32_t r = 1; r < R; ++r) {
++        for (uint32_t i = 0; i < r; ++i) {
++            h->rkk[i][r] = gdn_kb_dot_splat(p->rk[i], p->rk[r]);
++        }
++    }
++    for (uint32_t t = 0; t < T; ++t) {
++        for (uint32_t i = 0; i < t; ++i) {
++            h->kk[i][t] = gdn_kb_dot_splat(p->k[i], p->k[t]);
++        }
++        for (uint32_t i = 0; i <= t; ++i) {
++            h->kq[i][t] = gdn_kb_dot_splat(p->k[i], p->q[t]);
++        }
++    }
++}
++
++void gdn_kb_gates(struct gdn_kb_head * restrict h, uint32_t R, uint32_t T) {
++    h->rgp[0] = hvx_vec_splat_f32(1.0f);
++    h->gp[0]  = h->rgp[0];
++    for (uint32_t r = 0; r < R; ++r) {
++        h->rgp[r + 1] = r > 0 ? hvx_vec_mul_f32_f32(h->rgp[r], h->rg[r]) : h->rg[r];
++    }
++    for (uint32_t t = 0; t < T; ++t) {
++        h->gp[t + 1] = t > 0 ? hvx_vec_mul_f32_f32(h->gp[t], h->g[t]) : h->g[t];
++    }
++}
++
++__attribute__((noinline)) void gdn_kb_block(struct gdn_kb_head * restrict h, const struct gdn_kb_rows * restrict p, HVX_Vector * restrict s,
++                                            uint32_t b, uint32_t R, uint32_t T) {
+     if (R > 0) {
+         HVX_Vector d[GDN_KB_MAX_R];
+         for (uint32_t r = 0; r + 2 <= R; r += 2) {
+-            gdn_kb_dots2(s, h->rk[r], h->rk[r + 1], h->sum + r);
++            gdn_kb_dots2(s, p->rk[r], p->rk[r + 1], h->sum + r);
+         }
+         if (R & 1) {
+-            gdn_kb_dots1(s, h->rk[R - 1], h->sum + R - 1);
++            gdn_kb_dots1(s, p->rk[R - 1], h->sum + R - 1);
+         }
+         for (uint32_t r = 0; r < R; ++r) {
+             HVX_Vector m = h->sum[r];
+@@ -2274,21 +2286,21 @@ static __attribute__((noinline)) void gdn_kb_block(struct gdn_kb_head * restrict
+                     m = hvx_vec_add_f32_f32(m, hvx_vec_mul_f32_f32(d[i], h->rkk[i][r]));
+                 }
+             }
+-            const HVX_Vector dn = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(h->rv[r][b], hvx_vec_mul_f32_f32(m, h->rg[r])), h->rb[r]);
++            const HVX_Vector dn = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(p->rv[r][b], hvx_vec_mul_f32_f32(m, h->rg[r])), h->rb[r]);
+             for (uint32_t i = 0; i < r; ++i) {
+                 d[i] = hvx_vec_mul_f32_f32(d[i], h->rg[r]);
+             }
+             d[r] = dn;
+         }
+         for (uint32_t r = 0; r + 2 <= R; r += 2) {
+-            gdn_kb_update2(s, h->rgp[r > 0 ? 0 : R], h->rk[r], d[r], h->rk[r + 1], d[r + 1]);
++            gdn_kb_update2(s, h->rgp[r > 0 ? 0 : R], p->rk[r], d[r], p->rk[r + 1], d[r + 1]);
+         }
+         if (R & 1) {
+-            gdn_kb_update1(s, R > 1 ? h->rgp[0] : h->rgp[1], h->rk[R - 1], d[R - 1]);
++            gdn_kb_update1(s, R > 1 ? h->rgp[0] : h->rgp[1], p->rk[R - 1], d[R - 1]);
+         }
+     }
+     for (uint32_t t = 0; t < T; ++t) {
+-        gdn_kb_dots2(s, h->k[t], h->q[t], h->sum + 2 * t);
++        gdn_kb_dots2(s, p->k[t], p->q[t], h->sum + 2 * t);
+     }
+     HVX_Vector e[GDN_KB_MAX_T];
+     for (uint32_t t = 0; t < T; ++t) {
+@@ -2299,7 +2311,7 @@ static __attribute__((noinline)) void gdn_kb_block(struct gdn_kb_head * restrict
+                 m = hvx_vec_add_f32_f32(m, hvx_vec_mul_f32_f32(e[i], h->kk[i][t]));
+             }
+         }
+-        const HVX_Vector en = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(h->v[t][b], hvx_vec_mul_f32_f32(m, h->g[t])), h->b[t]);
++        const HVX_Vector en = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(p->v[t][b], hvx_vec_mul_f32_f32(m, h->g[t])), h->b[t]);
+         for (uint32_t i = 0; i < t; ++i) {
+             e[i] = hvx_vec_mul_f32_f32(e[i], h->g[t]);
+         }
+@@ -2316,7 +2328,7 @@ static __attribute__((noinline)) void gdn_kb_block(struct gdn_kb_head * restrict
+ #define GDN_KB_GROUP 4
+ 
+ struct gdn_kb_layout {
+-    size_t off_head, off_q, off_k, off_v, off_rk, off_rv, off_scalars, off_out;
++    size_t off_head, off_new, off_q, off_k, off_v, off_rk, off_rv, off_scalars, off_out;
+     size_t total;
+ };
+ 
+@@ -2324,6 +2336,7 @@ static inline void gdn_kb_layout_build(struct gdn_kb_layout * L, uint32_t n_toke
+     const size_t row = GDN_KB_GROUP * 128 * sizeof(float);
+     size_t off = 2 * (128 * 128 * sizeof(float) + 128);  // two states, each with 128 bytes to align it like its source
+     VTCM_LAYOUT_ALLOC(off, off_head,    sizeof(struct gdn_kb_head));
++    VTCM_LAYOUT_ALLOC(off, off_new,     3 * n_tokens * 128 * sizeof(float));  // k, q and v of the new tokens in f32
+     VTCM_LAYOUT_ALLOC(off, off_q,       n_tokens * row + 128);
+     VTCM_LAYOUT_ALLOC(off, off_k,       n_tokens * row + 128);
+     VTCM_LAYOUT_ALLOC(off, off_v,       n_tokens * row + 128);
+@@ -2338,7 +2351,7 @@ static inline bool gdn_kb_fits(const struct htp_gdn_context * gctx, uint32_t max
+     const struct htp_gdn_kernel_params * kparams = gctx->kparams;
+     struct gdn_kb_layout L;
+     gdn_kb_layout_build(&L, kparams->n_tokens, max_replay);
+-    return gctx->keep && !kparams->kda && kparams->S_v == 128 && kparams->n_tokens <= GDN_KB_MAX_T && max_replay <= GDN_KB_MAX_R &&
++    return gctx->keep && !kparams->kda && kparams->S_v == 128 && kparams->n_tokens <= GDN_KB_MAX_T && max_replay <= 4 &&
+            gdn_tg_n_snapshots(kparams) == 0 && gctx->aux_plane == 0 && L.total <= gctx->layout.bytes_per_hvx;
+ }
+ 
+@@ -2404,9 +2417,15 @@ static void gated_delta_net_f32_keep_blk_thread(const htp_thread_t * th, unsigne
+     struct gdn_kb_head * h = (struct gdn_kb_head *) (vtcm + L.off_head);
+     float * gates = (float *) (vtcm + L.off_scalars);  // [T, group] of the new tokens, from 16 on those of the pending ones
+     float * betas = gates + 32;
+-    h->scale  = hvx_vec_splat_f32(kparams->scale);
+-    h->rgp[0] = hvx_vec_splat_f32(1.0f);
+-    h->gp[0]  = h->rgp[0];
++    h->scale = hvx_vec_splat_f32(kparams->scale);
++
++    struct gdn_kb_rows p;
++    HVX_Vector * rows = (HVX_Vector *) (vtcm + L.off_new);
++    for (uint32_t t = 0; t < T; ++t) {
++        p.k[t] = rows + 4 * (3 * t + 0);
++        p.q[t] = rows + 4 * (3 * t + 1);
++        p.v[t] = rows + 4 * (3 * t + 2);
++    }
+ 
+     // every thread takes heads next to each other, whose inputs can be read at once
+     const uint32_t ir_end = gctx->row_start + gctx->nrows * (ith + 1) / nth;
+@@ -2457,30 +2476,21 @@ static void gated_delta_net_f32_keep_blk_thread(const htp_thread_t * th, unsigne
+             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) (ir + j));
+             for (uint32_t r = 0; r < R; ++r) {
+                 const uint32_t lane = 16 + r * n + j;
+-                h->rk[r]      = (const HVX_Vector *) (vrk + (r * n + j) * row_b);
+-                h->rv[r]      = (const HVX_Vector *) (vrv + (r * n + j) * row_b);
+-                h->rg[r]      = hvx_vec_repl_f32(Q6_V_vror_VR(vgate, lane * sizeof(float)));
+-                h->rb[r]      = hvx_vec_repl_f32(Q6_V_vror_VR(vbeta, lane * sizeof(float)));
+-                h->rgp[r + 1] = r > 0 ? hvx_vec_mul_f32_f32(h->rgp[r], h->rg[r]) : h->rg[r];
+-                for (uint32_t i = 0; i < r; ++i) {
+-                    h->rkk[i][r] = gdn_kb_dot_splat(h->rk[i], h->rk[r]);
+-                }
++                p.rk[r]  = (const HVX_Vector *) (vrk + (r * n + j) * row_b);
++                p.rv[r]  = (const HVX_Vector *) (vrv + (r * n + j) * row_b);
++                h->rg[r] = hvx_vec_repl_f32(Q6_V_vror_VR(vgate, lane * sizeof(float)));
++                h->rb[r] = hvx_vec_repl_f32(Q6_V_vror_VR(vbeta, lane * sizeof(float)));
+             }
+             for (uint32_t t = 0; t < T; ++t) {
+                 const uint32_t lane = t * n + j;
+-                gctx->load_q(h->q[t], vq + lane * q_row, S_v);
+-                gctx->load_k(h->k[t], vk + lane * k_row, S_v);
+-                gctx->load_v(h->v[t], vv + lane * v_row, S_v);
+-                h->g[t]      = hvx_vec_repl_f32(Q6_V_vror_VR(vgate, lane * sizeof(float)));
+-                h->b[t]      = hvx_vec_repl_f32(Q6_V_vror_VR(vbeta, lane * sizeof(float)));
+-                h->gp[t + 1] = t > 0 ? hvx_vec_mul_f32_f32(h->gp[t], h->g[t]) : h->g[t];
+-                for (uint32_t i = 0; i < t; ++i) {
+-                    h->kk[i][t] = gdn_kb_dot_splat(h->k[i], h->k[t]);
+-                }
+-                for (uint32_t i = 0; i <= t; ++i) {
+-                    h->kq[i][t] = gdn_kb_dot_splat(h->k[i], h->q[t]);
+-                }
++                gctx->load_k(rows + 4 * (3 * t + 0), vk + lane * k_row, S_v);
++                gctx->load_q(rows + 4 * (3 * t + 1), vq + lane * q_row, S_v);
++                gctx->load_v(rows + 4 * (3 * t + 2), vv + lane * v_row, S_v);
++                h->g[t] = hvx_vec_repl_f32(Q6_V_vror_VR(vgate, lane * sizeof(float)));
++                h->b[t] = hvx_vec_repl_f32(Q6_V_vror_VR(vbeta, lane * sizeof(float)));
+             }
++            gdn_kb_keys(h, &p, R, T);
++            gdn_kb_gates(h, R, T);
+             for (uint32_t b = 0; b < nblk; ++b) {
+                 const uint32_t i = j * nblk + b;
+                 if (j > 0) {
+@@ -2488,7 +2498,7 @@ static void gated_delta_net_f32_keep_blk_thread(const htp_thread_t * th, unsigne
+                 }
+                 dma_queue_pop(dma_q);
+                 uint8_t * s_rows = s_work[j & 1] + b * blk_b;
+-                gdn_kb_block(h, (HVX_Vector *) s_rows, b, R, T);
++                gdn_kb_block(h, &p, (HVX_Vector *) s_rows, b, R, T);
+                 dma_queue_push(dma_q, dma_make_data(s_out + i * blk_b, s_rows), row_b, row_b, row_b, GDN_KB_ROWS);
+                 if (j + 1 < n) {
+                     dma_queue_push(dma_q, dma_make_data(s_work[(j + 1) & 1] + b * blk_b, s_in + (i + nblk) * blk_b), row_b, row_b, row_b, GDN_KB_ROWS);
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 0f9443f1..a85cfc00 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -136,12 +136,15 @@ enum htp_op_code {
+     HTP_OP_MUL_MAT_NX_GLU,
+     HTP_OP_HC_MIX,
+     HTP_OP_MOE_BLOCK,
++    HTP_OP_LA_BLOCK,
+     HTP_OP_INVALID
+ };
+ 
+ #define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
+-#define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS
+-#define HTP_OP_MAX_OUTPUTS     4
++#define HTP_OP_MAX_INPUTS      16    // at least GGML_MAX_SRC
++#define HTP_OP_MAX_OUTPUTS     8
++#define HTP_OP_MAX_NX_INPUTS   10    // for ops that take in others of their kind: MUL_MAT_NX, MUL_MAT_ID_NX, binary
++#define HTP_OP_MAX_NX_OUTPUTS  4
+ #define HTP_OP_MAX_PARAMS      16    // aka GGML_MAX_OP_PARAMS
+ #define HTP_OP_MAX_KERN_PARAMS 32
+ 
+@@ -237,6 +240,8 @@ struct htp_op_desc {
+     int32_t  kernel_params[HTP_OP_MAX_KERN_PARAMS]; // generic blob for host-precomputed parameters
+     uint16_t src[HTP_OP_MAX_INPUTS];    // Input tensors indices
+     uint16_t dst[HTP_OP_MAX_OUTPUTS];   // Output tensor indices
++    uint16_t n_src;                     // Used entries of src and dst, some of them can be 0xffff (none)
++    uint16_t n_dst;
+     uint16_t pad[2];                    // padding to align to 64 bits
+ };
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-sigmoid.h b/ggml/src/ggml-hexagon/htp/hvx-sigmoid.h
+index c34583d7..c9aded39 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-sigmoid.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-sigmoid.h
+@@ -522,4 +522,13 @@ static inline void hvx_tanh_f16_aa(uint8_t * restrict dst, const uint8_t * restr
+     hvx_tanh_f16_loop_body(HVX_Vector, HVX_Vector, hvx_vec_store_a);
+ }
+ 
++// silu of two vectors of f32, clamped to the range of f16 and rounded to it first
++static inline HVX_Vector hvx_vec_silu_f32_to_f16(HVX_Vector x0, HVX_Vector x1) {
++    const HVX_Vector v_max = hvx_vec_splat_f32(65504.0f);
++    const HVX_Vector v_min = hvx_vec_splat_f32(-65504.0f);
++    const HVX_Vector x = hvx_vec_f32_to_f16(Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x0, v_min), v_max),
++                                            Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x1, v_min), v_max));
++    return hvx_vec_mul_f16_f16(x, hvx_vec_fast_sigmoid_f16(x));
++}
++
+ #endif /* HVX_SIGMOID_H */
+diff --git a/ggml/src/ggml-hexagon/htp/la-block-ops.c b/ggml/src/ggml-hexagon/htp/la-block-ops.c
+new file mode 100644
+index 00000000..6f15fba4
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/la-block-ops.c
+@@ -0,0 +1,403 @@
++#include <HAP_farf.h>
++
++#include <stdatomic.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "dma-queue.h"
++#include "gated-delta-net-kb.h"
++#include "hex-common.h"
++#include "hex-utils.h"
++#include "htp-ctx.h"
++#include "htp-tensor.h"
++#include "htp-trace.h"
++#include "hvx-norm.h"
++#include "hvx-sigmoid.h"
++#include "hvx-utils.h"
++#include "la-block-ops.h"
++#include "unary-ops.h"
++
++// As separate ops this is about twenty steps for 2 to 4 tokens, and most of them only wait for memory: everything between them goes there and
++// back. Here every thread takes the channels of two key heads and of the four value heads that use them, from the projections to the output,
++// and nothing but the inputs, the output and the caches leaves VTCM. The states, by far the most data, are read while the thread is busy
++// with the convolution and the norms. The arithmetic, with its rounding, is that of the separate ops.
++//
++// q, k and each half of v and z are 2048 channels wide: sections of which a thread has 256, in the same place of each.
++
++#define LA_CHANNELS 256  // of a thread per section
++#define LA_HEADS    4    // value heads of a thread
++#define LA_ROW      (HTP_LA_BLOCK_HEAD * sizeof(float))
++#define LA_ROW_F16  (HTP_LA_BLOCK_HEAD * sizeof(__fp16))
++#define LA_SECTION  (HTP_LA_BLOCK_K_HEADS * LA_ROW)
++#define LA_STATE    (HTP_LA_BLOCK_HEAD * LA_ROW)
++
++// The compiler pipelines short loops with qf32 values in them wrong: it takes them for f32 where a round ends
++#define LA_NO_PIPELINE _Pragma("clang loop pipeline(disable)")
++
++_Static_assert(sizeof(struct gdn_kb_head) <= HTP_LA_BLOCK_KB_BYTES, "HTP_LA_BLOCK_KB_BYTES is too small");
++_Static_assert(HTP_LA_BLOCK_MAX_TOKENS <= GDN_KB_MAX_T && HTP_LA_BLOCK_MAX_PEND <= GDN_KB_MAX_R, "LA_BLOCK tokens");
++
++struct la_block_context {
++    struct htp_ops_context * octx;
++    const struct htp_la_block_kernel_params * kparams;
++    struct htp_la_block_layout L;
++    uint8_t *   vtcm;
++    int32_t     cols[HTP_LA_BLOCK_CONV - 1];  // columns of the history in front of the new tokens
++    uint32_t    row;                          // of the pending inputs
++    uint32_t    n_replay;                     // pending tokens that were accepted
++    atomic_uint gates_ready;
++    atomic_uint n_read;                       // threads that have read what may share its memory with the output
++};
++
++// Transfers whose addresses in memory and VTCM differ by 128 modulo 256 are slower and hold each other up
++static inline uint8_t * la_align(uint8_t * p, dma_addr_t addr) {
++    return p + (((uint32_t) (uintptr_t) p ^ (uint32_t) addr) & 128);
++}
++
++// n rows that are stride bytes apart in memory and next to each other in VTCM
++static inline void la_read(dma_queue * q, uint8_t * buf, dma_addr_t src, size_t row, size_t stride, uint32_t n) {
++    dma_queue_push(q, dma_make_data(buf, src), row, stride, row, n);
++}
++
++static inline void la_write(dma_queue * q, dma_addr_t dst, const uint8_t * buf, size_t row, size_t stride, uint32_t n) {
++    dma_queue_push(q, dma_make_data(dst, buf), stride, row, row, n);
++}
++
++#define LA_SHARED_READS 5
++
++static void la_read_shared(struct la_block_context * c, dma_queue * q) {
++    const struct htp_la_block_layout * L = &c->L;
++    const struct htp_tensor * const *  src = c->octx->src;
++    const size_t gates = HTP_LA_BLOCK_V_HEADS * sizeof(float);
++    const size_t ba    = c->kparams->n_tokens * 2 * gates;
++    const size_t pend  = 2 * c->kparams->n_pend * gates;
++    la_read(q, c->vtcm + L->off_ba,   src[HTP_LA_SRC_BETA_ALPHA]->data, ba, ba, 1);
++    la_read(q, c->vtcm + L->off_pend, src[HTP_LA_SRC_PEND_GB]->data + (size_t) c->row * src[HTP_LA_SRC_PEND_GB]->nb[1], pend, pend, 1);
++    la_read(q, c->vtcm + L->off_dt,   src[HTP_LA_SRC_DT]->data, gates, gates, 1);
++    la_read(q, c->vtcm + L->off_a,    src[HTP_LA_SRC_A]->data, gates, gates, 1);
++    la_read(q, c->vtcm + L->off_norm, src[HTP_LA_SRC_NORM]->data, LA_ROW, LA_ROW, 1);
++}
++
++// Gates and betas of all heads: a token has one vector of each
++static __attribute__((noinline)) void la_gates(struct la_block_context * c, dma_queue * q) {
++    const struct htp_la_block_layout * L = &c->L;
++    const uint32_t n_tok  = c->kparams->n_tokens;
++    const uint32_t n_pend = c->kparams->n_pend;
++    const HVX_Vector * ba    = (const HVX_Vector *) (c->vtcm + L->off_ba);
++    const HVX_Vector * pend  = (const HVX_Vector *) (c->vtcm + L->off_pend);
++    const HVX_Vector   dt    = *(const HVX_Vector *) (c->vtcm + L->off_dt);
++    const HVX_Vector   a     = *(const HVX_Vector *) (c->vtcm + L->off_a);
++    HVX_Vector *       tmp   = (HVX_Vector *) (c->vtcm + L->off_tmp);
++    HVX_Vector *       gate  = (HVX_Vector *) (c->vtcm + L->off_new);
++    HVX_Vector *       beta  = gate + n_tok;
++    HVX_Vector *       decay = (HVX_Vector *) (c->vtcm + L->off_decay);
++
++    LA_NO_PIPELINE
++    for (uint32_t t = 0; t < n_tok; t++) {
++        beta[t] = hvx_vec_sigmoid_f32(ba[2 * t]);
++        tmp[t]  = hvx_vec_add_f32_f32(ba[2 * t + 1], dt);
++    }
++    htp_softplus_row_f32((uint8_t *) gate, (const uint8_t *) tmp, n_tok * HTP_LA_BLOCK_V_HEADS);
++    LA_NO_PIPELINE
++    for (uint32_t t = 0; t < n_tok; t++) {
++        gate[t] = hvx_vec_mul_f32_f32(gate[t], a);
++        decay[n_pend + t] = gdn_vec_exp_f32(gate[t]);
++    }
++    for (uint32_t r = 0; r < c->n_replay; r++) {
++        decay[r] = gdn_vec_exp_f32(pend[r]);
++    }
++    atomic_store_explicit(&c->gates_ready, 1, memory_order_release);
++
++    const size_t bytes = n_tok * sizeof(HVX_Vector);
++    la_write(q, c->octx->dsts[HTP_LA_DST_PEND_G]->data, (const uint8_t *) gate, bytes, bytes, 1);
++    la_write(q, c->octx->dsts[HTP_LA_DST_PEND_B]->data, (const uint8_t *) beta, bytes, bytes, 1);
++}
++
++static inline HVX_Vector la_conv_dot(HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
++                                     HVX_Vector w0, HVX_Vector w1, HVX_Vector w2, HVX_Vector w3) {
++    const HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, w0), Q6_Vqf32_vmpy_VsfVsf(x1, w1));
++    const HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, w2), Q6_Vqf32_vmpy_VsfVsf(x3, w3));
++    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
++}
++
++// qkv = silu(conv1d) for all channels of the thread. The new columns go behind the three of the history
++static __attribute__((noinline)) void la_conv(const HVX_Vector * restrict w, HVX_Vector * restrict hist, const HVX_Vector * restrict x,
++                                              HVX_Vector * restrict qkv, uint32_t n_tok) {
++    const uint32_t n_col = 4 * LA_CHANNELS / 32;  // vectors per column
++    for (uint32_t s = 0; s < 4; s++) {
++        for (uint32_t b = 0; b < LA_CHANNELS / 64; b++, w += 8) {
++            // a channel after the other -> a tap after the other, for channels 0..31 and 32..63 of the block
++            const HVX_VectorPair p0 = Q6_W_vdeal_VVR(w[1], w[0], -4);
++            const HVX_VectorPair p1 = Q6_W_vdeal_VVR(w[3], w[2], -4);
++            const HVX_VectorPair p2 = Q6_W_vdeal_VVR(w[5], w[4], -4);
++            const HVX_VectorPair p3 = Q6_W_vdeal_VVR(w[7], w[6], -4);
++            const HVX_VectorPair a02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), -4);
++            const HVX_VectorPair a13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -4);
++            const HVX_VectorPair b02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p3), Q6_V_lo_W(p2), -4);
++            const HVX_VectorPair b13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p3), Q6_V_hi_W(p2), -4);
++
++            HVX_Vector * restrict col = hist + s * (LA_CHANNELS / 32) + 2 * b;
++            HVX_Vector x0 = col[0], x1 = col[n_col],     x2 = col[2 * n_col];
++            HVX_Vector y0 = col[1], y1 = col[n_col + 1], y2 = col[2 * n_col + 1];
++            LA_NO_PIPELINE
++            for (uint32_t t = 0; t < n_tok; t++) {
++                const HVX_VectorPair n  = hvx_vec_f16_to_f32(x[(6 * t + s) * (LA_CHANNELS / 64) + b]);
++                const HVX_Vector     x3 = Q6_V_lo_W(n);
++                const HVX_Vector     y3 = Q6_V_hi_W(n);
++                col[(3 + t) * n_col]     = x3;
++                col[(3 + t) * n_col + 1] = y3;
++                const HVX_Vector u0 = la_conv_dot(x0, x1, x2, x3, Q6_V_lo_W(a02), Q6_V_lo_W(a13), Q6_V_hi_W(a02), Q6_V_hi_W(a13));
++                const HVX_Vector u1 = la_conv_dot(y0, y1, y2, y3, Q6_V_lo_W(b02), Q6_V_lo_W(b13), Q6_V_hi_W(b02), Q6_V_hi_W(b13));
++                qkv[(4 * t + s) * (LA_CHANNELS / 64) + b] = hvx_vec_silu_f32_to_f16(u0, u1);
++                x0 = x1; x1 = x2; x2 = x3;
++                y0 = y1; y1 = y2; y2 = y3;
++            }
++        }
++    }
++}
++
++static __attribute__((noinline)) void la_widen(HVX_Vector * restrict dst, const HVX_Vector * restrict src, uint32_t n) {
++    LA_NO_PIPELINE
++    for (uint32_t i = 0; i < n; i++) {
++        const HVX_VectorPair p = hvx_vec_f16_to_f32(src[i]);
++        dst[2 * i]     = Q6_V_lo_W(p);
++        dst[2 * i + 1] = Q6_V_hi_W(p);
++    }
++}
++
++// The rows of a value head for all tokens: f32 -> f16, norm, weight, gate
++static __attribute__((noinline)) void la_output(const struct la_block_context * c, const struct gdn_kb_head * h, HVX_Vector * restrict gdn,
++                                                const uint8_t * z, uint8_t * out) {
++    const struct htp_la_block_kernel_params * kp = c->kparams;
++    const uint32_t n_tok = kp->n_tokens;
++    for (uint32_t t = 0; t < n_tok; t++) {
++        gdn_store_vec_f16(gdn + 2 * t, h->out[t], HTP_LA_BLOCK_HEAD);
++    }
++    hvx_rms_norm_mul_f16_w32_ne128_bcast_rows((const uint8_t *) gdn, c->vtcm + c->L.off_norm, out, n_tok, LA_ROW_F16, LA_HEADS * LA_ROW_F16,
++                                              kp->eps, kp->scale);
++    LA_NO_PIPELINE
++    for (uint32_t t = 0; t < n_tok; t++) {
++        const HVX_Vector * zv = (const HVX_Vector *) (z + t * 6 * LA_CHANNELS * sizeof(__fp16));
++        HVX_Vector *       ov = (HVX_Vector *) (out + t * LA_HEADS * LA_ROW_F16);
++        ov[0] = hvx_vec_mul_f16_f16(ov[0], hvx_vec_fast_sigmoid_f16(zv[0]));
++        ov[1] = hvx_vec_mul_f16_f16(ov[1], hvx_vec_fast_sigmoid_f16(zv[1]));
++    }
++}
++
++// RMS_NORM gives every thread 2 T of the 16 T rows of q (and of k) and takes those of the same token four at a time, what is left one by one.
++// The two ways round differently
++static inline bool la_norm_by_four(uint32_t row, uint32_t n_tok) {
++    const uint32_t n     = 2 * n_tok;
++    const uint32_t token = row - row % HTP_LA_BLOCK_K_HEADS;
++    const uint32_t first = MAX(row - row % n, token);
++    const uint32_t last  = MIN(row - row % n + n, token + HTP_LA_BLOCK_K_HEADS);
++    return row - first < ((last - first) & ~3u);
++}
++
++static inline HVX_Vector la_lane(HVX_Vector v, uint32_t i) {
++    return hvx_vec_repl_f32(Q6_V_vror_VR(v, i * sizeof(float)));
++}
++
++static void la_block_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    struct la_block_context *                 c  = (struct la_block_context *) data;
++    const struct htp_la_block_kernel_params * kp = c->kparams;
++    const struct htp_la_block_layout *        L  = &c->L;
++    const struct htp_tensor * const *         src  = c->octx->src;
++    const struct htp_tensor * const *         dsts = c->octx->dsts;
++    struct htp_thread_trace * tr = th->trace;
++    dma_queue * q = th->dma_q;
++
++    const uint32_t T = kp->n_tokens;
++    const uint32_t R = c->n_replay;
++    const size_t   part     = LA_CHANNELS * sizeof(float);   // of a section
++    const size_t   part_f16 = LA_CHANNELS * sizeof(__fp16);
++    const size_t   col      = ith * part;
++    const size_t   col_f16  = ith * part_f16;
++    const size_t   blk      = GDN_KB_ROWS * LA_ROW;
++
++    uint8_t * own = c->vtcm + L->off_thread + ith * L->thread_bytes;
++
++    const dma_addr_t x_src  = src[HTP_LA_SRC_QKVZ]->data + col_f16;
++    const dma_addr_t w_src  = src[HTP_LA_SRC_CONV]->data + col * HTP_LA_BLOCK_CONV;
++    const dma_addr_t h_src  = src[HTP_LA_SRC_HIST]->data + col;
++    const dma_addr_t rk_src = src[HTP_LA_SRC_PEND_K]->data + (size_t) c->row * src[HTP_LA_SRC_PEND_K]->nb[1] + col;
++    const dma_addr_t rv_src = src[HTP_LA_SRC_PEND_V]->data + (size_t) c->row * src[HTP_LA_SRC_PEND_V]->nb[1] + col;
++    const dma_addr_t s_src  = src[HTP_LA_SRC_STATE]->data;
++    const dma_addr_t s_dst  = dsts[HTP_LA_DST_STATE]->data;
++    const dma_addr_t h_dst  = dsts[HTP_LA_DST_HIST]->data + col;
++    const dma_addr_t k_dst  = dsts[HTP_LA_DST_PEND_K]->data + col;
++    const dma_addr_t v_dst  = dsts[HTP_LA_DST_PEND_V]->data + col;
++    const dma_addr_t o_dst  = dsts[HTP_LA_DST_OUT]->data + col_f16;
++
++    uint8_t * x    = la_align(own + L->t_x,      x_src);
++    uint8_t * w    = la_align(own + L->t_conv,   w_src);
++    uint8_t * hist = la_align(own + L->t_hist,   h_dst);
++    uint8_t * rk   = la_align(own + L->t_pend_k, rk_src);
++    uint8_t * rv   = la_align(own + L->t_pend_v, rv_src);
++    uint8_t * k    = la_align(own + L->t_k,      k_dst);
++    uint8_t * v    = la_align(own + L->t_v,      v_dst);
++    uint8_t * out  = la_align(own + L->t_out,    o_dst);
++    uint8_t * st   = la_align(own + L->t_state,  s_src);
++    uint8_t * qkv  = own + L->t_qkv;
++    uint8_t * qk   = own + L->t_qk;
++    uint8_t * qf   = own + L->t_q;
++
++    // all reads in the order of their use
++    if (ith == 0) {
++        la_read_shared(c, q);
++    }
++    la_read(q, x, x_src, part_f16, LA_SECTION / 2, 6 * T);
++    la_read(q, w, w_src, part * HTP_LA_BLOCK_CONV, LA_SECTION * HTP_LA_BLOCK_CONV, 4);
++    const bool     dense  = c->cols[1] == c->cols[0] + 1 && c->cols[2] == c->cols[0] + 2;
++    const uint32_t n_hist = dense ? 1 : HTP_LA_BLOCK_CONV - 1;
++    for (uint32_t i = 0; i < n_hist; i++) {
++        la_read(q, hist + i * 4 * part, h_src + (size_t) c->cols[i] * 4 * LA_SECTION, part, LA_SECTION, dense ? 4 * (HTP_LA_BLOCK_CONV - 1) : 4);
++    }
++    if (R > 0) {
++        la_read(q, rk, rk_src, part, LA_SECTION, R);
++        la_read(q, rv, rv_src, part, LA_SECTION, 2 * R);
++    }
++    uint32_t head[LA_HEADS];
++    for (uint32_t i = 0; i < LA_HEADS; i++) {
++        // the two value heads of a key head after each other
++        head[i] = 2 * ith + i / 2 + (i % 2) * HTP_LA_BLOCK_K_HEADS;
++        for (uint32_t b = 0; b < HTP_LA_BLOCK_HEAD / GDN_KB_ROWS; b++) {
++            la_read(q, st + i * LA_STATE + b * blk, s_src + head[i] * LA_STATE + b * blk, LA_ROW, LA_ROW, GDN_KB_ROWS);
++        }
++    }
++
++    if (ith == 0) {
++        for (uint32_t i = 0; i < LA_SHARED_READS; i++) {
++            dma_queue_pop(q);
++        }
++        la_gates(c, q);
++    }
++    for (uint32_t i = 0; i < 2 + n_hist; i++) {
++        dma_queue_pop(q);
++    }
++    atomic_fetch_add_explicit(&c->n_read, 1, memory_order_release);
++
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, 0);
++    la_conv((const HVX_Vector *) w, (HVX_Vector *) hist, (const HVX_Vector *) x, (HVX_Vector *) qkv, T);
++    la_write(q, h_dst, hist, part, LA_SECTION, 4 * (HTP_LA_BLOCK_CONV - 1 + T));
++
++    for (uint32_t t = 0; t < T; t++) {
++        const uint8_t * s = qkv + t * 4 * part_f16;
++        uint8_t *       d = qk + t * 2 * part_f16;
++        if (la_norm_by_four(HTP_LA_BLOCK_K_HEADS * t + 2 * ith, T)) {
++            htp_rms_norm_scale_4rows_f16(d, s, LA_ROW_F16, HTP_LA_BLOCK_HEAD, kp->qk_eps, kp->qk_scale);
++        } else {
++            for (uint32_t r = 0; r < 4; r++) {
++                htp_rms_norm_scale_row_f16(d + r * LA_ROW_F16, s + r * LA_ROW_F16, HTP_LA_BLOCK_HEAD, kp->qk_eps, kp->qk_scale);
++            }
++        }
++        la_widen((HVX_Vector *) (qf + t * part), (const HVX_Vector *) d, LA_CHANNELS / 64);
++        la_widen((HVX_Vector *) (k + t * part), (const HVX_Vector *) (d + part_f16), LA_CHANNELS / 64);
++        la_widen((HVX_Vector *) (v + t * 2 * part), (const HVX_Vector *) (s + 2 * part_f16), 2 * LA_CHANNELS / 64);
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, 0);
++
++    // the pending inputs are read before the new ones take their place
++    if (R > 0) {
++        dma_queue_pop(q);
++        dma_queue_pop(q);
++    }
++    la_write(q, k_dst, k, part, LA_SECTION, T);
++    la_write(q, v_dst, v, part, LA_SECTION, 2 * T);
++
++    while (!atomic_load_explicit(&c->gates_ready, memory_order_acquire)) {
++        hex_pause();
++    }
++    const HVX_Vector * decay = (const HVX_Vector *) (c->vtcm + L->off_decay);
++    const HVX_Vector * pbeta = (const HVX_Vector *) (c->vtcm + L->off_pend) + kp->n_pend;
++    const HVX_Vector * nbeta = (const HVX_Vector *) (c->vtcm + L->off_new) + T;
++
++    struct gdn_kb_rows   p;
++    struct gdn_kb_head * h = (struct gdn_kb_head *) (own + L->t_kb);
++    h->scale = hvx_vec_splat_f32(kp->gdn_scale);
++    for (uint32_t i = 0; i < LA_HEADS; i++) {
++        const uint32_t hk = i / 2;
++        const uint32_t hv = (i % 2) * 2 + hk;  // place in the rows of the thread
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) head[i]);
++        if (i % 2 == 0) {
++            for (uint32_t r = 0; r < R; r++) {
++                p.rk[r] = (const HVX_Vector *) (rk + r * part + hk * LA_ROW);
++            }
++            for (uint32_t t = 0; t < T; t++) {
++                p.k[t] = (const HVX_Vector *) (k + t * part + hk * LA_ROW);
++                p.q[t] = (const HVX_Vector *) (qf + t * part + hk * LA_ROW);
++            }
++            gdn_kb_keys(h, &p, R, T);
++        }
++        for (uint32_t r = 0; r < R; r++) {
++            p.rv[r]  = (const HVX_Vector *) (rv + r * 2 * part + hv * LA_ROW);
++            h->rg[r] = la_lane(decay[r], head[i]);
++            h->rb[r] = la_lane(pbeta[r], head[i]);
++        }
++        for (uint32_t t = 0; t < T; t++) {
++            p.v[t]  = (const HVX_Vector *) (v + t * 2 * part + hv * LA_ROW);
++            h->g[t] = la_lane(decay[kp->n_pend + t], head[i]);
++            h->b[t] = la_lane(nbeta[t], head[i]);
++        }
++        gdn_kb_gates(h, R, T);
++        for (uint32_t b = 0; b < HTP_LA_BLOCK_HEAD / GDN_KB_ROWS; b++) {
++            uint8_t * s = st + i * LA_STATE + b * blk;
++            dma_queue_pop(q);
++            gdn_kb_block(h, &p, (HVX_Vector *) s, b, R, T);
++            la_write(q, s_dst + head[i] * LA_STATE + b * blk, s, LA_ROW, LA_ROW, GDN_KB_ROWS);
++        }
++        la_output(c, h, (HVX_Vector *) (own + L->t_gdn), x + 4 * part_f16 + hv * LA_ROW_F16, out + hv * LA_ROW_F16);
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) head[i]);
++    }
++
++    while (atomic_load_explicit(&c->n_read, memory_order_acquire) < nth) {
++        hex_pause();
++    }
++    la_write(q, o_dst, out, part_f16, LA_SECTION / 2, 2 * T);
++    dma_queue_flush(q);
++}
++
++// Reads the small inputs that say what to replay. All of them are on their way before the first is used
++static void la_read_ids(struct la_block_context * c) {
++    const struct htp_tensor * const * src = c->octx->src;
++    const int32_t * cols   = (const int32_t *) (uintptr_t) src[HTP_LA_SRC_COLS]->data;
++    const int32_t * row    = (const int32_t *) (uintptr_t) src[HTP_LA_SRC_ROW]->data;
++    const int32_t * n_pend = (const int32_t *) (uintptr_t) src[HTP_LA_SRC_N_PEND]->data;
++    // the host or an earlier op may have written newer data than the cache has
++    Q6_dccleaninva_A((void *) cols);
++    Q6_dccleaninva_A((void *) (cols + HTP_LA_BLOCK_CONV - 2));
++    Q6_dccleaninva_A((void *) row);
++    hex_l2flush((void *) n_pend, sizeof(*n_pend));  // waits for all
++    Q6_dcfetch_A((void *) cols);
++    Q6_dcfetch_A((void *) row);
++    Q6_dcfetch_A((void *) n_pend);
++    memcpy(c->cols, cols, sizeof(c->cols));
++    c->row      = (uint32_t) *row;
++    c->n_replay = *n_pend > 0 ? MIN((uint32_t) *n_pend, c->kparams->n_pend) : 0;
++}
++
++int op_la_block(struct htp_ops_context * octx) {
++    const struct htp_la_block_kernel_params * kparams = (const struct htp_la_block_kernel_params *) octx->kernel_params;
++    struct htp_context * ctx = octx->ctx;
++
++    if (kparams->n_tokens < 2 || kparams->n_tokens > HTP_LA_BLOCK_MAX_TOKENS || kparams->n_pend > HTP_LA_BLOCK_MAX_PEND ||
++        kparams->n_hvx != HTP_LA_BLOCK_HVX || ctx->mdev.count > 1 || !htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->src[HTP_LA_SRC_QKVZ]->type != HTP_TYPE_F16 || octx->dsts[HTP_LA_DST_OUT]->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    struct la_block_context c = { .octx = octx, .kparams = kparams, .vtcm = (uint8_t *) ctx->vtcm_base };
++    htp_la_block_layout_build(&c.L, kparams);
++    if (c.L.total > ctx->vtcm_size) {
++        FARF(ERROR, "la-block: current VTCM reservation %zu is too small, needed %u\n", ctx->vtcm_size, (unsigned) c.L.total);
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++    la_read_ids(&c);
++
++    FARF(HIGH, "la-block: tokens %u replay %u of %u nhvx %u\n", kparams->n_tokens, c.n_replay, kparams->n_pend, octx->n_hvx);
++
++    work_queue_run(ctx->hvx_queue, la_block_thread, &c, octx->n_hvx);
++    return HTP_STATUS_OK;
++}
+diff --git a/ggml/src/ggml-hexagon/htp/la-block-ops.h b/ggml/src/ggml-hexagon/htp/la-block-ops.h
+new file mode 100644
+index 00000000..fe485e69
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/la-block-ops.h
+@@ -0,0 +1,121 @@
++#ifndef HTP_LA_BLOCK_OPS_H
++#define HTP_LA_BLOCK_OPS_H
++
++#include <stdint.h>
++
++// LA_BLOCK: a linear attention layer behind its input projections in one op, for a few tokens that can be rolled back
++// (GATED_DELTA_NET with keep):
++//
++//   q, k, v = silu(conv1d(qkv)), q, k = norm(q), norm(k)
++//   out     = weight norm(delta net(q, k, v, softplus(alpha + dt) a, sigmoid(beta))) sigmoid(z)
++//
++// src: qkvz, beta and alpha, history of qkv, its columns for conv1d, conv1d, dt, a, pending k, v and gates, their row, state,
++//      number of pending tokens, weight
++// dst: out, then the caches: history of qkv, state, pending k, v, gates and betas
++
++enum htp_la_block_src {
++    HTP_LA_SRC_QKVZ, HTP_LA_SRC_BETA_ALPHA, HTP_LA_SRC_HIST, HTP_LA_SRC_COLS, HTP_LA_SRC_CONV, HTP_LA_SRC_DT, HTP_LA_SRC_A,
++    HTP_LA_SRC_PEND_K, HTP_LA_SRC_PEND_V, HTP_LA_SRC_PEND_GB, HTP_LA_SRC_ROW, HTP_LA_SRC_STATE, HTP_LA_SRC_N_PEND, HTP_LA_SRC_NORM,
++    HTP_LA_N_SRC
++};
++
++enum htp_la_block_dst {
++    HTP_LA_DST_OUT, HTP_LA_DST_HIST, HTP_LA_DST_STATE, HTP_LA_DST_PEND_K, HTP_LA_DST_PEND_V, HTP_LA_DST_PEND_G, HTP_LA_DST_PEND_B,
++    HTP_LA_N_DST
++};
++
++#define HTP_LA_BLOCK_HVX        8     // threads: each has 2 key heads and their 4 value heads
++#define HTP_LA_BLOCK_HEAD       128   // values per head
++#define HTP_LA_BLOCK_K_HEADS    16
++#define HTP_LA_BLOCK_V_HEADS    32
++#define HTP_LA_BLOCK_CONV       4     // taps of conv1d
++#define HTP_LA_BLOCK_MAX_TOKENS 4
++#define HTP_LA_BLOCK_MAX_PEND   8
++#define HTP_LA_BLOCK_KB_BYTES   (160 * 128)  // struct gdn_kb_head
++
++struct htp_la_block_kernel_params {
++    uint32_t n_hvx;
++    uint32_t n_tokens;
++    uint32_t n_pend;      // rows for pending tokens in the caches
++    uint32_t vtcm_size;
++    float    qk_eps;      // norm of q and k
++    float    qk_scale;
++    float    gdn_scale;
++    float    eps;         // norm of the output
++    float    scale;
++};
++
++#if defined(__cplusplus)
++static_assert(sizeof(struct htp_la_block_kernel_params) <= 128, "htp_la_block_kernel_params is too large for kernel_params blob");
++#else
++_Static_assert(sizeof(struct htp_la_block_kernel_params) <= 128, "htp_la_block_kernel_params is too large for kernel_params blob");
++#endif
++
++struct htp_la_block_layout {
++    uint32_t off_ba;      // [n_tokens][64] f32: beta, alpha
++    uint32_t off_pend;    // [2][n_pend][32] f32: gates and betas of the pending tokens
++    uint32_t off_new;     // [2][n_tokens][32] f32: and of the new ones
++    uint32_t off_decay;   // [n_pend + n_tokens][32] f32: exp(gate) of the pending and of the new tokens
++    uint32_t off_tmp;     // [n_tokens][32] f32
++    uint32_t off_dt, off_a, off_norm;
++
++    // [n_hvx] parts with
++    uint32_t off_thread, thread_bytes;
++    uint32_t t_x;         // [n_tokens][6][256] f16: q, k, both halves of v and both halves of z
++    uint32_t t_conv;      // [4][256][4] f32
++    uint32_t t_hist;      // [3 + n_tokens][4][256] f32: columns of q, k and both halves of v
++    uint32_t t_pend_k;    // [n_pend][2][128] f32
++    uint32_t t_pend_v;    // [n_pend][4][128] f32
++    uint32_t t_qkv;       // [n_tokens][4][256] f16: result of conv1d
++    uint32_t t_qk;        // [n_tokens][2][256] f16: normalized
++    uint32_t t_q, t_k;    // [n_tokens][2][128] f32
++    uint32_t t_v;         // [n_tokens][4][128] f32
++    uint32_t t_kb;        // struct gdn_kb_head
++    uint32_t t_gdn;       // [n_tokens][128] f16: result of a head
++    uint32_t t_out;       // [n_tokens][4][128] f16
++    uint32_t t_state;     // [4][128][128] f32
++
++    uint32_t total;
++};
++
++static inline void htp_la_block_layout_build(struct htp_la_block_layout * L, const struct htp_la_block_kernel_params * k) {
++    const uint32_t n_tok = k->n_tokens;
++    const uint32_t row   = HTP_LA_BLOCK_HEAD * 4;     // f32
++    const uint32_t gates = HTP_LA_BLOCK_V_HEADS * 4;
++    const uint32_t pad   = 128;                       // to align a buffer like its memory, see gdn_kb_align
++
++    uint32_t off = 0;
++    L->t_x      = off; off += n_tok * 6 * row + pad;
++    L->t_conv   = off; off += 4 * 8 * row + pad;
++    L->t_hist   = off; off += (HTP_LA_BLOCK_CONV - 1 + n_tok) * 4 * 2 * row + pad;
++    L->t_pend_k = off; off += k->n_pend * 2 * row + pad;
++    L->t_pend_v = off; off += k->n_pend * 4 * row + pad;
++    L->t_qkv    = off; off += n_tok * 4 * row;
++    L->t_qk     = off; off += n_tok * 2 * row;
++    L->t_q      = off; off += n_tok * 2 * row;
++    L->t_k      = off; off += n_tok * 2 * row + pad;
++    L->t_v      = off; off += n_tok * 4 * row + pad;
++    L->t_kb     = off; off += HTP_LA_BLOCK_KB_BYTES;
++    L->t_gdn    = off; off += n_tok * row / 2;
++    L->t_out    = off; off += n_tok * 4 * row / 2 + pad;
++    L->t_state  = off; off += 4 * HTP_LA_BLOCK_HEAD * row + pad;
++    L->thread_bytes = (off + 255) & ~255u;
++
++    off = 0;
++    L->off_thread = off; off += k->n_hvx * L->thread_bytes;
++    L->off_ba     = off; off += n_tok * 2 * gates;
++    L->off_pend   = off; off += 2 * k->n_pend * gates;
++    L->off_new    = off; off += 2 * n_tok * gates;
++    L->off_decay  = off; off += (k->n_pend + n_tok) * gates;
++    L->off_tmp    = off; off += n_tok * gates;
++    L->off_dt     = off; off += gates;
++    L->off_a      = off; off += gates;
++    L->off_norm   = off; off += row;
++    L->total      = off;
++}
++
++struct htp_ops_context;
++
++int op_la_block(struct htp_ops_context * octx);
++
++#endif // HTP_LA_BLOCK_OPS_H
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 4a6e3e51..4f40388e 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -33,6 +33,7 @@
+ #include "allreduce-ops.h"
+ #include "dsv4-hc-ops.h"
+ #include "htp-fence.h"
++#include "la-block-ops.h"
+ #include "moe-block-ops.h"
+ 
+ #define DMA_PROXY_CAPACITY     64
+@@ -1136,6 +1137,9 @@ static int execute_op(struct htp_ops_context * octx) {
+         case HTP_OP_MOE_BLOCK:
+             return op_moe_block(octx);
+ 
++        case HTP_OP_LA_BLOCK:
++            return op_la_block(octx);
++
+         case HTP_OP_CONCAT:
+             return op_concat(octx);
+ 
+@@ -1326,10 +1330,11 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
+     FARF(HIGH, "proc-op #%u: opcode %u flags 0x%x", idx, octx->op, octx->flags);
+ 
+     // Prep input tensors
+-    for (uint32_t i=0; i<HTP_OP_MAX_INPUTS; i++) {
++    memset(octx->src, 0, sizeof(octx->src));
++    #pragma clang loop vectorize(disable) unroll(disable)
++    for (uint32_t i=0; i<op->n_src; i++) {
+         uint16_t src_idx = op->src[i];
+         if (src_idx == 0xffff) {
+-            octx->src[i]     = NULL;
+             continue;
+         }
+ 
+@@ -1341,10 +1346,11 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
+     }
+ 
+     // Prep output tensors
+-    for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
++    memset(octx->dsts, 0, sizeof(octx->dsts));
++    #pragma clang loop vectorize(disable) unroll(disable)
++    for (uint32_t i = 0; i < op->n_dst; i++) {
+         uint16_t dst_idx = op->dst[i];
+         if (dst_idx == 0xffff) {
+-            octx->dsts[i]    = NULL;
+             continue;
+         }
+         struct htp_tensor *dst = tens + dst_idx;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 1f2ecdf0..c56100ca 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -6459,7 +6459,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
+     htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
+ 
+     const uint32_t n_weights = kparams->n_weights;
+-    if (n_weights == 0 || n_weights > HTP_OP_MAX_OUTPUTS) {
++    if (n_weights == 0 || n_weights > HTP_OP_MAX_NX_OUTPUTS) {
+         return HTP_STATUS_INVAL_PARAMS;
+     }
+ 
+@@ -8217,8 +8217,8 @@ static int hmx_mm_op_matmul_id_nx(
+     if (!mdev_split && htp_mm_kernel_is_hmx_int(kparams->kernel_type)) {
+         const struct htp_tensor * restrict dst0 = octx->dsts[0];
+         bool same_shape = true;
+-        dma_addr_t dst_addrs[HTP_OP_MAX_OUTPUTS];
+-        dma_addr_t weight_addrs[HTP_OP_MAX_OUTPUTS];
++        dma_addr_t dst_addrs[HTP_OP_MAX_NX_OUTPUTS];
++        dma_addr_t weight_addrs[HTP_OP_MAX_NX_OUTPUTS];
+         for (uint32_t p = 0; p < n_weights && same_shape; ++p) {
+             const struct htp_tensor * restrict sw = octx->src[p];
+             const struct htp_tensor * restrict d  = octx->dsts[p];
+@@ -8268,8 +8268,8 @@ static int hmx_mm_op_matmul_id_nx(
+         if (htp_mm_kernel_is_hmx_int(kparams->kernel_type)) {
+             const struct htp_tensor * restrict dst0 = octx->dsts[0];
+             bool same_shape = true;
+-            dma_addr_t dst_addrs[HTP_OP_MAX_OUTPUTS];
+-            dma_addr_t weight_addrs[HTP_OP_MAX_OUTPUTS];
++            dma_addr_t dst_addrs[HTP_OP_MAX_NX_OUTPUTS];
++            dma_addr_t weight_addrs[HTP_OP_MAX_NX_OUTPUTS];
+             for (uint32_t p = 0; p < n_weights && same_shape; ++p) {
+                 const struct htp_tensor * restrict sw = octx->src[p];
+                 const struct htp_tensor * restrict d  = octx->dsts[p];
+diff --git a/ggml/src/ggml-hexagon/htp/unary-ops.c b/ggml/src/ggml-hexagon/htp/unary-ops.c
+index 74a44175..e2a4cca4 100644
+--- a/ggml/src/ggml-hexagon/htp/unary-ops.c
++++ b/ggml/src/ggml-hexagon/htp/unary-ops.c
+@@ -1491,6 +1491,23 @@ void htp_rms_norm_mul_row_f16(uint8_t * restrict dst, const uint8_t * restrict s
+     rms_norm_apply_row_inl_mul_f16_f32_f16(src, mul, NULL, dst, n, scale_v);
+ }
+ 
++void htp_rms_norm_scale_4rows_f16(uint8_t * restrict dst, const uint8_t * restrict src, size_t stride, uint32_t n, float eps, float scale) {
++    const HVX_Vector inv_n_v       = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (int32_t) n));
++    const HVX_Vector eps_v         = hvx_vec_splat_f32(eps);
++    const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
++    HVX_Vector s0, s1, s2, s3;
++    rms_norm_4rows_scale_precomp_f16(src, stride, n, inv_n_v, eps_v, scale_param_v, &s0, &s1, &s2, &s3);
++    rms_norm_apply_4rows_inl_f16_f16(src, stride, NULL, dst, stride, n, s0, s1, s2, s3);
++}
++
++void htp_rms_norm_scale_row_f16(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n, float eps, float scale) {
++    const HVX_Vector inv_n_v       = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (int32_t) n));
++    const HVX_Vector eps_v         = hvx_vec_splat_f32(eps);
++    const HVX_Vector scale_param_v = hvx_vec_splat_f32((scale != 0.0f) ? scale : 1.0f);
++    const HVX_Vector scale_v       = rms_norm_row_scale_precomp_f16(src, n, inv_n_v, eps_v, scale_param_v);
++    rms_norm_apply_row_inl_f16_f16(src, NULL, NULL, dst, n, scale_v);
++}
++
+ #undef DEFINE_RMS_NORM_MUL_BLOCK_FNS
+ #undef DEFINE_RMS_NORM_MUL_ADD_BLOCK_FNS
+ 
+@@ -2480,6 +2497,10 @@ static inline void hvx_softplus_f32_aa(uint8_t * restrict dst, const uint8_t * r
+     }
+ }
+ 
++void htp_softplus_row_f32(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
++    hvx_softplus_f32_aa(dst, src, n);
++}
++
+ static __attribute__((noinline)) HVX_Vector unary_vec_softplus_f16(HVX_Vector v) {
+     HVX_VectorPair f32p = hvx_vec_f16_to_f32(v);
+     HVX_Vector lo = hvx_vec_clamp_f16_f32(hvx_vec_softplus_f32_inline(Q6_V_lo_W(f32p)));
+diff --git a/ggml/src/ggml-hexagon/htp/unary-ops.h b/ggml/src/ggml-hexagon/htp/unary-ops.h
+index 840f989c..ecd66626 100644
+--- a/ggml/src/ggml-hexagon/htp/unary-ops.h
++++ b/ggml/src/ggml-hexagon/htp/unary-ops.h
+@@ -42,6 +42,14 @@ _Static_assert(sizeof(struct htp_unary_kernel_params) <= 128, "htp_unary_kernel_
+ // One row of RMS_NORM_MUL with f16 src and dst and an f32 multiplier (all of them aligned and in VTCM), for ops that include it
+ void htp_rms_norm_mul_row_f16(uint8_t * dst, const uint8_t * src, const uint8_t * mul, uint32_t n, float eps, float scale);
+ 
++// The same for rows of RMS_NORM with a scale, n a multiple of 64. The op takes four rows at a time and the last ones of a thread one by one,
++// with other rounding
++void htp_rms_norm_scale_4rows_f16(uint8_t * dst, const uint8_t * src, size_t stride, uint32_t n, float eps, float scale);
++void htp_rms_norm_scale_row_f16(uint8_t * dst, const uint8_t * src, uint32_t n, float eps, float scale);
++
++// One row of UNARY_SOFTPLUS
++void htp_softplus_row_f32(uint8_t * dst, const uint8_t * src, uint32_t n);
++
+ static inline bool htp_op_is_unary(uint32_t opcode) {
+     switch (opcode) {
+         case HTP_OP_CLAMP:
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index c52b2c19..8f9c5fe4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5791,6 +5791,212 @@ struct test_moe_block : public test_case {
+     }
+ };
+ 
++// Linear attention with a gated delta net as qwen4exp builds it for tokens that can be rolled back: the pending tokens that were accepted are
++// replayed into the state, the new ones only read it and become pending. Backends can fuse all of it behind the input projections.
++struct test_la_block : public test_case {
++    const ggml_type wtype;
++    const int64_t   n_embd;
++    const int64_t   n_tokens;
++    const int64_t   n_pend;
++    const int       n_rep;    // accepted ones of the pending tokens in front of the first step
++    const int       n_steps;  // each one accepts all tokens of the one before
++    const bool      dense;    // the columns of the history in front of the new tokens lie next to each other
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "LA_BLOCK";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR7(wtype, n_embd, n_tokens, n_pend, n_rep, n_steps, dense);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err(ggml_backend_t backend) override {
++        return is_htp_backend(backend) ? 5e-3 : 5e-4;
++    }
++
++    test_la_block(ggml_type wtype = GGML_TYPE_Q6_K, int64_t n_embd = 256, int64_t n_tokens = 2, int64_t n_pend = 5, int n_rep = 2,
++                  int n_steps = 1, bool dense = true)
++        : wtype(wtype), n_embd(n_embd), n_tokens(n_tokens), n_pend(n_pend), n_rep(n_rep), n_steps(n_steps), dense(dense) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t S = 128, H_k = 16, H_v = 32, n_conv = 4, n_cells = 3, cell = 1;
++        const int64_t n_qkv  = S * (2 * H_k + H_v);
++        const int64_t n_hist = n_conv - 1 + n_pend;
++        const int64_t T      = n_tokens;
++
++        const auto input = [&](const char * name, ggml_type type, int64_t ne0, int64_t ne1) {
++            ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
++            ggml_set_name(t, name);
++            return t;
++        };
++        ggml_tensor * w_qkvz = input("w_qkvz", wtype, n_embd, n_qkv + S * H_v);
++        ggml_tensor * w_ba   = input("w_ba",   wtype, n_embd, 2 * H_v);
++        ggml_tensor * conv1d = input("conv1d", GGML_TYPE_F32, n_conv, n_qkv);
++        ggml_tensor * dt     = input("dt",     GGML_TYPE_F32, H_v, 1);
++        ggml_tensor * a      = input("a",      GGML_TYPE_F32, H_v, 1);
++        ggml_tensor * gamma  = input("gamma",  GGML_TYPE_F32, S, 1);
++        ggml_tensor * c_r    = input("c_r",    GGML_TYPE_F32, n_qkv * n_hist, n_cells);
++        ggml_tensor * c_s    = input("c_s",    GGML_TYPE_F32, S * S * H_v, n_cells);
++        ggml_tensor * c_k    = input("c_k",    GGML_TYPE_F32, S * H_k * n_pend, n_cells);
++        ggml_tensor * c_v    = input("c_v",    GGML_TYPE_F32, S * H_v * n_pend, n_cells);
++        ggml_tensor * c_gb   = input("c_gb",   GGML_TYPE_F32, 2 * H_v * n_pend, n_cells);
++        ggml_tensor * row    = input("row",    GGML_TYPE_I32, 1, 1);
++
++        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
++            ggml_tensor * src = ggml_view_4d(ctx, x, x->ne[0], x->ne[1], T, 1, x->nb[1], x->nb[2], x->nb[3], 0);
++            ggml_tensor * dst = ggml_view_4d(ctx, c, x->ne[0], x->ne[1], T, 1, c->nb[1], c->nb[2], c->nb[3], cell * c->nb[3] + t0 * c->nb[2]);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx, src, dst));
++        };
++        const auto norm = [&](ggml_tensor * x) {
++            return ggml_scale(ctx, ggml_rms_norm(ctx, x, 1e-6f / (float) S), 1.0f / sqrtf((float) S));
++        };
++
++        ggml_tensor * out = nullptr;
++        for (int i = 0; i < n_steps; i++) {
++            ggml_tensor * rep  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++            ggml_tensor * cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_conv - 1);
++            ggml_tensor * inp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
++            ggml_format_name(rep,  "rep%d",  i);
++            ggml_format_name(cols, "cols%d", i);
++            ggml_format_name(inp,  "inp%d",  i);
++
++            // computed values on both sides of the block: a backend may keep them in f16
++            ggml_tensor * x     = ggml_rms_norm(ctx, inp, 1e-6f);
++            ggml_build_forward_expand(gf, x);
++
++            ggml_tensor * hist  = ggml_view_1d(ctx, c_r, c_r->ne[0], cell * c_r->nb[1]);
++            hist = ggml_reshape_3d(ctx, hist, n_qkv, n_hist, 1);
++            ggml_tensor * win   = ggml_get_rows(ctx, hist, cols);
++            ggml_build_forward_expand(gf, win);
++
++            ggml_tensor * qkvz  = ggml_mul_mat(ctx, w_qkvz, x);
++            ggml_tensor * ba    = ggml_mul_mat(ctx, w_ba, x);
++            ggml_build_forward_expand(gf, qkvz);
++            ggml_build_forward_expand(gf, ba);
++            ggml_tensor * z     = ggml_view_4d(ctx, qkvz, S, H_v, T, 1, S * sizeof(float), qkvz->nb[1], qkvz->nb[1] * T, n_qkv * sizeof(float));
++            ggml_tensor * beta  = ggml_view_4d(ctx, ba, 1, H_v, T, 1, sizeof(float), ba->nb[1], ba->nb[1] * T, 0);
++            ggml_tensor * alpha = ggml_view_3d(ctx, ba, H_v, T, 1, ba->nb[1], ba->nb[1] * T, H_v * sizeof(float));
++
++            ggml_tensor * all   = ggml_concat(ctx, win, ggml_view_3d(ctx, qkvz, n_qkv, T, 1, qkvz->nb[1], qkvz->nb[1] * T, 0), 1);
++            ggml_tensor * qkv   = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, all)), conv1d));
++            ggml_build_forward_expand(gf, qkv);
++            ggml_tensor * r_all = ggml_reshape_3d(ctx, c_r, n_qkv, n_hist, n_cells);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_3d(ctx, all, n_qkv, n_conv - 1 + T, 1, all->nb[1], all->nb[2], 0),
++                                                        ggml_view_3d(ctx, r_all, n_qkv, n_conv - 1 + T, 1, r_all->nb[1], r_all->nb[2], cell * r_all->nb[2])));
++
++            ggml_tensor * k_all  = ggml_reshape_4d(ctx, c_k,  S, H_k, n_pend,     n_cells);
++            ggml_tensor * v_all  = ggml_reshape_4d(ctx, c_v,  S, H_v, n_pend,     n_cells);
++            ggml_tensor * gb_all = ggml_reshape_4d(ctx, c_gb, 1, H_v, 2 * n_pend, n_cells);
++            // as build_rs: the rows of the ubatch, and a copy of those of the other cells, which are none
++            const auto gather = [&](ggml_tensor * c, int64_t ne0, int64_t ne1) {
++                ggml_tensor * rows = ggml_get_rows(ctx, c, row);
++                ggml_tensor * own  = ggml_view_2d(ctx, rows, c->ne[0], 1, rows->nb[1], 0);
++                ggml_build_forward_expand(gf, own);
++                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_2d(ctx, rows, c->ne[0], 0, rows->nb[1], rows->nb[1]),
++                                                            ggml_view_2d(ctx, c, c->ne[0], 0, c->nb[1], (cell + 1) * c->nb[1])));
++                return ggml_reshape_4d(ctx, own, ne0, ne1, c->ne[0] / (ne0 * ne1), 1);
++            };
++            ggml_tensor * pend_k  = gather(c_k,  S, H_k);
++            ggml_tensor * pend_v  = gather(c_v,  S, H_v);
++            ggml_tensor * pend_gb = gather(c_gb, 1, H_v);
++
++            ggml_tensor * q = norm(ggml_view_4d(ctx, qkv, S, H_k, T, 1, S * sizeof(float), qkv->nb[1], qkv->nb[1] * T, 0));
++            ggml_tensor * k = norm(ggml_view_4d(ctx, qkv, S, H_k, T, 1, S * sizeof(float), qkv->nb[1], qkv->nb[1] * T, S * H_k * sizeof(float)));
++            ggml_tensor * v = ggml_view_4d(ctx, qkv, S, H_v, T, 1, S * sizeof(float), qkv->nb[1], qkv->nb[1] * T, 2 * S * H_k * sizeof(float));
++            ggml_build_forward_expand(gf, q);
++            ggml_build_forward_expand(gf, k);
++
++            ggml_tensor * gate = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
++            gate = ggml_reshape_4d(ctx, gate, 1, H_v, T, 1);
++            ggml_build_forward_expand(gf, gate);
++            beta = ggml_sigmoid(ctx, beta);
++
++            ggml_tensor * state = ggml_reshape_4d(ctx, ggml_view_1d(ctx, c_s, c_s->ne[0], cell * c_s->nb[1]), S, S, H_v, 1);
++            ggml_tensor * gdn   = ggml_gated_delta_net_ext(ctx, q, k, v, gate, beta, state, pend_k, pend_v, pend_gb, rep, true);
++            ggml_tensor * res   = ggml_view_4d(ctx, gdn, S, H_v, T, 1, S * sizeof(float), S * H_v * sizeof(float), S * H_v * T * sizeof(float), 0);
++            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_2d(ctx, gdn, S * S * H_v, 1, S * S * H_v * sizeof(float), S * H_v * T * sizeof(float)),
++                                                        ggml_view_2d(ctx, c_s, S * S * H_v, 1, c_s->nb[1], cell * c_s->nb[1])));
++            store(k, k_all, 0);
++            store(v, v_all, 0);
++            store(gate, gb_all, 0);
++            store(beta, gb_all, n_pend);
++
++            res = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), gamma), ggml_sigmoid(ctx, z));
++            res = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, res, S * H_v, T), 1e-6f);
++            ggml_set_output(res);
++            ggml_build_forward_expand(gf, res);
++            res = ggml_reshape_2d(ctx, res, 64, ggml_nelements(res) / 64);
++            out = out ? ggml_concat(ctx, out, res, 1) : res;
++            ggml_set_output(out);
++        }
++        // the caches as well, with all their bits
++        for (ggml_tensor * c : { c_r, c_s, c_k, c_v, c_gb }) {
++            out = ggml_concat(ctx, out, ggml_view_2d(ctx, c, 64, c->ne[0] / 64, 64 * sizeof(float), cell * c->nb[1]), 1);
++            ggml_set_output(out);
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const char * seed = getenv("TBO_SEED");
++        std::default_random_engine rng(seed ? (uint32_t) atoi(seed) : std::random_device{}());
++        const auto set_uniform = [&](ggml_tensor * t, float lo, float hi) {
++            std::uniform_real_distribution<float> dist(lo, hi);
++            std::vector<float> v((size_t) ggml_nelements(t));
++            for (float & f : v) {
++                f = dist(rng);
++            }
++            if (ggml_is_quantized(t->type)) {
++                std::vector<uint8_t> q(ggml_nbytes(t));
++                ggml_quantize_chunk(t->type, v.data(), q.data(), 0, t->ne[1], t->ne[0], nullptr);
++                ggml_backend_tensor_set(t, q.data(), 0, q.size());
++            } else {
++                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
++            }
++        };
++        const auto set_ids = [&](ggml_tensor * t, std::vector<int32_t> ids) {
++            ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
++        };
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            const std::string name = t->name;
++            const int32_t     r    = name.back() == '0' ? n_rep : (int32_t) n_tokens;  // rep<i>, cols<i>
++            if (name == "row") {
++                set_ids(t, { 1 });
++            } else if (name.rfind("rep", 0) == 0) {
++                set_ids(t, { r });
++            } else if (name.rfind("cols", 0) == 0) {
++                set_ids(t, dense ? std::vector<int32_t>{ r, r + 1, r + 2 } : std::vector<int32_t>{ 4, 0, 3 });
++            } else if (name == "a") {
++                set_uniform(t, -1.0f, -0.01f);
++            } else if (name == "dt") {
++                set_uniform(t, -4.0f, 0.0f);
++            } else if (name == "c_gb") {
++                // the gates, then the betas
++                std::vector<float> v((size_t) ggml_nelements(t));
++                std::uniform_real_distribution<float> dist(0.0f, 1.0f);
++                for (size_t i = 0; i < v.size(); i++) {
++                    v[i] = i % (size_t) t->ne[0] < (size_t) t->ne[0] / 2 ? -dist(rng) : dist(rng);
++                }
++                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
++            } else if (name == "c_k") {
++                set_uniform(t, -0.15f, 0.15f);  // about unit rows
++            } else if (name.rfind("w_", 0) == 0) {
++                set_uniform(t, -0.1f, 0.1f);
++            } else {
++                set_uniform(t, -1.0f, 1.0f);
++            }
++        }
++    }
++};
++
+ // GGML_OP_SSM_CONV
+ struct test_ssm_conv : public test_case {
+     const ggml_type type;
+@@ -13197,6 +13403,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 1024, 32, 2, 4));
+     test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 512,  256,  32, 4, 2));
+     test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_0, 256,  256,  32, 4, 2));
++    for (int64_t n_tokens : {2, 3, 4}) {
++        for (int n_rep : {0, 1, 2, 3, 4}) {
++            test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, n_tokens, 5, n_rep));
++        }
++        test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, n_tokens, 5, 5));
++        test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, n_tokens, 5, 3, 1, false));
++    }
++    test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, 2, 5, 2, 2));
++    test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, 4, 4, 1, 2));
++    test_cases.emplace_back(new test_la_block(GGML_TYPE_Q6_K, 256, 3, 8, 2, 2));
++    test_cases.emplace_back(new test_la_block(GGML_TYPE_Q4_0, 256, 3, 3, 2));
+     if (getenv("TBO_MOE")) {  // the merged expert block with all 256 experts
+         for (int64_t n_tokens : {1, 2, 3, 4}) {
+             test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512, 256, 8, n_tokens));
+-- 
+2.55.0.windows.5
+

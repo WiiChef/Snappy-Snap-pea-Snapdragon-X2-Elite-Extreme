@@ -1,0 +1,238 @@
+From 4b41ddeb6db4177269de1f9dc3f8ea9cbec1213a Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 05:48:30 -0500
+Subject: [PATCH 66/69] context : rebuild the graphs of small batches less
+ often
+
+- Every kind of small ubatch keeps its own graph: number of tokens, one or all of them as outputs, state from the host or from the device.
+- The cell counts of the graph of up to 8 tokens are rounded up to 1024 instead of 256 cells. Looking at a few more empty cells takes less
+  time than building and planning a graph more often. LLAMA_KV_PAD_SMALL=256 brings the old padding back.
+
+In a test with new text, 8% of the draft verifications built a new graph, now none.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp           | 18 ++++++++++++++----
+ src/llama-context.h             | 10 ++++++----
+ src/llama-kv-cache.cpp          | 24 ++++++++++++++++--------
+ src/llama-kv-cache.h            |  8 ++++++--
+ src/llama-memory-hybrid-idx.cpp | 11 +++++++----
+ 5 files changed, 49 insertions(+), 22 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2caa9980..4ca76886 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -812,8 +812,18 @@ void llama_context::sched_new(const sched_params & params) {
+     sched_params_cur = params;
+ }
+ 
+-void llama_context::graph_shape_select(uint32_t n_tokens) {
+-    const uint32_t key = n_tokens <= graph_shape_max ? n_tokens : 0;
++// what tells the kept graphs apart, 0 for a ubatch of more than graph_shape_max tokens
++uint32_t llama_context::graph_shape_key(const llama_ubatch & ubatch) const {
++    if (ubatch.n_tokens > graph_shape_max) {
++        return 0;
++    }
++
++    const bool state_rows = ubatch.data && !ubatch.data->embd_state_row.empty();
++
++    return ubatch.n_tokens | (uint32_t) std::min<int32_t>(n_outputs, 0xff) << 8 | (state_rows ? 1u << 16 : 0u);
++}
++
++void llama_context::graph_shape_select(uint32_t key) {
+     if (key == graph_shape_cur) {
+         return;
+     }
+@@ -843,7 +853,7 @@ void llama_context::graph_shape_select(uint32_t n_tokens) {
+ }
+ 
+ void llama_context::graph_shape_clear() {
+-    graph_shape_select(UINT32_MAX);
++    graph_shape_select(0);
+     graph_shapes.clear();
+ }
+ 
+@@ -1932,7 +1942,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     bool stt_reused = false;
+     int64_t stt_build_us = 0, stt_alloc_us = 0;
+ 
+-    graph_shape_select(ubatch.n_tokens);
++    graph_shape_select(graph_shape_key(ubatch));
+ 
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6664c549..1bbe4280 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -315,7 +315,8 @@ private:
+     void sched_new(const sched_params & params);
+ 
+     // make the scheduler and the graphs of an ubatch of n_tokens the current ones, see graph_shapes
+-    void graph_shape_select(uint32_t n_tokens);
++    uint32_t graph_shape_key(const llama_ubatch & ubatch) const;
++    void graph_shape_select(uint32_t key);
+ 
+     // back to the main scheduler, the others are dropped
+     void graph_shape_clear();
+@@ -463,9 +464,10 @@ private:
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
+-    // Decode and draft verification alternate between a few small ubatch sizes. Every size up to graph_shape_max keeps its
+-    // own scheduler and graph, so that switching back reuses the graph (rebuilding and allocating it takes ~2 ms for a
+-    // 40-layer hybrid model). sched, gf_res_prev and gf_res_prev_active belong to graph_shape_cur (0: any larger ubatch),
++    // Decode and draft verification alternate between a few small ubatches: up to graph_shape_max tokens, with one or all
++    // of them as outputs, with the state from the host or from a device buffer. Every such shape keeps its own scheduler and
++    // graph, so that switching back reuses the graph (a new one takes ~2 ms, plus the backend's planning, for a 40-layer
++    // hybrid model). sched, gf_res_prev and gf_res_prev_active belong to graph_shape_cur (0: any larger ubatch),
+     // the map holds the parked ones. LLAMA_GRAPH_SHAPES=0 turns it off.
+     struct graph_shape {
+         ggml_backend_sched_ptr              sched;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index c0166d30..3b992d02 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1294,12 +1294,19 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+     return seq_to_stream[seq_id];
+ }
+ 
+-uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
++uint32_t llama_kv_cache::get_n_kv_pad(const llama_ubatch & ubatch) {
++    // LLAMA_KV_PAD_SMALL: padding for up to 8 tokens
++    static const char * LLAMA_KV_PAD_SMALL = getenv("LLAMA_KV_PAD_SMALL");
++    static const uint32_t n_pad_small = LLAMA_KV_PAD_SMALL ? GGML_PAD(std::max(1, atoi(LLAMA_KV_PAD_SMALL)), 256) : 1024;
++
++    return ubatch.n_tokens <= 8 ? n_pad_small : 256;
++}
++
++uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_pad) const {
+     uint32_t result = 0;
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+@@ -1373,7 +1380,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch &
+     return res;
+ }
+ 
+-uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
++uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch, uint32_t n_pad) const {
+     if (n_stream != 1) {
+         return 0;
+     }
+@@ -1382,8 +1389,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     const auto & cells = v_cells[0];
+ 
+-    const uint32_t n_pad_cur = 256;
+-
+     uint32_t n_max = 0;
+ 
+     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+@@ -1400,7 +1405,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     // pad like n_kv so that the graph can be reused
+     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
+-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
++    return std::min(std::max(n_pad, GGML_PAD(n_max, n_pad)), get_size());
+ }
+ 
+ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+@@ -3148,8 +3153,11 @@ bool llama_kv_cache_context::apply() {
+     }
+ 
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
+-    n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
++
++    const uint32_t n_pad = llama_kv_cache::get_n_kv_pad(ubatches[i_cur]);
++
++    n_kv      = kv->get_n_kv(sinfos[i_cur], n_pad);
++    n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur], n_pad);
+ 
+     return true;
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e1..8e2257e0 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -192,7 +192,11 @@ public:
+     // graph_build API
+     //
+ 
+-    uint32_t get_n_kv(const slot_info & sinfo) const;
++    // the cell counts of a graph are rounded up to this many cells, so that the graph stays the same for a while and is reused
++    // a few tokens (decode, draft verification) look at more empty cells: that takes less time than building a graph more often
++    static uint32_t get_n_kv_pad(const llama_ubatch & ubatch);
++
++    uint32_t get_n_kv(const slot_info & sinfo, uint32_t n_pad = 256) const;
+ 
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+@@ -201,7 +205,7 @@ public:
+     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
+ 
+     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
+-    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
++    uint32_t get_n_kv_rows(const llama_ubatch & ubatch, uint32_t n_pad = 256) const;
+ 
+     // get views of the current state of the cache
+     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index d72eee18..bcb38d72 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -360,6 +360,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
++    uint32_t n_pool_pad  = 64; // graph size of the pool list is a multiple of this
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ };
+@@ -367,8 +368,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ namespace {
+ 
+ // The last padded pool is always unused.
+-uint32_t kpool_pad(uint32_t n_pool) {
+-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
++uint32_t kpool_pad(uint32_t n_pool, uint32_t n_pad = 64) {
++    return std::max<uint32_t>(n_pad, GGML_PAD(n_pool + 1, n_pad));
+ }
+ 
+ // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
+@@ -769,6 +770,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+     }
++    // in step with the cell counts, so that a new pool does not change the graph in between
++    st.n_pool_pad = GGML_PAD(std::max(1u, llama_kv_cache::get_n_kv_pad(ubatch)/kpool), 64);
+ 
+     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
+     const bool by_order = mem->get_kpool_by_order();
+@@ -814,7 +817,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    return kpool_pad(kpool_cur().n_pool_ub, kpool_cur().n_pool_pad);
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+@@ -844,7 +847,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     const bool by_order = mem->get_kpool_by_order();
+ 
+-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
++    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub, st.n_pool_pad));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+-- 
+2.55.0.windows.5
+

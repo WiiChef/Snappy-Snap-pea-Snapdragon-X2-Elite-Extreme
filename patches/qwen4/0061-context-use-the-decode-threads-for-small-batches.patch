@@ -1,0 +1,31 @@
+From 2b74f8599f4bbd601faa750bb76bbea3aacd61fc Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:53:31 -0500
+Subject: [PATCH 61/69] context : use the decode threads for small batches
+
+The CPU part of a decode or a draft verification is a few table lookups. Waking all batch threads for it takes longer than the work.
+
+This and the three commits before it make a step of a 35B hybrid model with drafts about 5% shorter on a Snapdragon X2 Elite.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2591b031..2caa9980 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1995,7 +1995,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     }
+ 
+     const int64_t stt_t1 = stt_t0 ? ggml_time_us() : 0;
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    // decode and draft verification: a few tokens are as little work for the CPU as one, not worth waking more threads for
++    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > std::max(1u, graph_shape_max));
+     if (stt_t0) {
+         const int64_t t2 = ggml_time_us();
+         LLAMA_LOG_WARN("[stt] t=%.2f ctx=%p n=%u out=%d idle_before %.2f setup %.2f (reuse %d) compute_call %.2f ms\n", (t2 % 100000000) / 1000.0, (void *) this,
+-- 
+2.55.0.windows.5
+

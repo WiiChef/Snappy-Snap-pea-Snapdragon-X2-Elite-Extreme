@@ -1,0 +1,226 @@
+From a982a1d431fd450c2cc3ff7c1b1c434ed9fe2753 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:53:30 -0500
+Subject: [PATCH 58/69] hexagon : keep the data cache between batches
+
+Every batch emptied the whole data cache of the NPU before and after its ops. Ops move tensor data by DMA, past the cache, and refresh the
+range of the few small reads they do through it, so only the request itself needs that. The whole cache is still emptied after buffers were
+mapped or unmapped, and around batches whose ops share memory with the host or another NPU while they run (fences, allreduce, experts on
+the CPU).
+
+GGML_HEXAGON_FULL_FLUSH=1 brings the old behaviour back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 22 +++++++++++++++++++
+ ggml/src/ggml-hexagon/htp/htp-ctx.h    |  1 +
+ ggml/src/ggml-hexagon/htp/htp-ops.h    |  5 +++++
+ ggml/src/ggml-hexagon/htp/htp-tensor.c |  3 ++-
+ ggml/src/ggml-hexagon/htp/main.c       | 29 +++++++++++++++++++++-----
+ 5 files changed, 54 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 4f2a34c4..44105410 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -1439,6 +1439,7 @@ struct ggml_hexagon_opbatch {
+     unsigned int n_ops;      // num ops ...
+     size_t       b_vmem;     // sum of non-extended buffer sizes
+     bool         last_op_fusable;
++    bool         full_flush; // an op shares memory with the host or another NPU while it runs
+ 
+     unsigned int n_bufs_max;
+     unsigned int n_tens_max;
+@@ -1451,6 +1452,7 @@ struct ggml_hexagon_opbatch {
+         n_ops  = 0;
+         b_vmem = 0;
+         last_op_fusable = false;
++        full_flush = false;
+ 
+         t_map.clear();
+     }
+@@ -1679,6 +1681,18 @@ struct ggml_hexagon_opbatch {
+         last_op_fusable = save_op;
+         h_ops[n].flags = 0;
+ 
++        switch (node.opcode) {
++            case HTP_OP_FENCE:
++            case HTP_OP_CPY_FENCE:
++            case HTP_OP_ALLREDUCE:
++            case HTP_OP_ALLREDUCE_ADD:
++            case HTP_OP_MDEV_GROUP:
++                full_flush = true;
++                break;
++            default:
++                break;
++        }
++
+         if (opt_verbose) {
+             ggml_hexagon_dump_op_exec(sess->c_name(), node, h_ops[n].flags);
+         }
+@@ -1855,6 +1869,14 @@ struct ggml_hexagon_opqueue {
+         static const uint32_t dbg_flags = getenv("GGML_HEXAGON_DBG_FLAGS") ? (uint32_t) strtoul(getenv("GGML_HEXAGON_DBG_FLAGS"), NULL, 0) : 0;
+         req.dbg_flags = dbg_flags;
+ 
++        // GGML_HEXAGON_FULL_FLUSH=1: empty the NPU's data cache before and after every batch
++        static const bool opt_full_flush = getenv("GGML_HEXAGON_FULL_FLUSH") && atoi(getenv("GGML_HEXAGON_FULL_FLUSH")) != 0;
++        bool full_flush = opt_full_flush || op_batch->full_flush;
++#ifdef GGML_HEXAGON_CPU_MOE
++        full_flush |= shm_buf->sess->cpu_moe != nullptr;
++#endif
++        req.flags = full_flush ? HTP_OPBATCH_FULL_FLUSH : 0;
++
+         dbuf.ptr      = data + ((size_t) slot * slot_size);
+         dbuf.fd       = shm_buf->fd();
+         dbuf.flags    = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index a592aea2..84cc3433 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -71,6 +71,7 @@ struct htp_context {
+ 
+     struct htp_mmap        shm;
+     struct htp_mmap        mmap[HTP_MAX_MMAPS];
++    atomic_bool            mmap_changed;             // buffers were mapped or unmapped since the data cache was last emptied
+     dma_queue_t            dma[HTP_MAX_NTHREADS];
+     struct htp_thread_trace trace[HTP_MAX_NTHREADS];
+     htp_thread_t           main_th;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 30b1727b..ed8b6de0 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -324,6 +324,10 @@ struct htp_prof_desc {
+     uint32_t pmu[HTP_PROF_PMU_NCNT]; // PMU counters
+ };
+ 
++enum htp_opbatch_flags {
++    HTP_OPBATCH_FULL_FLUSH = (1U << 0), // Empty the data cache before and after the batch: its ops share memory with the host or another NPU while they run
++};
++
+ struct htp_opbatch_req {
+     uint64_t seq;         // Sequence number
+     uint32_t n_bufs;      // Number of buffers
+@@ -331,6 +335,7 @@ struct htp_opbatch_req {
+     uint32_t n_ops;       // Number of ops
+     uint32_t n_traces;    // Number of trace descriptors per thread
+     uint32_t dbg_flags;   // debug: bit0 = clean+invalidate the data cache after every op, bit1 = drain DMA after every op, bit2 = drain the HMX queue after every op, bit3 = detect and drain DMA left in any worker queue after every op
++    uint32_t flags;       // HTP_OPBATCH_... flags
+     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
+     // struct htp_tensor    tensors[]; -- dspqueue buf 0
+     // struct htp_op_desc   ops[];     -- dspqueue buf 0
+diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.c b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+index eceaa270..2554b8ac 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-tensor.c
++++ b/ggml/src/ggml-hexagon/htp/htp-tensor.c
+@@ -47,7 +47,8 @@ size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, con
+     const bool      is_contig = htp_tensor_is_contiguous(src, elem_size);
+ 
+     if (!htp_tensor_is_extended(src) && is_contig && total_bytes <= HTP_TENSOR_READ_SMALL_BYTES) {
+-        if (!(src->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
++        if (!(src->flags & HTP_TENSOR_FENCE)) {
++            // the cache is not emptied between batches: the host or DMA may have written newer data
+             htp_tensor_read_l2flush(th, (uintptr_t) src->data, total_bytes);
+         }
+         memcpy(dst, (const void *) (uintptr_t) src->data, total_bytes);
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 588148eb..df5d1576 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -254,6 +254,7 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
+             m->fd     = fd;
+             m->size   = size;
+             m->flags  = 0;
++            atomic_store(&ctx->mmap_changed, true);
+ 
+             return AEE_SUCCESS;
+         }
+@@ -278,6 +279,7 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
+             m->base   = NULL;
+             m->fd     = -1;
+             m->flags  = 0;
++            atomic_store(&ctx->mmap_changed, true);
+         }
+     }
+ 
+@@ -569,6 +571,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     ctx->thread_prio = main_prio;
+     ctx->max_vmem    = max_vmem;
+     ctx->dsp_queue   = dsp_queue;
++    atomic_store(&ctx->mmap_changed, true);
+ 
+     err = vtcm_alloc(ctx, vtcm_size);
+     if (err != AEE_SUCCESS) {
+@@ -1177,6 +1180,7 @@ static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
+         m->base = 0;
+         m->fd   = -1;
+         m->flags = 0;
++        atomic_store(&ctx->mmap_changed, true);
+     }
+ }
+ 
+@@ -1197,6 +1201,7 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+             m->fd     = b->fd;
+             m->size   = b->size;
+             m->flags  = b->flags;
++            atomic_store(&ctx->mmap_changed, true);
+ 
+             FARF(ALWAYS, "mmap : fd %u base 0x%llx size %llu flags 0x%x", m->fd, (unsigned long long) m->base, (unsigned long long) m->size, m->flags);
+             return true;
+@@ -1396,9 +1401,17 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+         }
+     }
+ 
+-    // Clean cache at the start of the batch
++    // Ops move tensor data by DMA, past the cache, and refresh the range of the few small reads they do through it
++    // (htp_tensor_read, the plane header of the delta-net op). That leaves this request, so the cache is emptied as a whole
++    // only for batches that ask for it and after a change of the mappings.
++    const bool full_flush = (req->flags & HTP_OPBATCH_FULL_FLUSH) != 0;
++
+     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
++    if (full_flush) {
++        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
++    } else {
++        qurt_mem_cache_clean((qurt_addr_t) (uintptr_t) dbuf->ptr, b_size + t_size + o_size, QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
++    }
+     hex_l2fetch_block(ctx, ctx->footprint);
+     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+ 
+@@ -1406,6 +1419,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ 
+     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
+     prep_op_bufs(ctx, bufs, n_bufs);
++    if (atomic_exchange(&ctx->mmap_changed, false)) {
++        // drop what is cached from an earlier use of the memory
++        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
++        hex_l2fetch_block(ctx, ctx->footprint);
++    }
+     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
+ 
+     prep_tensors(ctx, bufs, tens, n_tens);
+@@ -1486,9 +1504,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+     }
+     work_queue_suspend(ctx->hvx_queue);
+ 
+-    // Flush remaining dirty tensors at the end of the batch
++    // Write back what is still dirty (tensor descriptors, profile) before the host reads or reuses the memory
+     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
++    qurt_mem_cache_clean((qurt_addr_t) 0, 0, full_flush ? QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL : QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
+ 
+     htp_mdev_group_barrier(octx);
+@@ -1514,8 +1532,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+         }
+     }
+ 
++    // The host reads the buffer again only for the profile
+     struct dspqueue_buffer write_dbuf = *dbuf;
+-    write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
++    write_dbuf.flags = ctx->profiler ? DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT : 0;
+ 
+     err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
+     if (err != 0) {
+-- 
+2.55.0.windows.5
+

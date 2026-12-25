@@ -1,21 +1,29 @@
 # Snappy Snap-pea - Snapdragon X2 Elite Extreme
 
-**Qwen3.6-35B-A3B at 75 tok/s on a laptop NPU.**
+**Qwen4-35B-A3B at full Q6_K accuracy: 76-83 tok/s on code and 66-69 on prose, on a laptop NPU.**
 
-The fastest way we have found to run **Qwen3.6-35B-A3B** (Q4_0) on a **Snapdragon X2 Elite Extreme** laptop: the
-**Hexagon v81 NPU** with our patch series on upstream llama.cpp, plus the model's own **MTP head** as a gated, 4-token
-speculative drafter.
+Measured on a **Snapdragon X2 Elite Extreme** laptop with 48 GB of RAM. The model runs on the **Hexagon v81 NPU** alone, with our patch
+series on upstream llama.cpp. Its own **MTP head** drafts up to three tokens per step and the full model checks them.
 
-> **Quality note.** These numbers are for an all-**Q4_0** model. The repo's original goal was the fastest
-> setup *without* giving up accuracy: experts in **Q6_K**, the rest in Q8_0, on the GPU with MTP, **≈47.8 tok/s**
-> ([archive/GPU-OPENCL.md](archive/GPU-OPENCL.md)). Q4_0 trades some quality for speed (KLD 0.0135 against the
-> CPU backend). The same Q6_K class now runs faster on the NPU: **Tiel-Coder-35B-A3B** with Q6_K experts and Q8_0
-> elsewhere, gated MTP-3, **55.3 / 44.4 tok/s** (patch 0043), and to 262k context (patch 0044). See
-> [NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043).
+Agent chats with tools, thinking and normal sampling, 128k context, the same eight texts before and after the newest patches (48k: two texts):
 
-**Qwen4-35B-A3B:** ~58-60 tok/s on code and ~55-58 on prose at full Q6_K accuracy, on the NPU alone, with up to three MTP
-drafts per step. In agent chats with tools and thinking: ~50 tok/s at 3.5k tokens of context and ~48 at 29k. See
-[QWEN4.md](QWEN4.md).
+| Context | `patches/qwen4` up to 0057 | **Now, up to 0069** |
+|---|---|---|
+| 3.5k | 50.2 tok/s | **62.8 tok/s** |
+| 29k | 51.0 | **62.5** |
+| 48k | 47.2 | **57.9** |
+
+The newest patches (2026-12-25) merge the many small NPU steps of a pass, ~2000 before and 718 now. The merged steps compute the same results
+bit for bit. One new default, larger context steps, shifts the rounding a little in chats below ~4k tokens, less than another batch size does.
+How to run it, all numbers and settings: [QWEN4.md](QWEN4.md). How it was done: [journal](journal/qwen4-snapdragon.md).
+
+**Qwen3.6-35B-A3B (Q4_0) at 75 tok/s.** The older setup, for a smaller model file: the same NPU and the model's MTP head as a gated, 4-token
+drafter. The rest of this page is mostly about it.
+
+> **Quality note.** The Qwen3.6 numbers are for an all-**Q4_0** model, which trades some quality for speed (KLD 0.0135 against the CPU
+> backend). For accuracy use a Q6_K model: Qwen4 as above, or **Tiel-Coder-35B-A3B** with Q6_K experts and Q8_0 elsewhere, gated MTP-3,
+> **55.3 / 44.4 tok/s** (patch 0043) and up to 262k context (patch 0044), see [NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043). The first
+> accuracy-first setup, Q6_K experts on the GPU with MTP, reached ≈47.8 tok/s ([archive/GPU-OPENCL.md](archive/GPU-OPENCL.md)).
 
 This repo is not llama.cpp. It holds the patches, scripts, measurements and the list of things that didn't help.
 
@@ -26,13 +34,14 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 
 | Setup | Code | Prose | Code @ ~16k ctx | Prose @ ~16k ctx |
 |---|---|---|---|---|
+| **Qwen4-35B-A3B Q6_K on the NPU, up to 3 drafts** ([QWEN4.md](QWEN4.md)) | **76-83** | **66-69** | | |
 | *Accuracy-first: Q6_K experts on the GPU, MTP (agent bench)* | *≈47.8* | | | |
 | **Accuracy-first on the NPU: Tiel-Coder Q6_K experts + Q8_0, gated MTP-3** ([NPU.md](NPU.md#q6_k-tiel-coder-35b-a3b-patch-0043)) | **55.3** | **44.4** | | |
 | GPU (Qualcomm fork + our 11 patches), Q4_0, no MTP | 48.9 | 49.1 | | |
 | GPU, Q4_0, MTP-2 (its best) | 65.5 | 57.6 | | |
 | Upstream llama.cpp, NPU, no MTP | 41.8 | 41.8 | | |
 | Patched, no MTP | 59.0 | 59.0 | 51.5 | 51.7 |
-| **Patched, gated MTP-4 (this config)** | **74-76** | **64-65** | **62.9** | **55.1** |
+| **Qwen3.6 Q4_0, patched, gated MTP-4 (this config)** | **74-76** | **64-65** | **62.9** | **55.1** |
 
 - **Speed-up over plain decoding:** +26-29% on code and +9-11% on prose for short prompts; +22% and +7% at about 16k.
   The ranges are separate runs of the same setting.
@@ -40,7 +49,9 @@ Greedy decode, 256 tokens, one code prompt and one prose prompt
 - **Output:** the target model verifies every draft, so the text is the target's own greedy output. Accuracy of the
   NPU kernels is checked by KLD against the CPU backend ([archive/NPU-NOV-2026.md](archive/NPU-NOV-2026.md)).
 
-## Run it
+## Run it (Qwen3.6)
+
+For Qwen4 see [QWEN4.md](QWEN4.md#run-it).
 
 1. Build upstream llama.cpp **918fe468** with the patches:
 
@@ -89,7 +100,7 @@ Other draft lengths, for reference (short prompts, tok/s):
 
 ## Why the NPU
 
-On this model the patched NPU beats the Adreno GPU for decode and prefill. See [NPU.md](NPU.md) for the full patch
+On Qwen3.6 the patched NPU beats the Adreno GPU for decode and prefill. See [NPU.md](NPU.md) for the full patch
 series, profiles and the list of what didn't help.
 
 | | NPU (patched) | GPU (Qualcomm fork, patched) |

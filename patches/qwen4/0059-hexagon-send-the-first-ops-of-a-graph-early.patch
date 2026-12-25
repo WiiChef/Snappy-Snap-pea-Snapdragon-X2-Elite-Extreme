@@ -1,0 +1,60 @@
+From db04c52ca0df9fad2f613eef2255c19b7eb93330 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:53:30 -0500
+Subject: [PATCH 59/69] hexagon : send the first ops of a graph early
+
+The NPU waited until the host had queued a full batch. The first ops of a graph (GGML_HEXAGON_EARLY_OPS, default 128, 0 = off) now go out
+as a batch of their own, so that the NPU works while the host queues the rest.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 44105410..ebf9fc17 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -411,6 +411,10 @@ struct ggml_hexagon_session {
+         return fence_seq;
+     }
+ 
++    // The first ops of a graph go out as a batch of their own, so that the NPU works while the host queues the rest.
++    // Set at the start of a graph, 0 = the batch is sent when it is full.
++    uint32_t early_ops = 0;
++
+     uint8_t *                                         mdev_fence_slot = nullptr;
+     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
+ 
+@@ -2063,6 +2067,8 @@ void ggml_hexagon_session::start_batch() {
+ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+     if (op_batch->n_ops < min_ops) { return; }
+ 
++    this->early_ops = 0;
++
+     op_batch->sort_buffers();
+     this->mmap_buffers();
+ 
+@@ -2148,7 +2154,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse)
+         return;
+     }
+ 
+-    if (op_batch->full() || !fits_tensors) {
++    if (op_batch->full() || !fits_tensors || (this->early_ops && op_batch->n_ops >= this->early_ops)) {
+         flush_async();
+     }
+ 
+@@ -3087,6 +3093,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+     }
+ 
+     sess->cached_used[slot] = ++sess->cached_clock;
++
++    // GGML_HEXAGON_EARLY_OPS: ops in the first batch of a graph, 0 = as many as fit
++    static const uint32_t early_ops = getenv("GGML_HEXAGON_EARLY_OPS") ? (uint32_t) std::max(0, atoi(getenv("GGML_HEXAGON_EARLY_OPS"))) : 128;
++    sess->early_ops = early_ops;
+     for (const auto & node : sess->cached_plans[slot]) {
+ #ifdef GGML_HEXAGON_CPU_MOE
+         if (node.params[HTP_CPU_MOE_COUNT_PARAM] > 0 && sess->cpu_moe &&
+-- 
+2.55.0.windows.5
+

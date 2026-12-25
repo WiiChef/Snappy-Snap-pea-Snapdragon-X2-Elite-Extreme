@@ -1,0 +1,402 @@
+From 0667565ca467f6a3b1861f4f430fd268259892d1 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:54:59 -0500
+Subject: [PATCH 63/69] hexagon : keep the threads of a hyper-connection block
+ out of each other's way
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Split the work so that no thread waits for the reads of another one, and quantize the activations of Q6_K projections with less work per
+vector. µs per block for 1/2/3/4 tokens, separate ops -> HC_MIX: 44.9/48.9/52.0/63.8 -> 28.5/29.6/34.5/39.0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c       | 161 ++++++++++++------
+ ggml/src/ggml-hexagon/htp/dsv4-hc-ops.h       |   3 +
+ .../src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h |  75 ++++++++
+ ggml/src/ggml-hexagon/htp/matmul-ops.c        |  16 +-
+ 4 files changed, 200 insertions(+), 55 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
+index 30ef0f69..ea85cd3e 100644
+--- a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
++++ b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
+@@ -1124,7 +1124,9 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
+ //
+ // Thread i of n:
+ //   1. norm: rows i, i + n, ... of the 4 n_tokens rows of x, then quantizes them
+-//   2. down: k slice i of every tile row, so all threads finish together. The partial sums are added in thread order (hvx_mm_2d_ksplit)
++//   2. down: tile rows i, i + n, ..., and of the last n_tr % n tile rows the k slice i, so all threads finish together. Every sum is
++//      taken over n slices of k and these are added in order, as in hvx_mm_2d_ksplit. The threads go through the slices side by side:
++//      the first level cache does not hold the activations of 3 or 4 tokens for all of k
+ //   3. scale, silu and quantize, in blocks of 128 rows of down
+ //   4. up: tile rows of 1/n of the columns of every stream
+ //   5. gated mean of the streams over the same columns
+@@ -1183,27 +1185,90 @@ DEFINE_HC_MIX_DOT(2)
+ DEFINE_HC_MIX_DOT(3)
+ DEFINE_HC_MIX_DOT(4)
+ 
++// k slice i of tile row r of down
++static inline uint32_t hc_mix_down_tile(const struct hc_mix_context * c, uint32_t nth, uint32_t r, uint32_t i, uint32_t * n) {
++    const uint32_t n_kt = HTP_HC_MIX_STREAMS * c->kparams->n_embd / 32;
++    const uint32_t kt0  = n_kt * i / nth;
++    *n = n_kt * (i + 1) / nth - kt0;
++    return r * n_kt + kt0;
++}
++
++static inline void hc_mix_push_down(const struct hc_mix_context * c, dma_queue * q, uint32_t nth, uint32_t r, uint32_t i) {
++    const uint32_t tile = HTP_TENSOR_TILE_SIZE_Q6_K;
++    uint32_t n;
++    const uint32_t off = hc_mix_down_tile(c, nth, r, i, &n) * tile;
++    dma_queue_push(q, dma_make_data(c->w_down + off, c->octx->src[2]->data + off), tile, tile, tile, n);
++}
++
++// Activations of k slice i, to be in the first level cache when the threads get there: all threads read them at the same time,
++// so every thread fetches a quarter of them
++#define HC_MIX_PF_STEP 4
++static inline void hc_mix_prefetch(const struct hc_mix_context * c, uint32_t nth, uint32_t ith, uint32_t i) {
++    if (i >= nth) {
++        return;
++    }
++    const uint32_t n_tok = c->kparams->n_tokens;
++    const uint32_t n_kt  = HTP_HC_MIX_STREAMS * c->kparams->n_embd / 32;
++    uint32_t n;
++    const uint32_t t0 = hc_mix_down_tile(c, nth, 0, i, &n);
++    for (uint32_t t = 0; t < n_tok; t++) {
++        const uint8_t * rec = c->acts + (size_t) (t * n_kt + t0) * Q6K_ACT_REC;
++        for (uint32_t k = ith % HC_MIX_PF_STEP; k < n; k += HC_MIX_PF_STEP) {
++            Q6_dcfetch_A((void *) (rec + k * Q6K_ACT_REC));
++        }
++    }
++}
++
++// step 2: part[slice][token][tile row] holds partial sums of the tile rows that are split, part[0] the sums of the others
++static inline void hc_mix_down(const struct hc_mix_context * c, dma_queue * q, struct htp_thread_trace * tr, uint32_t nth, uint32_t r,
++                               uint32_t i, bool split, HVX_Vector * tmp) {
++    const uint32_t n_tok = c->kparams->n_tokens;
++    const uint32_t n_tr  = (c->kparams->n_rows + 31) / 32;
++    const uint32_t n_kt  = HTP_HC_MIX_STREAMS * c->kparams->n_embd / 32;
++
++    uint32_t n;
++    const uint32_t  t0 = hc_mix_down_tile(c, nth, r, i, &n);
++    const uint8_t * w  = c->w_down + t0 * HTP_TENSOR_TILE_SIZE_Q6_K;
++    const uint8_t * acts[HTP_HC_MIX_MAX_TOKENS];
++    for (uint32_t t = 0; t < n_tok; t++) {
++        acts[t] = c->acts + (size_t) (t0 + (t - r) * n_kt) * Q6K_ACT_REC;
++    }
++    HVX_Vector * part = (HVX_Vector *) (c->vtcm + c->L.off_part) + (split ? i * n_tok * n_tr : 0) + r;
++
++    dma_queue_pop(q);
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, r);
++    if (split || i == 0) {
++        c->dot(n, w, acts, (uint8_t *) part, (size_t) n_tr * 128);
++    } else {
++        c->dot(n, w, acts, (uint8_t *) tmp, 128);
++        for (uint32_t t = 0; t < n_tok; t++) {
++            part[t * n_tr] = hvx_vec_add_f32_f32(part[t * n_tr], tmp[t]);
++        }
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, r);
++}
++
+ // step 3 for tile rows [tr0, tr1) of token t, tr0 a multiple of 4
+ static __attribute__((noinline)) void hc_mix_lo(const struct hc_mix_context * c, uint32_t nth, uint32_t t, uint32_t tr0, uint32_t tr1) {
+     const struct htp_hc_mix_kernel_params * kp = c->kparams;
+     const struct htp_hc_mix_layout * L = &c->L;
+ 
+-    const uint32_t  n_tr        = (kp->n_rows + 31) / 32;
+-    const size_t    part_stride = (size_t) kp->n_tokens * n_tr * 128;
+-    const uint8_t * part        = c->vtcm + L->off_part + (size_t) t * n_tr * 128;
+-    uint8_t *       raw         = c->vtcm + L->off_raw    + (size_t) t * L->lo_row + tr0 * 64;
+-    uint8_t *       scaled      = c->vtcm + L->off_scaled + (size_t) t * L->lo_row + tr0 * 64;
++    const uint32_t     n_tr    = (kp->n_rows + 31) / 32;
++    const uint32_t     n_whole = n_tr / nth * nth;
++    const HVX_Vector * part    = (const HVX_Vector *) (c->vtcm + L->off_part) + t * n_tr;
++    uint8_t *          raw     = c->vtcm + L->off_raw    + (size_t) t * L->lo_row + tr0 * 64;
++    uint8_t *          scaled  = c->vtcm + L->off_scaled + (size_t) t * L->lo_row + tr0 * 64;
+ 
+     for (uint32_t r = tr0; r < tr1; r += 2) {
+-        const uint8_t * p0 = part + r * 128;
+-        const uint8_t * p1 = part + MIN(r + 1, tr1 - 1) * 128;
+-        HVX_Vector s0 = *(const HVX_Vector *) p0;
+-        HVX_Vector s1 = *(const HVX_Vector *) p1;
+-        for (uint32_t i = 1; i < nth; i++) {
+-            s0 = hvx_vec_add_f32_f32(s0, *(const HVX_Vector *) (p0 + i * part_stride));
+-            s1 = hvx_vec_add_f32_f32(s1, *(const HVX_Vector *) (p1 + i * part_stride));
++        HVX_Vector sum[2];
++        for (uint32_t j = 0; j < 2; j++) {
++            const uint32_t r1 = MIN(r + j, tr1 - 1);
++            sum[j] = part[r1];
++            for (uint32_t i = 1; i < nth && r1 >= n_whole; i++) {
++                sum[j] = hvx_vec_add_f32_f32(sum[j], part[i * kp->n_tokens * n_tr + r1]);
++            }
+         }
+-        *(HVX_Vector *) (raw + (r - tr0) * 64) = hc_mix_f32_to_f16(s0, s1);
++        *(HVX_Vector *) (raw + (r - tr0) * 64) = hc_mix_f32_to_f16(sum[0], sum[1]);
+     }
+     hvx_scale_offset_f16_aa(scaled, raw, (tr1 - tr0) * 32, c->lo_scale, c->lo_bias);
+ 
+@@ -1223,7 +1288,6 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+     const struct htp_hc_mix_layout * L = &c->L;
+     const struct htp_tensor * x      = c->octx->src[0];
+     const struct htp_tensor * gamma  = c->octx->src[1];
+-    const struct htp_tensor * down   = c->octx->src[2];
+     const struct htp_tensor * up     = c->octx->src[3];
+     const struct htp_tensor * d_down = c->octx->dsts[0];
+     const struct htp_tensor * d_mix  = c->octx->dsts[1];
+@@ -1231,18 +1295,16 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+     struct htp_thread_trace * tr = th->trace;
+     dma_queue * q = th->dma_q;
+ 
+-    const uint32_t tile   = HTP_TENSOR_TILE_SIZE_Q6_K;
+-    const uint32_t n_tok  = kp->n_tokens;
+-    const uint32_t n_rec  = kp->n_embd / 32;                 // activation records per row of x, tile rows of up per stream
+-    const uint32_t n_kt   = HTP_HC_MIX_STREAMS * n_rec;      // k tiles of down
+-    const uint32_t n_tr   = (kp->n_rows + 31) / 32;          // tile rows of down
+-    const uint32_t n_ku   = kp->n_lo / 32;                   // k tiles of up
+-    const uint32_t kt0    = n_kt * ith / nth;
+-    const uint32_t kt1    = n_kt * (ith + 1) / nth;
+-    const uint32_t c0     = n_rec / 2 * ith / nth * 2;       // this thread's columns / 32
+-    const uint32_t c1     = n_rec / 2 * (ith + 1) / nth * 2;
+-    const uint32_t row    = L->row;
+-    const uint32_t n_xrow = HTP_HC_MIX_STREAMS * n_tok;
++    const uint32_t tile    = HTP_TENSOR_TILE_SIZE_Q6_K;
++    const uint32_t n_tok   = kp->n_tokens;
++    const uint32_t n_rec   = kp->n_embd / 32;                // activation records per row of x, tile rows of up per stream
++    const uint32_t n_tr    = (kp->n_rows + 31) / 32;         // tile rows of down
++    const uint32_t n_whole = n_tr / nth * nth;               // of these not split
++    const uint32_t n_ku    = kp->n_lo / 32;                  // k tiles of up
++    const uint32_t c0      = n_rec / 2 * ith / nth * 2;      // this thread's columns / 32
++    const uint32_t c1      = n_rec / 2 * (ith + 1) / nth * 2;
++    const uint32_t row     = L->row;
++    const uint32_t n_xrow  = HTP_HC_MIX_STREAMS * n_tok;
+ 
+     uint8_t * v_x     = c->vtcm + L->off_x;
+     uint8_t * v_gamma = c->vtcm + L->off_gamma;
+@@ -1250,15 +1312,21 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+     uint8_t * v_gate  = c->vtcm + L->off_gate;
+     uint8_t * v_mix   = c->vtcm + L->off_mix;
+ 
++    HVX_Vector * tmp  = (HVX_Vector *) (c->vtcm + L->off_tmp) + ith * 2 * HTP_HC_MIX_MAX_TOKENS;
++
+     for (uint32_t r = ith; r < n_xrow; r += nth) {
+         const uint32_t t = r / HTP_HC_MIX_STREAMS;
+         const uint32_t s = r % HTP_HC_MIX_STREAMS;
+         dma_queue_push(q, dma_make_data(v_x + r * row, x->data + (dma_addr_t) t * x->nb[2] + s * x->nb[1]), row, row, row, 1);
+         dma_queue_push(q, dma_make_data(v_gamma + r * 2 * row, gamma->data + (dma_addr_t) s * gamma->nb[1]), 2 * row, 2 * row, 2 * row, 1);
+     }
+-    for (uint32_t r = 0; r < n_tr; r++) {
+-        const uint32_t off = (r * n_kt + kt0) * tile;
+-        dma_queue_push(q, dma_make_data(c->w_down + off, down->data + off), tile, tile, tile, kt1 - kt0);
++    for (uint32_t i = 0; i < nth; i++) {
++        for (uint32_t r = ith; r < n_whole; r += nth) {
++            hc_mix_push_down(c, q, nth, r, i);
++        }
++        for (uint32_t r = n_whole; r < n_tr && i == ith; r++) {
++            hc_mix_push_down(c, q, nth, r, i);
++        }
+     }
+     for (uint32_t s = 0; s < HTP_HC_MIX_STREAMS; s++) {
+         for (uint32_t r = c0; r < c1; r += 2) {
+@@ -1274,23 +1342,20 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+         const uint8_t * xn  = v_xn + r * row;
+         uint8_t *       rec = c->acts + (size_t) r * n_rec * Q6K_ACT_REC;
+         htp_rms_norm_mul_row_f16(v_xn + r * row, v_x + r * row, v_gamma + r * 2 * row, kp->n_embd, c->eps, c->norm_scale);
+-        for (uint32_t k = 0; k < kp->n_embd; k += HTP_HC_MIX_BLOCK) {
+-            q6k_quantize_block_f16((const __fp16 *) xn + k, rec + k / 32 * Q6K_ACT_REC);
+-        }
++        q6k_quantize_blocks_f16((const __fp16 *) xn, rec, kp->n_embd / HTP_HC_MIX_BLOCK);
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);
+     }
+     hc_mix_sync(&c->sync[0], nth);
+ 
+-    const uint8_t * acts[HTP_HC_MIX_MAX_TOKENS];
+-    for (uint32_t t = 0; t < n_tok; t++) {
+-        acts[t] = c->acts + (size_t) (t * n_kt + kt0) * Q6K_ACT_REC;
+-    }
+-    uint8_t * part = c->vtcm + L->off_part + (size_t) ith * n_tok * n_tr * 128;
+-    for (uint32_t r = 0; r < n_tr; r++) {
+-        dma_queue_pop(q);
+-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, r);
+-        c->dot(kt1 - kt0, c->w_down + (r * n_kt + kt0) * tile, acts, part + r * 128, (size_t) n_tr * 128);
+-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, r);
++    hc_mix_prefetch(c, nth, ith, 0);
++    for (uint32_t i = 0; i < nth; i++) {
++        hc_mix_prefetch(c, nth, ith, i + 1);
++        for (uint32_t r = ith; r < n_whole; r += nth) {
++            hc_mix_down(c, q, tr, nth, r, i, false, tmp);
++        }
++        for (uint32_t r = n_whole; r < n_tr && i == ith; r++) {
++            hc_mix_down(c, q, tr, nth, r, i, true, tmp);
++        }
+     }
+     hc_mix_sync(&c->sync[1], nth);
+ 
+@@ -1301,19 +1366,19 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+     }
+     hc_mix_sync(&c->sync[2], nth);
+ 
++    const uint8_t * acts[HTP_HC_MIX_MAX_TOKENS];
+     for (uint32_t t = 0; t < n_tok; t++) {
+-        acts[t] = c->acts + (size_t) (n_tok * n_kt + t * n_ku) * Q6K_ACT_REC;
++        acts[t] = c->acts + (size_t) (n_xrow * n_rec + t * n_ku) * Q6K_ACT_REC;
+     }
+     for (uint32_t s = 0; s < HTP_HC_MIX_STREAMS; s++) {
+         for (uint32_t r = c0; r < c1; r += 2) {
+             dma_queue_pop(q);
+             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, n_tr + s * n_rec + r);
+             const uint8_t * w = c->w_up + (s * n_rec + r) * n_ku * tile;
+-            c->dot(n_ku, w, acts, part, 256);
+-            c->dot(n_ku, w + n_ku * tile, acts, part + 128, 256);
++            c->dot(n_ku, w, acts, (uint8_t *) tmp, 256);
++            c->dot(n_ku, w + n_ku * tile, acts, (uint8_t *) (tmp + 1), 256);
+             for (uint32_t t = 0; t < n_tok; t++) {
+-                const HVX_Vector * sum = (const HVX_Vector *) (part + t * 256);
+-                *(HVX_Vector *) (v_gate + (t * HTP_HC_MIX_STREAMS + s) * row + r * 64) = hc_mix_f32_to_f16(sum[0], sum[1]);
++                *(HVX_Vector *) (v_gate + (t * HTP_HC_MIX_STREAMS + s) * row + r * 64) = hc_mix_f32_to_f16(tmp[2 * t], tmp[2 * t + 1]);
+             }
+             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, n_tr + s * n_rec + r);
+         }
+diff --git a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.h b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.h
+index 4336937a..d008e2f9 100644
+--- a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.h
++++ b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.h
+@@ -100,6 +100,8 @@ struct htp_hc_mix_layout {
+     uint32_t off_x, off_gamma, off_xn, off_gate, off_mix;
+     // [n_hvx][n_tokens][tile rows of down] vectors of partial sums
+     uint32_t off_part;
++    // [n_hvx][max tokens][2] vectors
++    uint32_t off_tmp;
+     // rows of down: [n_tokens]
+     uint32_t lo_row;
+     uint32_t off_raw, off_scaled, off_silu;
+@@ -130,6 +132,7 @@ static inline void htp_hc_mix_layout_build(struct htp_hc_mix_layout * L, const s
+     L->off_gate   = off; off += n_tok * HTP_HC_MIX_STREAMS * L->row;
+     L->off_mix    = off; off += n_tok * L->row;
+     L->off_part   = off; off += k->n_hvx * n_tok * n_tr * 128;
++    L->off_tmp    = off; off += k->n_hvx * HTP_HC_MIX_MAX_TOKENS * 2 * 128;
+     L->off_raw    = off; off += n_tok * L->lo_row;
+     L->off_scaled = off; off += n_tok * L->lo_row;
+     L->off_silu   = off; off += n_tok * L->lo_row;
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
+index 4c8ef9a9..06fabaeb 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
+@@ -61,6 +61,81 @@ static inline void q6k_quantize_block_f16(const __fp16 * restrict x, uint8_t * r
+     q6k_quantize_block_hf(vx[0], vx[1], hvx_vec_reduce_abs_max_half_f16(vx[0]), hvx_vec_reduce_abs_max_half_f16(vx[1]), y);
+ }
+ 
++// 512 k with the same results as 4 blocks of 128: the 16 maxima fit one vector, so there is one scale and one inverse to compute
++static __attribute__((noinline)) void q6k_quantize_4_blocks_f16(const __fp16 * restrict x, uint8_t * restrict y) {
++    static const uint8_t __attribute__((aligned(128))) word_of_block[128] = {
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
++        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
++    };
++    const HVX_Vector * restrict vx = (const HVX_Vector *) x;
++    HVX_Vector       * restrict vy = (HVX_Vector *) y;
++
++    // maxima of neighbouring lanes, a's in the low half and b's in the high half
++    #define Q6K_MAX2(a, b) ({ const HVX_VectorPair w_ = Q6_W_vdeal_VVR(b, a, -2); Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(w_), Q6_V_hi_W(w_)); })
++    #define Q6K_ABS2(i)    Q6K_MAX2(hvx_vec_abs_f16(vx[i]), hvx_vec_abs_f16(vx[(i) + 1]))
++    HVX_Vector m = Q6K_MAX2(Q6K_MAX2(Q6K_ABS2(0), Q6K_ABS2(2)), Q6K_MAX2(Q6K_ABS2(4), Q6K_ABS2(6)));  // of 8 k
++    m = Q6K_MAX2(m, m);
++    m = Q6K_MAX2(m, m);  // of 32 k in lanes 0..15, then repeated
++    #undef Q6K_ABS2
++    #undef Q6K_MAX2
++
++    const HVX_Vector     dh  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(m, Q6_Vh_vsplat_R(0x2008)));  // 1.0 / 127.0
++    const HVX_Vector     inv = hvx_vec_inverse_f16(dh);
++
++    // every scale 32 times: 2 of them per vector of x
++    HVX_Vector i4 = Q6_V_lo_W(Q6_W_vshuff_VVR(inv, inv, -2));
++    i4 = Q6_V_lo_W(Q6_W_vshuff_VVR(i4, i4, -4));
++    const HVX_VectorPair i8 = Q6_W_vshuff_VVR(i4, i4, -8);
++    HVX_VectorPair i16[2];
++    i16[0] = Q6_W_vshuff_VVR(Q6_V_lo_W(i8), Q6_V_lo_W(i8), -16);
++    i16[1] = Q6_W_vshuff_VVR(Q6_V_hi_W(i8), Q6_V_hi_W(i8), -16);
++
++    // and 8 times as f32: 4 of them per 128 k
++    const HVX_Vector     d1  = Q6_V_lo_W(hvx_vec_f16_to_f32(dh));
++    const HVX_Vector     d2  = Q6_V_lo_W(Q6_W_vshuff_VVR(d1, d1, -4));
++    const HVX_VectorPair d4  = Q6_W_vshuff_VVR(d2, d2, -8);
++    HVX_VectorPair d8[2];
++    d8[0] = Q6_W_vshuff_VVR(Q6_V_lo_W(d4), Q6_V_lo_W(d4), -16);
++    d8[1] = Q6_W_vshuff_VVR(Q6_V_hi_W(d4), Q6_V_hi_W(d4), -16);
++
++    const HVX_Vector     word = *(const HVX_Vector *) word_of_block;
++    const HVX_VectorPred q0   = Q6_Q_vcmp_eq_VbVb(word, Q6_V_vzero());
++    const HVX_VectorPred q1   = Q6_Q_vcmp_eq_VbVb(word, Q6_Vb_vsplat_R(1));
++    const HVX_Vector     ones = Q6_Vb_vsplat_R(1);
++
++    #pragma unroll
++    for (int b = 0; b < 4; b++) {
++        const HVX_Vector     i2 = b & 1 ? Q6_V_hi_W(i16[b / 2]) : Q6_V_lo_W(i16[b / 2]);
++        const HVX_VectorPair i  = Q6_W_vshuff_VVR(i2, i2, -32);
++        const HVX_Vector     v0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx[2 * b],     Q6_V_lo_W(i)));
++        const HVX_Vector     v1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx[2 * b + 1], Q6_V_hi_W(i)));
++        const HVX_Vector     a  = Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(v1), hvx_vec_i16_from_hf_rnd_sat(v0));
++
++        // as in q6k_act_store
++        HVX_Vector s = Q6_Vw_vrmpy_VbVb(a, ones);
++        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 4));
++        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 8));
++        s = Q6_Vw_vsub_VwVw(Q6_V_vzero(), Q6_Vw_vasl_VwR(s, 5));
++        const HVX_Vector     d = b & 1 ? Q6_V_hi_W(d8[b / 2]) : Q6_V_lo_W(d8[b / 2]);
++        const HVX_Vector     h = Q6_V_vmux_QVV(q0, s, Q6_V_vmux_QVV(q1, Q6_V_vror_VR(s, 12), d));
++        const HVX_VectorPair w = Q6_W_vshuff_VVR(h, a, -32);
++        vy[2 * b]     = Q6_V_lo_W(w);
++        vy[2 * b + 1] = Q6_V_hi_W(w);
++    }
++}
++
++// n blocks of 128 k
++static inline void q6k_quantize_blocks_f16(const __fp16 * restrict x, uint8_t * restrict y, uint32_t n) {
++    for (; n >= 4; n -= 4, x += 512, y += 16 * Q6K_ACT_REC) {
++        q6k_quantize_4_blocks_f16(x, y);
++    }
++    for (; n > 0; n--, x += 128, y += 4 * Q6K_ACT_REC) {
++        q6k_quantize_block_f16(x, y);
++    }
++}
++
+ static inline HVX_Vector q6k_f32_to_f16(HVX_Vector lo, HVX_Vector hi) {
+     const HVX_Vector zero = Q6_V_vzero();
+     return Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vsub_VsfVsf(hi, zero), Q6_Vqf32_vsub_VsfVsf(lo, zero))));
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 9400f8f4..1f2ecdf0 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1407,18 +1407,20 @@ static void quantize_q6k_block(const htp_thread_t * th, unsigned int nth, unsign
+     const size_t   x_block = HTP_MM_ACT_BLOCK_K * (act_f16 ? sizeof(__fp16) : sizeof(float));
+     const size_t   y_block = HTP_MM_ACT_BLOCK_K / 32 * Q6K_ACT_REC;
+     uint32_t r = mmctx->quant_r[ith], c = mmctx->quant_c[ith];
+-    for (uint32_t ib = ib_first; ib < ib_last; ++ib) {
++    for (uint32_t ib = ib_first; ib < ib_last;) {
++        const uint32_t  n = MIN(ib_last - ib, nb - c);  // blocks left in the row
+         const uint8_t * x = mmctx->vtcm_act_raw + (size_t) r * mmctx->vtcm_act_raw_stride + c * x_block;
+         uint8_t *       y = mmctx->vtcm_act     + (size_t) r * mmctx->vtcm_act_stride     + c * y_block;
+         if (act_f16) {
+-            q6k_quantize_block_f16((const __fp16 *) x, y);
++            q6k_quantize_blocks_f16((const __fp16 *) x, y, n);
+         } else {
+-            q6k_quantize_block_f32((const float *) x, y);
+-        }
+-        if (++c == nb) {
+-            c = 0;
+-            r++;
++            for (uint32_t b = 0; b < n; b++) {
++                q6k_quantize_block_f32((const float *) (x + b * x_block), y + b * y_block);
++            }
+         }
++        ib += n;
++        c = 0;
++        r++;
+     }
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, ib_first);
+ }
+-- 
+2.55.0.windows.5
+

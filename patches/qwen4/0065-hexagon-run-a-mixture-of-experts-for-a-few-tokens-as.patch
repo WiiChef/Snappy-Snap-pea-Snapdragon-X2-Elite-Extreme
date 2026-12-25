@@ -1,0 +1,1843 @@
+From e47c1434925d48096e5e1d59c08ad672020ab19b Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:16:54 -0500
+Subject: [PATCH 65/69] hexagon : run a mixture of experts for a few tokens as
+ one op
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+MOE_BLOCK does the router, the choice of the experts, their three projections, the weighted sum and the shared expert for up to 4 tokens. The
+separate ops wait for their weights one after the other; here the next ones are always on their way. The results are the same bit for bit.
+Fusion flag 1 << 24. µs per layer for 1/2/3/4 tokens (256 experts, 8 used, Q6_K): 201/326/419/488 -> 168/284/370/432.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/ggml-hexagon.cpp        |   5 +
+ ggml/src/ggml-hexagon/htp-common.h            |   1 +
+ ggml/src/ggml-hexagon/htp-fusion.cpp          | 169 +++++-
+ ggml/src/ggml-hexagon/htp-fusion.h            |   1 +
+ ggml/src/ggml-hexagon/htp-opnode.cpp          |   6 +
+ ggml/src/ggml-hexagon/htp/CMakeLists.txt      |   2 +
+ ggml/src/ggml-hexagon/htp/argsort-ops.c       | 182 ++++---
+ ggml/src/ggml-hexagon/htp/argsort-ops.h       |   7 +
+ ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c       |  51 +-
+ ggml/src/ggml-hexagon/htp/hex-utils.h         |   9 +
+ ggml/src/ggml-hexagon/htp/htp-ops.h           |   1 +
+ .../src/ggml-hexagon/htp/hvx-mm-kernels-q6k.c |  24 +
+ .../src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h |  70 ++-
+ .../ggml-hexagon/htp/hvx-mm-kernels-tiled.h   |  27 +-
+ ggml/src/ggml-hexagon/htp/hvx-repl.h          |  20 +
+ ggml/src/ggml-hexagon/htp/main.c              |   4 +
+ ggml/src/ggml-hexagon/htp/moe-block-ops.c     | 505 ++++++++++++++++++
+ ggml/src/ggml-hexagon/htp/moe-block-ops.h     | 121 +++++
+ tests/test-backend-ops.cpp                    | 172 ++++++
+ 19 files changed, 1198 insertions(+), 179 deletions(-)
+ create mode 100644 ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.c
+ create mode 100644 ggml/src/ggml-hexagon/htp/moe-block-ops.c
+ create mode 100644 ggml/src/ggml-hexagon/htp/moe-block-ops.h
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 11b210c0..9805bf29 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -452,6 +452,11 @@ size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { r
+ uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess) { return sess->n_hvx; }
+ uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return sess->n_hmx; }
+ uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess) { return sess->mdev.count; }
++#ifdef GGML_HEXAGON_CPU_MOE
++bool         htp_session_cpu_moe(const struct ggml_hexagon_session * sess) { return sess->cpu_moe != nullptr; }
++#else
++bool         htp_session_cpu_moe(const struct ggml_hexagon_session * sess) { GGML_UNUSED(sess); return false; }
++#endif
+ 
+ // ** backend buffers
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index 5b76b97b..2bc14ad8 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -151,6 +151,7 @@ size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess);
+ uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess);
+ uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess);
+ uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess);
++bool         htp_session_cpu_moe(const struct ggml_hexagon_session * sess);
+ 
+ htp_op_code  htp_op_remap(const struct ggml_tensor * t);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
+index f35b9dd1..859de5ac 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.cpp
++++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
+@@ -3,8 +3,10 @@
+ #include "ggml-impl.h"
+ 
+ #include "ggml-backend.h"
++#include "htp/argsort-ops.h"
+ #include "htp/gated-delta-net-ops.h"
+ #include "htp/htp-tensor.h"
++#include "htp/moe-block-ops.h"
+ #include <algorithm>
+ #include <cstring>
+ #include <chrono>
+@@ -1854,8 +1856,9 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
+     htp_gdn_attach_aux(sess, nodes);
+ }
+ 
+-// root is read by nothing but the owners of ins, once each. Every one of ins is root or a reshape of it.
+-static bool htp_only_read_through(const struct ggml_cgraph * graph, const ggml_tensor * root, std::initializer_list<const ggml_tensor *> ins) {
++// root is read by nothing but the owners of ins, once each. Every one of ins is root or a reshape of it, or with views a view.
++static bool htp_only_read_through(const struct ggml_cgraph * graph, const ggml_tensor * root, std::initializer_list<const ggml_tensor *> ins,
++                                  bool views = false) {
+     htp_opvec<const ggml_tensor *, 16> seen;
+     for (const ggml_tensor * in : ins) {
+         for (const ggml_tensor * t = in; ; t = t->src[0]) {
+@@ -1864,7 +1867,7 @@ static bool htp_only_read_through(const struct ggml_cgraph * graph, const ggml_t
+                 seen.push_back(t);
+             }
+             if (t == root) break;
+-            if (t->op != GGML_OP_RESHAPE) return false;
++            if (t->op != GGML_OP_RESHAPE && !(views && t->op == GGML_OP_VIEW)) return false;
+         }
+     }
+     // the counts are those of the whole graph, so they include readers in other splits
+@@ -1974,17 +1977,165 @@ static bool htp_match_hc_mix(const struct ggml_hexagon_session * sess, const str
+     return true;
+ }
+ 
++// A mixture of experts with a shared expert (build_layer_ffn of qwen4exp) for a few tokens, ten adjacent nodes:
++// MUL_MAT(router), SOFT_MAX+..+DIV, MUL_MAT_ID_NX(gate, up)+SWIGLU, MUL_MAT_ID(down)+MUL+ADD.. for the chosen experts,
++// MUL_MAT_NX(gate, up)+SWIGLU, MUL_MAT(down), MUL_MAT(gate), SIGMOID, MUL for the shared one, ADD.
++static bool htp_match_moe_block(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, const htp_opnode * n, htp_opnode & out) {
++    static const htp_op_code ops[10] = {
++        HTP_OP_MUL_MAT,    HTP_OP_SOFTMAX, HTP_OP_MUL_MAT_ID_NX, HTP_OP_MUL_MAT_ID,    HTP_OP_MUL_MAT_NX,
++        HTP_OP_MUL_MAT,    HTP_OP_MUL_MAT, HTP_OP_UNARY_SIGMOID, HTP_OP_MUL,           HTP_OP_ADD,
++    };
++    for (int i = 0; i < 10; ++i) {
++        if (n[i].opcode != ops[i] || !n[i].node) return false;
++    }
++    const auto * route = n[1].kparams<htp_softmax_kernel_params>();
++    const int64_t n_used = route->moe_k;
++    if (n_used == 0 || n[1].fused.size() != 5 || n[2].fused.size() != 2 || n[3].fused.size() != (size_t) n_used || n[4].fused.size() != 2) {
++        return false;
++    }
++    for (int i : { 0, 5, 6, 7, 8, 9 }) {
++        if (!n[i].fused.empty()) return false;
++    }
++    for (int i : { 0, 2, 3, 4, 5, 6 }) {
++        const auto * kp = n[i].kparams<htp_mm_kernel_params>();
++        if (kp->n_hmx || (i != 6 && kp->kernel_type != HTP_MM_KERNEL_HVX_QUANT_BLOCK && kp->kernel_type != HTP_MM_KERNEL_HVX_QUANT_ROW)) return false;
++    }
++    if (n[2].kparams<htp_mm_kernel_params>()->glu_op != HTP_OP_GLU_SWIGLU || n[4].kparams<htp_mm_kernel_params>()->glu_op != HTP_OP_GLU_SWIGLU ||
++        !n[3].kparams<htp_mm_kernel_params>()->mmid_reduce) {
++        return false;
++    }
++
++    // the tensors of the graph, see htp_match_hc_mix
++    const ggml_tensor * logits  = n[0].node;
++    const ggml_tensor * probs   = n[1].node;
++    const ggml_tensor * order   = n[1].fused[0];
++    const ggml_tensor * top_p   = n[1].fused[1];
++    const ggml_tensor * weights = n[1].fused[4];
++    const ggml_tensor * glu     = n[2].fused[1];
++    const ggml_tensor * down    = n[3].node;
++    const ggml_tensor * scaled  = n[3].fused[0];
++    const ggml_tensor * moe     = n[3].fused.back();
++    const ggml_tensor * s_glu   = n[4].fused[1];
++    const ggml_tensor * s_down  = n[5].node;
++    const ggml_tensor * s_logit = n[6].node;
++    const ggml_tensor * s_gate  = n[7].node;
++    const ggml_tensor * shared  = n[8].node;
++    const ggml_tensor * res     = n[9].node;
++    if (glu->op != GGML_OP_GLU || s_glu->op != GGML_OP_GLU) {
++        return false;
++    }
++    const ggml_tensor * gate   = glu->src[0];
++    const ggml_tensor * up     = glu->src[1];
++    const ggml_tensor * gate_s = s_glu->src[0];
++    const ggml_tensor * up_s   = s_glu->src[1];
++    if (!gate || !up || !gate_s || !up_s || gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID ||
++        gate_s->op != GGML_OP_MUL_MAT || up_s->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++
++    const ggml_tensor * x      = logits->src[1];
++    const ggml_tensor * router = logits->src[0];
++    const ggml_tensor * ids    = top_p->src[1];  // the first n_used of each row of order
++
++    const int64_t n_embd   = x->ne[0];
++    const int64_t n_tok    = x->ne[1];
++    const int64_t n_expert = router->ne[1];
++    const int64_t n_ff     = down->src[0]->ne[0];
++    const int64_t n_hvx    = htp_session_n_hvx(sess);
++    if (n_tok < 1 || n_tok > HTP_MOE_BLOCK_MAX_TOKENS || n_tok >= n_hvx || n_used > HTP_MOE_BLOCK_MAX_USED || n_expert > 256 ||
++        n_embd % (256 * n_hvx) != 0 || n_ff % 256 != 0 || n_ff % (64 * n_hvx) != 0 || n_embd % (2 * n_ff) != 0 || n_expert / 32 > 2 * n_hvx) {
++        return false;
++    }
++    for (int i : { 0, 2, 3, 4, 5 }) {
++        if (n[i].kparams<htp_mm_kernel_params>()->n_hvx != n_hvx) return false;
++    }
++    const auto has_shape = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
++        return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1;
++    };
++    if (!has_shape(x, n_embd, n_tok, 1) || !has_shape(router, n_embd, n_expert, 1) || !has_shape(logits, n_expert, n_tok, 1) ||
++        !has_shape(gate->src[0], n_embd, n_ff, n_expert) || !has_shape(up->src[0], n_embd, n_ff, n_expert) ||
++        !has_shape(gate->src[1], n_embd, 1, n_tok) || !has_shape(up->src[1], n_embd, 1, n_tok) ||
++        !has_shape(down->src[0], n_ff, n_embd, n_expert) || !has_shape(down->src[1], n_ff, n_used, n_tok) || !has_shape(moe, n_embd, n_tok, 1) ||
++        !has_shape(gate_s->src[0], n_embd, n_ff, 1) || !has_shape(up_s->src[0], n_embd, n_ff, 1) || !has_shape(s_down->src[0], n_ff, n_embd, 1) ||
++        !has_shape(s_down->src[1], n_ff, n_tok, 1) || !has_shape(s_logit->src[0], n_embd, 1, 1) || !has_shape(s_gate, 1, n_tok, 1) ||
++        !has_shape(shared, n_embd, n_tok, 1) || !has_shape(res, n_embd, n_tok, 1) || !ggml_is_contiguous(x) || !ggml_is_contiguous(res)) {
++        return false;
++    }
++
++    // the rounding of the separate ops: f32 for the choice of the experts, f16 for every activation
++    for (const ggml_tensor * t : { logits, probs, weights }) {
++        if (htp_effective_type(t) != GGML_TYPE_F32) return false;
++    }
++    for (const ggml_tensor * t : { x, gate, up, glu, down, moe, gate_s, up_s, s_glu, s_down, s_logit, s_gate, shared, res }) {
++        if (htp_effective_type(t) != GGML_TYPE_F16) return false;
++    }
++    for (const ggml_tensor * w : { gate->src[0], up->src[0], down->src[0], gate_s->src[0], up_s->src[0], s_down->src[0] }) {
++        if (w->type != GGML_TYPE_Q6_K || !ggml_hexagon_tensor_is_tiled(w)) return false;
++    }
++    const ggml_tensor * s_router = s_logit->src[0];
++    if ((router->type != GGML_TYPE_F32 && router->type != GGML_TYPE_F16) || !ggml_hexagon_tensor_is_tiled(router) ||
++        s_router->type != GGML_TYPE_F32 || ggml_hexagon_tensor_is_tiled(s_router) || ggml_hexagon_tensor_is_lowered_f16(s_router)) {
++        return false;
++    }
++
++    // who reads what. Nothing else sees the results in between
++    if (!htp_view_off0(gate->src[1], x) || !htp_view_off0(up->src[1], x) || gate_s->src[1] != x || up_s->src[1] != x || s_logit->src[1] != x ||
++        gate->src[2] != ids || up->src[2] != ids || down->src[2] != ids || shared->src[0] != s_down || res->src[0] != moe || res->src[1] != shared ||
++        !htp_only_read_through(graph, logits, { probs->src[0] }) || !htp_only_read_through(graph, weights, { scaled->src[1] }) ||
++        !htp_only_read_through(graph, order, { ids, gate->src[2], up->src[2], down->src[2] }, true) ||
++        !htp_only_read_through(graph, glu, { down->src[1] }) || !htp_only_read_through(graph, moe, { res->src[0] }) ||
++        !htp_only_read_through(graph, s_glu, { s_down->src[1] }) || !htp_only_read_through(graph, s_down, { shared->src[0] }) ||
++        !htp_only_read_through(graph, s_logit, { s_gate->src[0] }) || !htp_only_read_through(graph, s_gate, { shared->src[1] }) ||
++        !htp_only_read_through(graph, shared, { res->src[1] })) {
++        return false;
++    }
++
++    htp_moe_block_kernel_params kp {};
++    kp.n_hvx     = (uint32_t) n_hvx;
++    kp.n_tokens  = (uint32_t) n_tok;
++    kp.n_embd    = (uint32_t) n_embd;
++    kp.n_ff      = (uint32_t) n_ff;
++    kp.n_expert  = (uint32_t) n_expert;
++    kp.n_used    = (uint32_t) n_used;
++    kp.scale     = route->scale;
++    kp.clamp_min = route->moe_clamp_min;
++    kp.clamp_max = route->moe_clamp_max;
++    htp_moe_block_layout L;
++    htp_moe_block_layout_build(&L, &kp, HTP_TENSOR_TILE_SIZE_F16, HTP_TENSOR_TILE_SIZE_Q6_K, MOE_ROUTE_SLOT);
++    kp.vtcm_size = L.total;
++    if (L.total > htp_session_vtcm_size(sess) || L.n_down > HTP_MOE_BLOCK_MAX_DOWN) {
++        return false;
++    }
++
++    out         = htp_opnode(HTP_OP_MOE_BLOCK);
++    out.node    = logits;
++    out.fused   = { probs, glu, moe, s_glu, s_down, s_logit, s_gate, shared, res };
++    out.inputs  = { out.add_dummy(htp_tensor_lower_f16(x)), router, s_router, gate->src[0], up->src[0], down->src[0],
++                    gate_s->src[0], up_s->src[0], s_down->src[0] };
++    out.outputs = { out.add_dummy(htp_tensor_lower_f16(res)) };
++    out.set_kparams(kp);
++    return true;
++}
++
+ void htp_fusion_optimize_lowered(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
+-    if (!htp_fusion_enabled(HTP_FUSE_HC_MIX) || htp_session_mdev_count(sess) > 1) {
++    const bool hc_mix    = htp_fusion_enabled(HTP_FUSE_HC_MIX);
++    const bool moe_block = htp_fusion_enabled(HTP_FUSE_MOE_BLOCK) && !htp_session_cpu_moe(sess);
++    if ((!hc_mix && !moe_block) || htp_session_mdev_count(sess) > 1) {
+         return;
+     }
+     size_t n = 0;
+     for (size_t i = 0; i < nodes.size(); ++n) {
+-        htp_opnode mix;
+-        const bool match = i + 6 <= nodes.size() && htp_match_hc_mix(sess, graph, &nodes[i], mix);
+-        if (match) {
+-            nodes[n] = std::move(mix);
+-            i += 6;
++        const size_t left = nodes.size() - i;
++        htp_opnode   block;
++        size_t       len = 0;
++        if (hc_mix && left >= 6 && htp_match_hc_mix(sess, graph, &nodes[i], block)) {
++            len = 6;
++        } else if (moe_block && left >= 10 && htp_match_moe_block(sess, graph, &nodes[i], block)) {
++            len = 10;
++        }
++        if (len > 0) {
++            nodes[n] = std::move(block);
++            i += len;
+         } else {
+             if (n != i) {
+                 nodes[n] = std::move(nodes[i]);
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index cc75c647..a143435d 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -27,6 +27,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_LID_KEY_ROWS     = (1 << 21), // 2097152
+     HTP_FUSE_TOP_K_ROWS       = (1 << 22), // 4194304
+     HTP_FUSE_HC_MIX           = (1 << 23), // 8388608
++    HTP_FUSE_MOE_BLOCK        = (1 << 24), // 16777216
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index d7d9931d..c433e69b 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -13,6 +13,7 @@
+ #include "htp/glu-ops.h"
+ #include "htp/lightning-indexer-ops.h"
+ #include "htp/matmul-ops.h"
++#include "htp/moe-block-ops.h"
+ #include "htp/pad-ops.h"
+ #include "htp/repeat-ops.h"
+ #include "htp/roll-ops.h"
+@@ -49,6 +50,7 @@ std::string htp_opnode::name() const {
+         }
+         case HTP_OP_MUL_MAT_ID_NX:  return "MUL_MAT_ID_NX";
+         case HTP_OP_HC_MIX:         return "HC_MIX";
++        case HTP_OP_MOE_BLOCK:      return "MOE_BLOCK";
+         case HTP_OP_ADD:
+         case HTP_OP_SUB:
+         case HTP_OP_MUL:
+@@ -236,6 +238,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
+         const auto * kparams = node.kparams<htp_hc_mix_kernel_params>();
+         snprintf(str, max_size, "nhvx %u tok %u lo %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens,
+                  (unsigned int) kparams->n_lo, (unsigned int) kparams->vtcm_size);
++    } else if (node.opcode == HTP_OP_MOE_BLOCK) {
++        const auto * kparams = node.kparams<htp_moe_block_kernel_params>();
++        snprintf(str, max_size, "nhvx %u tok %u experts %u of %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens,
++                 (unsigned int) kparams->n_used, (unsigned int) kparams->n_expert, (unsigned int) kparams->vtcm_size);
+     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
+         const auto * kparams = node.kparams<htp_lid_kernel_params>();
+         snprintf(str, max_size, "%s nhvx %u tok %u bc %u vtcm %u",
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+index dd0671cc..3473abc4 100644
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -55,6 +55,8 @@ add_library(${HTP_LIB} SHARED
+     upscale-ops.c
+     allreduce-ops.c
+     dsv4-hc-ops.c
++    moe-block-ops.c
++    hvx-mm-kernels-q6k.c
+     lightning-indexer-ops.c
+ )
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/argsort-ops.c b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+index 8ed847d5..ed3fa032 100644
+--- a/ggml/src/ggml-hexagon/htp/argsort-ops.c
++++ b/ggml/src/ggml-hexagon/htp/argsort-ops.c
+@@ -1812,7 +1812,6 @@ int op_top_k(struct htp_ops_context * octx) {
+ // ---------------------------------------------------------------------------------------------
+ void htp_softmax_row_nomask(uint8_t * work, uint8_t * dst, const uint8_t * src, uint32_t ne00, float scale, int src_f16, int dst_f16);
+ 
+-#define MOE_ROUTE_SLOT 1024u  // bytes per buffer (256 x f32)
+ 
+ struct htp_moe_route_ctx {
+     struct htp_ops_context *                 octx;
+@@ -1824,6 +1823,98 @@ struct htp_moe_route_ctx {
+     uint32_t                                 stage_stride;
+ };
+ 
++// One row of the fused router: ids of the ne00 experts by falling probability in idx, weights of the first kp->moe_k of them in wout.
++// All buffers have MOE_ROUTE_SLOT bytes.
++void htp_moe_route_row(const struct htp_softmax_kernel_params * kp, uint32_t ne00, bool w_f16, const uint8_t * in, uint8_t * work,
++                       uint8_t * probs, uint8_t * vals, uint8_t * idx, uint8_t * wout) {
++    const uint32_t k     = kp->moe_k;
++    const int      s_f16 = kp->src0_f16;
++    const int      p_f16 = kp->dst_f16;
++    const uint32_t p_row = ne00 * (p_f16 ? 2 : 4);
++
++    const HVX_Vector nan_inf_mask = Q6_V_vsplat_R(0x7f800000);
++
++    htp_softmax_row_nomask(work, probs, in, ne00, kp->scale, s_f16, p_f16);
++
++    // argsort (descending) on a copy of the rounded probabilities, same path as op_argsort
++    {
++        const HVX_Vector * restrict vs = (const HVX_Vector *) probs;
++        HVX_Vector * restrict       vd = (HVX_Vector *) vals;
++        for (uint32_t i = 0; i < (p_row + 127) / 128; i++) {
++            vd[i] = vs[i];
++        }
++    }
++    if (p_f16) {
++        sort_unpack_f16_to_f32_inplace((float *) vals, ne00);
++    }
++    switch (ne00) {
++        case 32:  sort32_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
++        case 64:  sort64_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
++        case 128: sort128_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
++        default:  sort256_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
++    }
++
++    // gather top-k, sum (rounded to the intermediate type), clamp, divide
++    // read idx/probs through vector loads + vextract (HVX-written VTCM; avoid scalar loads of it)
++    const HVX_Vector idv = *(const HVX_Vector *) idx;
++    float w[32];
++    float sum = 0.0f;
++    for (uint32_t j = 0; j < k; j++) {
++        const uint32_t id = (uint32_t) Q6_R_vextract_VR(idv, j * 4);
++        union { uint32_t u; float f; } cv;
++        if (p_f16) {
++            const HVX_Vector pv = ((const HVX_Vector *) probs)[id / 64];
++            const uint32_t   b  = Q6_R_vextract_VR(pv, (id % 64) / 2 * 4);
++            const uint16_t   h  = (id & 1) ? (uint16_t) (b >> 16) : (uint16_t) b;
++            __fp16 hf; memcpy(&hf, &h, 2);
++            cv.f = (float) hf;
++        } else {
++            cv.u = Q6_R_vextract_VR(((const HVX_Vector *) probs)[id / 32], (id % 32) * 4);
++        }
++        w[j] = cv.f;
++    }
++    HVX_Vector wvec = Q6_V_vzero();
++    for (int j = (int) k - 1; j >= 0; j--) {
++        union { float f; uint32_t u; } cw = { .f = w[j] };
++        wvec = Q6_Vw_vinsert_VwR(Q6_V_vror_VR(wvec, 124), cw.u);
++    }
++    // sum exactly like SUM_ROWS (qf32 accumulate + qf32 tree reduce; f16 rows go through the shuffled widen)
++    {
++        HVX_Vector acc = Q6_V_vzero();
++        if (p_f16) {
++            const HVX_VectorPair pw = hvx_vec_f16_to_f32_shuff(hvx_vec_f32_to_f16(wvec, Q6_V_vzero()));
++            acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_lo_W(pw));
++            acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_hi_W(pw));
++        } else {
++            acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, wvec);
++        }
++        sum = hvx_vec_get_f32(Q6_Vsf_equals_Vqf32(hvx_vec_reduce_sum_qf32(acc)));
++    }
++    if (p_f16) {
++        sum = fminf(fmaxf(sum, -65504.0f), 65504.0f);
++        sum = (float) (__fp16) sum;
++    }
++    float c = fminf(fmaxf(sum, kp->moe_clamp_min), kp->moe_clamp_max);
++    if (p_f16) {
++        c = (float) (__fp16) c;
++    }
++
++    HVX_Vector q = hvx_vec_mul_f32_f32(wvec, hvx_vec_inverse_f32_guard(hvx_vec_splat_f32(c), nan_inf_mask));
++    if (w_f16) {
++        const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
++        const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
++        const HVX_Vector inf     = hvx_vec_splat_f32(INFINITY);
++        const HVX_VectorPred finite = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(q));
++        const HVX_VectorPred high   = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(q, max_f16));
++        const HVX_VectorPred low    = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, q));
++        q = Q6_V_vmux_QVV(high, max_f16, q);
++        q = Q6_V_vmux_QVV(low,  min_f16, q);
++        *(HVX_Vector *) wout = hvx_vec_f32_to_f16(q, Q6_V_vzero());
++    } else {
++        *(HVX_Vector *) wout = q;
++    }
++}
++
+ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
+     (void) n;
+     const struct htp_moe_route_ctx * mc = (const struct htp_moe_route_ctx *) data;
+@@ -1842,11 +1933,8 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+ 
+     const uint32_t ne00   = src0->ne[0];
+     const uint32_t k      = kp->moe_k;
+-    const int      s_f16  = kp->src0_f16;
+-    const int      p_f16  = kp->dst_f16;
+-    const int      w_f16  = (d_w->type == HTP_TYPE_F16);
+-    const uint32_t s_row  = ne00 * (s_f16 ? 2 : 4);
+-    const uint32_t p_row  = ne00 * (p_f16 ? 2 : 4);
++    const bool     w_f16  = d_w->type == HTP_TYPE_F16;
++    const uint32_t s_row  = ne00 * (kp->src0_f16 ? 2 : 4);
+     const uint32_t w_row  = k * (w_f16 ? 2 : 4);
+ 
+     uint8_t * base  = mc->vtcm + (size_t) ith * 6 * MOE_ROUTE_SLOT;
+@@ -1860,8 +1948,6 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+     dma_queue * dma_q = th->dma_q;
+     struct htp_thread_trace * tr = th->trace;
+ 
+-    const HVX_Vector nan_inf_mask = Q6_V_vsplat_R(0x7f800000);
+-
+     for (uint32_t r = r0; r < r1; r++) {
+         if (mc->stage) {
+             in = (uint8_t *) mc->stage + (size_t) r * mc->stage_stride;
+@@ -1872,85 +1958,7 @@ static void htp_moe_route_job(const htp_thread_t * th, unsigned int n, unsigned
+ 
+         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+ 
+-        htp_softmax_row_nomask(work, probs, in, ne00, kp->scale, s_f16, p_f16);
+-
+-        // argsort (descending) on a copy of the rounded probabilities, same path as op_argsort
+-        {
+-            const HVX_Vector * restrict vs = (const HVX_Vector *) probs;
+-            HVX_Vector * restrict       vd = (HVX_Vector *) vals;
+-            for (uint32_t i = 0; i < (p_row + 127) / 128; i++) {
+-                vd[i] = vs[i];
+-            }
+-        }
+-        if (p_f16) {
+-            sort_unpack_f16_to_f32_inplace((float *) vals, ne00);
+-        }
+-        switch (ne00) {
+-            case 32:  sort32_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
+-            case 64:  sort64_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC);  break;
+-            case 128: sort128_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
+-            default:  sort256_f32_hvx(vals, idx, GGML_SORT_ORDER_DESC); break;
+-        }
+-
+-        // gather top-k, sum (rounded to the intermediate type), clamp, divide
+-        // read idx/probs through vector loads + vextract (HVX-written VTCM; avoid scalar loads of it)
+-        const HVX_Vector idv = *(const HVX_Vector *) idx;
+-        float w[32];
+-        float sum = 0.0f;
+-        for (uint32_t j = 0; j < k; j++) {
+-            const uint32_t id = (uint32_t) Q6_R_vextract_VR(idv, j * 4);
+-            union { uint32_t u; float f; } cv;
+-            if (p_f16) {
+-                const HVX_Vector pv = ((const HVX_Vector *) probs)[id / 64];
+-                const uint32_t   b  = Q6_R_vextract_VR(pv, (id % 64) / 2 * 4);
+-                const uint16_t   h  = (id & 1) ? (uint16_t) (b >> 16) : (uint16_t) b;
+-                __fp16 hf; memcpy(&hf, &h, 2);
+-                cv.f = (float) hf;
+-            } else {
+-                cv.u = Q6_R_vextract_VR(((const HVX_Vector *) probs)[id / 32], (id % 32) * 4);
+-            }
+-            w[j] = cv.f;
+-        }
+-        HVX_Vector wvec = Q6_V_vzero();
+-        for (int j = (int) k - 1; j >= 0; j--) {
+-            union { float f; uint32_t u; } cw = { .f = w[j] };
+-            wvec = Q6_Vw_vinsert_VwR(Q6_V_vror_VR(wvec, 124), cw.u);
+-        }
+-        // sum exactly like SUM_ROWS (qf32 accumulate + qf32 tree reduce; f16 rows go through the shuffled widen)
+-        {
+-            HVX_Vector acc = Q6_V_vzero();
+-            if (p_f16) {
+-                const HVX_VectorPair pw = hvx_vec_f16_to_f32_shuff(hvx_vec_f32_to_f16(wvec, Q6_V_vzero()));
+-                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_lo_W(pw));
+-                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, Q6_V_hi_W(pw));
+-            } else {
+-                acc = Q6_Vqf32_vadd_Vqf32Vsf(acc, wvec);
+-            }
+-            sum = hvx_vec_get_f32(Q6_Vsf_equals_Vqf32(hvx_vec_reduce_sum_qf32(acc)));
+-        }
+-        if (p_f16) {
+-            sum = fminf(fmaxf(sum, -65504.0f), 65504.0f);
+-            sum = (float) (__fp16) sum;
+-        }
+-        float c = fminf(fmaxf(sum, kp->moe_clamp_min), kp->moe_clamp_max);
+-        if (p_f16) {
+-            c = (float) (__fp16) c;
+-        }
+-
+-        HVX_Vector q = hvx_vec_mul_f32_f32(wvec, hvx_vec_inverse_f32_guard(hvx_vec_splat_f32(c), nan_inf_mask));
+-        if (w_f16) {
+-            const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+-            const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+-            const HVX_Vector inf     = hvx_vec_splat_f32(INFINITY);
+-            const HVX_VectorPred finite = Q6_Q_vcmp_gt_VsfVsf(inf, hvx_vec_abs_f32(q));
+-            const HVX_VectorPred high   = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(q, max_f16));
+-            const HVX_VectorPred low    = Q6_Q_and_QQ(finite, Q6_Q_vcmp_gt_VsfVsf(min_f16, q));
+-            q = Q6_V_vmux_QVV(high, max_f16, q);
+-            q = Q6_V_vmux_QVV(low,  min_f16, q);
+-            *(HVX_Vector *) wout = hvx_vec_f32_to_f16(q, Q6_V_vzero());
+-        } else {
+-            *(HVX_Vector *) wout = q;
+-        }
++        htp_moe_route_row(kp, ne00, w_f16, in, work, probs, vals, idx, wout);
+ 
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/argsort-ops.h b/ggml/src/ggml-hexagon/htp/argsort-ops.h
+index d7319b88..267b05a6 100644
+--- a/ggml/src/ggml-hexagon/htp/argsort-ops.h
++++ b/ggml/src/ggml-hexagon/htp/argsort-ops.h
+@@ -246,4 +246,11 @@ static_assert(sizeof(struct htp_sort_kernel_params) <= 128, "htp_sort_kernel_par
+ _Static_assert(sizeof(struct htp_sort_kernel_params) <= 128, "htp_sort_kernel_params is too large for kernel_params blob");
+ #endif
+ 
++#define MOE_ROUTE_SLOT 1024u  // bytes per buffer of a router row (256 x f32)
++
++struct htp_softmax_kernel_params;
++
++void htp_moe_route_row(const struct htp_softmax_kernel_params * kp, uint32_t ne00, bool w_f16, const uint8_t * in, uint8_t * work,
++                       uint8_t * probs, uint8_t * vals, uint8_t * idx, uint8_t * wout);
++
+ #endif // HTP_ARGSORT_OPS_H
+diff --git a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
+index ea85cd3e..ffef75d7 100644
+--- a/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
++++ b/ggml/src/ggml-hexagon/htp/dsv4-hc-ops.c
+@@ -1133,8 +1133,6 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
+ 
+ _Static_assert(HTP_HC_MIX_ACT_REC == Q6K_ACT_REC, "HC_MIX activation records");
+ 
+-typedef void (*hc_mix_dot_fn_t)(uint32_t n_kt, const uint8_t * w, const uint8_t * const * acts, uint8_t * dst, size_t stride);
+-
+ struct hc_mix_context {
+     struct htp_ops_context * octx;
+     const struct htp_hc_mix_kernel_params * kparams;
+@@ -1148,43 +1146,10 @@ struct hc_mix_context {
+     float     norm_scale;
+     float     lo_scale;
+     float     lo_bias;
+-    hc_mix_dot_fn_t dot;
++    q6k_dot_fn_t dot;
+     atomic_uint     sync[3];  // threads that are done with step 1, 2, 3
+ };
+ 
+-static inline void hc_mix_sync(atomic_uint * done, uint32_t nth) {
+-    atomic_fetch_add_explicit(done, 1, memory_order_acq_rel);
+-    while (atomic_load_explicit(done, memory_order_acquire) < nth) {
+-        hex_pause();
+-    }
+-}
+-
+-// two vectors of f32 to one of f16, as hvx_tiled_store_row_f16_none
+-static inline HVX_Vector hc_mix_f32_to_f16(HVX_Vector v0, HVX_Vector v1) {
+-    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
+-    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
+-    v0 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v0));
+-    v1 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v1));
+-    return hvx_vec_f32_to_f16(v0, v1);
+-}
+-
+-// n_kt tiles of one tile row: a vector of f32 sums per token
+-#define DEFINE_HC_MIX_DOT(NC)                                                                                                  \
+-static __attribute__((noinline)) void hc_mix_dot_##NC(uint32_t n_kt, const uint8_t * w, const uint8_t * const * acts,          \
+-                                                      uint8_t * dst, size_t stride) {                                          \
+-    HVX_Vector out[NC];                                                                                                        \
+-    q6k_dot(n_kt, NC, w, acts, out);                                                                                           \
+-    _Pragma("unroll")                                                                                                          \
+-    for (int c = 0; c < NC; c++) {                                                                                             \
+-        *(HVX_Vector *) (dst + c * stride) = out[c];                                                                           \
+-    }                                                                                                                          \
+-}
+-
+-DEFINE_HC_MIX_DOT(1)
+-DEFINE_HC_MIX_DOT(2)
+-DEFINE_HC_MIX_DOT(3)
+-DEFINE_HC_MIX_DOT(4)
+-
+ // k slice i of tile row r of down
+ static inline uint32_t hc_mix_down_tile(const struct hc_mix_context * c, uint32_t nth, uint32_t r, uint32_t i, uint32_t * n) {
+     const uint32_t n_kt = HTP_HC_MIX_STREAMS * c->kparams->n_embd / 32;
+@@ -1268,7 +1233,7 @@ static __attribute__((noinline)) void hc_mix_lo(const struct hc_mix_context * c,
+                 sum[j] = hvx_vec_add_f32_f32(sum[j], part[i * kp->n_tokens * n_tr + r1]);
+             }
+         }
+-        *(HVX_Vector *) (raw + (r - tr0) * 64) = hc_mix_f32_to_f16(sum[0], sum[1]);
++        *(HVX_Vector *) (raw + (r - tr0) * 64) = q6k_sums_to_f16(sum[0], sum[1]);
+     }
+     hvx_scale_offset_f16_aa(scaled, raw, (tr1 - tr0) * 32, c->lo_scale, c->lo_bias);
+ 
+@@ -1345,7 +1310,7 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+         q6k_quantize_blocks_f16((const __fp16 *) xn, rec, kp->n_embd / HTP_HC_MIX_BLOCK);
+         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);
+     }
+-    hc_mix_sync(&c->sync[0], nth);
++    hex_sync(&c->sync[0], nth);
+ 
+     hc_mix_prefetch(c, nth, ith, 0);
+     for (uint32_t i = 0; i < nth; i++) {
+@@ -1357,14 +1322,14 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+             hc_mix_down(c, q, tr, nth, r, i, true, tmp);
+         }
+     }
+-    hc_mix_sync(&c->sync[1], nth);
++    hex_sync(&c->sync[1], nth);
+ 
+     const uint32_t n_jobs = n_tok * ((n_tr + 3) / 4);
+     for (uint32_t j = ith; j < n_jobs; j += nth) {
+         const uint32_t tr0 = j / n_tok * 4;
+         hc_mix_lo(c, nth, j % n_tok, tr0, MIN(tr0 + 4, n_tr));
+     }
+-    hc_mix_sync(&c->sync[2], nth);
++    hex_sync(&c->sync[2], nth);
+ 
+     const uint8_t * acts[HTP_HC_MIX_MAX_TOKENS];
+     for (uint32_t t = 0; t < n_tok; t++) {
+@@ -1378,7 +1343,7 @@ static void hc_mix_thread(const htp_thread_t * th, unsigned int nth, unsigned in
+             c->dot(n_ku, w, acts, (uint8_t *) tmp, 256);
+             c->dot(n_ku, w + n_ku * tile, acts, (uint8_t *) (tmp + 1), 256);
+             for (uint32_t t = 0; t < n_tok; t++) {
+-                *(HVX_Vector *) (v_gate + (t * HTP_HC_MIX_STREAMS + s) * row + r * 64) = hc_mix_f32_to_f16(tmp[2 * t], tmp[2 * t + 1]);
++                *(HVX_Vector *) (v_gate + (t * HTP_HC_MIX_STREAMS + s) * row + r * 64) = q6k_sums_to_f16(tmp[2 * t], tmp[2 * t + 1]);
+             }
+             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, n_tr + s * n_rec + r);
+         }
+@@ -1406,8 +1371,6 @@ int op_hc_mix(struct htp_ops_context * octx) {
+     const struct htp_tensor * up    = octx->src[3];
+     struct htp_context * ctx = octx->ctx;
+ 
+-    static const hc_mix_dot_fn_t dot_fns[HTP_HC_MIX_MAX_TOKENS] = { hc_mix_dot_1, hc_mix_dot_2, hc_mix_dot_3, hc_mix_dot_4 };
+-
+     const uint32_t n_tok = kparams->n_tokens;
+     if (n_tok == 0 || n_tok > HTP_HC_MIX_MAX_TOKENS || ctx->mdev.count > 1 || !htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+         return HTP_STATUS_INVAL_PARAMS;
+@@ -1421,7 +1384,7 @@ int op_hc_mix(struct htp_ops_context * octx) {
+         .octx    = octx,
+         .kparams = kparams,
+         .vtcm    = (uint8_t *) ctx->vtcm_base,
+-        .dot     = dot_fns[n_tok - 1],
++        .dot     = q6k_dot_fns[n_tok - 1],
+     };
+     htp_hc_mix_layout_build(&c.L, kparams, HTP_TENSOR_TILE_SIZE_Q6_K);
+     if (c.L.total > ctx->vtcm_size) {
+diff --git a/ggml/src/ggml-hexagon/htp/hex-utils.h b/ggml/src/ggml-hexagon/htp/hex-utils.h
+index af3a938a..3fbf7db3 100644
+--- a/ggml/src/ggml-hexagon/htp/hex-utils.h
++++ b/ggml/src/ggml-hexagon/htp/hex-utils.h
+@@ -1,6 +1,7 @@
+ #ifndef HEX_UTILS_H
+ #define HEX_UTILS_H
+ 
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <qurt_memory.h>
+@@ -79,4 +80,12 @@ static inline void hex_pause() {
+     asm volatile(" pause(#255)\n");
+ }
+ 
++// Returns when nth threads have called it with the same counter, which starts at 0
++static inline void hex_sync(atomic_uint * done, uint32_t nth) {
++    atomic_fetch_add_explicit(done, 1, memory_order_acq_rel);
++    while (atomic_load_explicit(done, memory_order_acquire) < nth) {
++        hex_pause();
++    }
++}
++
+ #endif /* HEX_UTILS_H */
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 92f7c148..0f9443f1 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -135,6 +135,7 @@ enum htp_op_code {
+     HTP_OP_TIMESTEP_EMBEDDING,
+     HTP_OP_MUL_MAT_NX_GLU,
+     HTP_OP_HC_MIX,
++    HTP_OP_MOE_BLOCK,
+     HTP_OP_INVALID
+ };
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.c b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.c
+new file mode 100644
+index 00000000..eec2f6fa
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.c
+@@ -0,0 +1,24 @@
++#include "hvx-mm-kernels-q6k.h"
++
++#define DEFINE_Q6K_DOT(NAME, NC, TILED)                                                                                        \
++static void NAME(uint32_t nt, const uint8_t * w, const uint8_t * const * acts, uint8_t * dst, size_t stride) {                 \
++    HVX_Vector out[NC];                                                                                                        \
++    q6k_dot_round(nt, NC, TILED, w, acts, out);                                                                                \
++    _Pragma("unroll")                                                                                                          \
++    for (int c = 0; c < NC; c++) {                                                                                             \
++        *(HVX_Vector *) (dst + c * stride) = out[c];                                                                           \
++    }                                                                                                                          \
++}
++
++DEFINE_Q6K_DOT(q6k_dot_1, 1, false)
++DEFINE_Q6K_DOT(q6k_dot_2, 2, false)
++DEFINE_Q6K_DOT(q6k_dot_3, 3, false)
++DEFINE_Q6K_DOT(q6k_dot_4, 4, false)
++
++DEFINE_Q6K_DOT(q6k_dot_tiled_1, 1, true)
++DEFINE_Q6K_DOT(q6k_dot_tiled_2, 2, true)
++DEFINE_Q6K_DOT(q6k_dot_tiled_3, 3, true)
++DEFINE_Q6K_DOT(q6k_dot_tiled_4, 4, true)
++
++const q6k_dot_fn_t q6k_dot_fns[4]       = { q6k_dot_1, q6k_dot_2, q6k_dot_3, q6k_dot_4 };
++const q6k_dot_fn_t q6k_dot_tiled_fns[4] = { q6k_dot_tiled_1, q6k_dot_tiled_2, q6k_dot_tiled_3, q6k_dot_tiled_4 };
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
+index 06fabaeb..98d9800a 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-q6k.h
+@@ -17,8 +17,8 @@
+ 
+ #define Q6K_ACT_REC 64
+ 
+-// a: 128 k, d01/d23: d of the blocks of 32 k, one per half vector
+-static inline void q6k_act_store(HVX_Vector a, HVX_Vector d01_hf, HVX_Vector d23_hf, uint8_t * restrict y) {
++// a: 128 k, d01/d23: d of the blocks of 32 k, one per half vector. Records 0 and 1 in the low vector, 2 and 3 in the high one
++static inline HVX_VectorPair q6k_act_pack(HVX_Vector a, HVX_Vector d01_hf, HVX_Vector d23_hf) {
+     static const uint8_t __attribute__((aligned(128))) word_of_block[128] = {
+         0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+         0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+@@ -40,20 +40,31 @@ static inline void q6k_act_store(HVX_Vector a, HVX_Vector d01_hf, HVX_Vector d23
+     const HVX_Vector     d   = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), Q6_V_lo_W(d01), Q6_V_hi_W(d01)),
+                                                                Q6_V_vmux_QVV(Q6_Q_vsetq_R(96), Q6_V_lo_W(d23), Q6_V_hi_W(d23)));
+ 
+-    const HVX_Vector     h = Q6_V_vmux_QVV(q0, s, Q6_V_vmux_QVV(q1, Q6_V_vror_VR(s, 12), d));
+-    const HVX_VectorPair w = Q6_W_vshuff_VVR(h, a, -32);
+-    ((HVX_Vector *) y)[0]  = Q6_V_lo_W(w);
+-    ((HVX_Vector *) y)[1]  = Q6_V_hi_W(w);
++    const HVX_Vector h = Q6_V_vmux_QVV(q0, s, Q6_V_vmux_QVV(q1, Q6_V_vror_VR(s, 12), d));
++    return Q6_W_vshuff_VVR(h, a, -32);
+ }
+ 
+ // 128 k, same rounding as quantize_block_f16_q8_0_tiled
+-static inline void q6k_quantize_block_hf(HVX_Vector x01, HVX_Vector x23, HVX_Vector max01, HVX_Vector max23, uint8_t * restrict y) {
++static inline HVX_VectorPair q6k_quantize_hf(HVX_Vector x01, HVX_Vector x23, HVX_Vector max01, HVX_Vector max23) {
+     const HVX_Vector r127 = Q6_Vh_vsplat_R(0x2008);  // 1.0 / 127.0
+     const HVX_Vector d01  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(max01, r127));
+     const HVX_Vector d23  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(max23, r127));
+     const HVX_Vector v01  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x01, hvx_vec_inverse_f16(d01)));
+     const HVX_Vector v23  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x23, hvx_vec_inverse_f16(d23)));
+-    q6k_act_store(Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(v23), hvx_vec_i16_from_hf_rnd_sat(v01)), d01, d23, y);
++    return q6k_act_pack(Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(v23), hvx_vec_i16_from_hf_rnd_sat(v01)), d01, d23);
++}
++
++static inline void q6k_quantize_block_hf(HVX_Vector x01, HVX_Vector x23, HVX_Vector max01, HVX_Vector max23, uint8_t * restrict y) {
++    const HVX_VectorPair w = q6k_quantize_hf(x01, x23, max01, max23);
++    ((HVX_Vector *) y)[0]  = Q6_V_lo_W(w);
++    ((HVX_Vector *) y)[1]  = Q6_V_hi_W(w);
++}
++
++// two times 64 k, from different rows
++static inline void q6k_quantize_halves_f16(HVX_Vector x0, HVX_Vector x1, uint8_t * restrict y0, uint8_t * restrict y1) {
++    const HVX_VectorPair w = q6k_quantize_hf(x0, x1, hvx_vec_reduce_abs_max_half_f16(x0), hvx_vec_reduce_abs_max_half_f16(x1));
++    *(HVX_Vector *) y0 = Q6_V_lo_W(w);
++    *(HVX_Vector *) y1 = Q6_V_hi_W(w);
+ }
+ 
+ static inline void q6k_quantize_block_f16(const __fp16 * restrict x, uint8_t * restrict y) {
+@@ -113,7 +124,7 @@ static __attribute__((noinline)) void q6k_quantize_4_blocks_f16(const __fp16 * r
+         const HVX_Vector     v1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx[2 * b + 1], Q6_V_hi_W(i)));
+         const HVX_Vector     a  = Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(v1), hvx_vec_i16_from_hf_rnd_sat(v0));
+ 
+-        // as in q6k_act_store
++        // as in q6k_act_pack
+         HVX_Vector s = Q6_Vw_vrmpy_VbVb(a, ones);
+         s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 4));
+         s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 8));
+@@ -150,17 +161,27 @@ static inline void q6k_quantize_block_f32(const float * restrict x, uint8_t * re
+     q6k_quantize_block_hf(q6k_f32_to_f16(vx[0], vx[1]), q6k_f32_to_f16(vx[2], vx[3]), q6k_f32_to_f16(m0, m1), q6k_f32_to_f16(m2, m3), y);
+ }
+ 
++// two vectors of f32 sums to one of f16, as hvx_tiled_store_row_f16_none
++static inline HVX_Vector q6k_sums_to_f16(HVX_Vector v0, HVX_Vector v1) {
++    const HVX_Vector max_f16 = hvx_vec_splat_f32(65504.0f);
++    const HVX_Vector min_f16 = hvx_vec_splat_f32(-65504.0f);
++    v0 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v0));
++    v1 = Q6_Vsf_vmax_VsfVsf(min_f16, Q6_Vsf_vmin_VsfVsf(max_f16, v1));
++    return hvx_vec_f32_to_f16(v0, v1);
++}
++
+ // nc rows of activations y against nt tiles (32 rows of weights x 32 k each). The integer sums of a tile are scaled while the next tile is
+ // unpacked and multiplied: the chain from an integer sum to the accumulator is long, and nothing else would run meanwhile.
+-static inline __attribute__((always_inline)) void q6k_dot(const uint32_t nt, const int nc, const uint8_t * restrict x,
+-                                                          const uint8_t * restrict const * y, HVX_Vector * restrict out) {
++// tiled: round every product and sum to f32, as tiled_vec_dot_q6_k does.
++static inline __attribute__((always_inline)) void q6k_dot_round(const uint32_t nt, const int nc, const bool tiled, const uint8_t * restrict x,
++                                                                const uint8_t * restrict const * y, HVX_Vector * restrict out) {
+     const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0f);
+     const HVX_Vector m30 = Q6_Vb_vsplat_R(0x30);
+     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
+     const HVX_Vector * restrict v = (const HVX_Vector *) x;
+     const uint8_t * restrict p[4];
+ 
+-    HVX_Vector acc[4];           // qf32
++    HVX_Vector acc[4];           // qf32, f32 if tiled
+     HVX_Vector lo[4], hi[4];     // sums over k 0..15 and k 16..31 of the previous tile
+     int32_t    d[4];             // its activation scale
+     HVX_Vector sl = Q6_V_vzero(), sh = Q6_V_vzero();  // its weight scales
+@@ -174,12 +195,16 @@ static inline __attribute__((always_inline)) void q6k_dot(const uint32_t nt, con
+ 
+     #define Q6K_SCALE(c) Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(                                         \
+         Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(lo[c]), sl), Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(hi[c]), sh))), Q6_V_vsplat_R(d[c]))
++    // the products of two scales are exact
++    #define Q6K_SCALE_TILED(c) hvx_vec_add_f32_f32(                                                                                 \
++        hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(lo[c]), hvx_vec_mul_f32_f32(sl, Q6_V_vsplat_R(d[c]))),                                 \
++        hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(hi[c]), hvx_vec_mul_f32_f32(sh, Q6_V_vsplat_R(d[c]))))
+ 
+     #pragma clang loop unroll(disable)
+     for (uint32_t t = 0; t < nt; t++) {
+         #pragma unroll
+         for (int c = 0; c < nc; c++) {
+-            acc[c] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[c], Q6K_SCALE(c));
++            acc[c] = tiled ? hvx_vec_add_f32_f32(acc[c], Q6K_SCALE_TILED(c)) : Q6_Vqf32_vadd_Vqf32Vqf32(acc[c], Q6K_SCALE(c));
+         }
+ 
+         // low nibbles in v[0..3], the two high bits of 4 k-groups each in v[4] and v[5], see unpack_q6_k_group
+@@ -192,7 +217,7 @@ static inline __attribute__((always_inline)) void q6k_dot(const uint32_t nt, con
+         const HVX_Vector w5 = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(v[2], 4), Q6_V_vand_VV(Q6_Vw_vasl_VwR(h1, 2),   m30));
+         const HVX_Vector w6 = Q6_V_vor_VV(Q6_V_vand_VV(v[3], m0f),   Q6_V_vand_VV(h1,                      m30));
+         const HVX_Vector w7 = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(v[3], 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(h1, 2), m30));
+-        const HVX_VectorPair s = Q6_Wqf32_vmpy_VhfVhf(v[6], one);  // even rows, odd rows
++        const HVX_VectorPair s = tiled ? hvx_vec_f16_to_f32_shuff(v[6]) : Q6_Wqf32_vmpy_VhfVhf(v[6], one);  // even rows, odd rows
+         v += 7;
+ 
+         #pragma unroll
+@@ -212,16 +237,29 @@ static inline __attribute__((always_inline)) void q6k_dot(const uint32_t nt, con
+             p[c] += Q6K_ACT_REC;
+         }
+ 
+-        const HVX_VectorPair sf = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(s)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(s)), -4);
++        const HVX_VectorPair sf = tiled ? Q6_W_vshuff_VVR(Q6_V_hi_W(s), Q6_V_lo_W(s), -4)
++                                        : Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(s)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(s)), -4);
+         sl = Q6_V_lo_W(sf);
+         sh = Q6_V_hi_W(sf);
+     }
+ 
+     #pragma unroll
+     for (int c = 0; c < nc; c++) {
+-        out[c] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(acc[c], Q6K_SCALE(c)));
++        out[c] = tiled ? hvx_vec_add_f32_f32(acc[c], Q6K_SCALE_TILED(c))
++                       : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(acc[c], Q6K_SCALE(c)));
+     }
++    #undef Q6K_SCALE_TILED
+     #undef Q6K_SCALE
+ }
+ 
++static inline __attribute__((always_inline)) void q6k_dot(const uint32_t nt, const int nc, const uint8_t * restrict x,
++                                                          const uint8_t * restrict const * y, HVX_Vector * restrict out) {
++    q6k_dot_round(nt, nc, false, x, y, out);
++}
++
++// The same as functions for 1, 2, 3 and 4 rows of activations: a vector of f32 sums per row, at a distance of stride bytes
++typedef void (*q6k_dot_fn_t)(uint32_t nt, const uint8_t * w, const uint8_t * const * acts, uint8_t * dst, size_t stride);
++extern const q6k_dot_fn_t q6k_dot_fns[4];
++extern const q6k_dot_fn_t q6k_dot_tiled_fns[4];
++
+ #endif // HVX_MM_KERNELS_Q6K_H
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+index ef4c9e84..ff527629 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+@@ -501,25 +501,6 @@ static void quantize_row_f16_q8_1_s16_tiled(const __fp16 * restrict x, uint8_t *
+     }
+ }
+ 
+-static inline void quantize_half_f16_tiled_splat(HVX_Vector v_src, HVX_Vector * restrict dst) {
+-    static const uint8_t __attribute__((aligned(128))) repl[128] = {
+-        0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x40, 0x40, 0x40, 0x40, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+-    };
+-    HVX_Vector v_repl_ctrl = *(const HVX_Vector *) repl;
+-
+-    #pragma unroll(4)
+-    for (int cp = 0; cp < 32; cp++) {
+-        dst[cp] = Q6_V_vdelta_VV(cp == 0 ? v_src : Q6_V_vror_VR(v_src, cp * 4), v_repl_ctrl);
+-    }
+-}
+-
+ static inline void quantize_block_f32_f16_tiled(const float * restrict x, uint8_t * restrict y_block) {
+     assert((unsigned long) x % 128 == 0);
+     assert((unsigned long) y_block % 128 == 0);
+@@ -528,10 +509,10 @@ static inline void quantize_block_f32_f16_tiled(const float * restrict x, uint8_
+     HVX_Vector * restrict dst = (HVX_Vector *) y_block;
+ 
+     HVX_Vector vx01_hf = hvx_vec_f32_to_f16(vx[0], vx[1]);
+-    quantize_half_f16_tiled_splat(vx01_hf, dst);
++    hvx_splat_pairs_16(vx01_hf, dst);
+ 
+     HVX_Vector vx23_hf = hvx_vec_f32_to_f16(vx[2], vx[3]);
+-    quantize_half_f16_tiled_splat(vx23_hf, dst + 32);
++    hvx_splat_pairs_16(vx23_hf, dst + 32);
+ }
+ 
+ static inline void quantize_block_f16_f16_tiled(const __fp16 * restrict x, uint8_t * restrict y_block) {
+@@ -541,8 +522,8 @@ static inline void quantize_block_f16_f16_tiled(const __fp16 * restrict x, uint8
+     const HVX_Vector * vx = (const HVX_Vector *) x;
+     HVX_Vector * restrict dst = (HVX_Vector *) y_block;
+ 
+-    quantize_half_f16_tiled_splat(vx[0], dst);
+-    quantize_half_f16_tiled_splat(vx[1], dst + 32);
++    hvx_splat_pairs_16(vx[0], dst);
++    hvx_splat_pairs_16(vx[1], dst + 32);
+ }
+ 
+ static void quantize_row_f32_f16_tiled(const float * restrict x, uint8_t * restrict y, uint32_t k) {
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-repl.h b/ggml/src/ggml-hexagon/htp/hvx-repl.h
+index fdc7e6c7..25ae51b4 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-repl.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-repl.h
+@@ -71,4 +71,24 @@ static inline HVX_Vector hvx_vec_repl_2x_f16(HVX_Vector v) {
+     return hvx_vec_repl(v, repl);
+ }
+ 
++// each of the 32 pairs of 16 bit elements repeated over a vector
++static inline void hvx_splat_pairs_16(HVX_Vector v, HVX_Vector * restrict dst) {
++    static const uint8_t __attribute__((aligned(128))) repl[128] = {
++        0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x40, 0x40, 0x40, 0x40, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x20, 0x20, 0x20, 0x20, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++        0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
++    };
++    const HVX_Vector ctrl = *(const HVX_Vector *) repl;
++
++    #pragma unroll(4)
++    for (int i = 0; i < 32; i++) {
++        dst[i] = Q6_V_vdelta_VV(i == 0 ? v : Q6_V_vror_VR(v, i * 4), ctrl);
++    }
++}
++
+ #endif // HVX_REPL_H
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index cc9e0a2b..4a6e3e51 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -33,6 +33,7 @@
+ #include "allreduce-ops.h"
+ #include "dsv4-hc-ops.h"
+ #include "htp-fence.h"
++#include "moe-block-ops.h"
+ 
+ #define DMA_PROXY_CAPACITY     64
+ #define DMA_PROXY_STACK_SIZE   16384
+@@ -1132,6 +1133,9 @@ static int execute_op(struct htp_ops_context * octx) {
+         case HTP_OP_HC_MIX:
+             return op_hc_mix(octx);
+ 
++        case HTP_OP_MOE_BLOCK:
++            return op_moe_block(octx);
++
+         case HTP_OP_CONCAT:
+             return op_concat(octx);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/moe-block-ops.c b/ggml/src/ggml-hexagon/htp/moe-block-ops.c
+new file mode 100644
+index 00000000..17b934ad
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/moe-block-ops.c
+@@ -0,0 +1,505 @@
++#include <HAP_farf.h>
++
++#include <stdatomic.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "argsort-ops.h"
++#include "dma-queue.h"
++#include "hex-common.h"
++#include "hex-utils.h"
++#include "htp-ctx.h"
++#include "htp-tensor.h"
++#include "htp-trace.h"
++#include "hvx-mm-kernels-q6k.h"
++#include "hvx-sigmoid.h"
++#include "hvx-utils.h"
++#include "moe-block-ops.h"
++#include "softmax-ops.h"
++
++// As separate ops a mixture of experts for 1 to 4 tokens is ten steps, and each of them starts its reads once the one before it has
++// written its result. Nearly all of its time goes to reading weights, so what counts is that the memory port always has work. Here every
++// thread keeps a ring of reads in flight:
++//
++//   - first the weights that are needed in any case: the router, and gate, up and down of the shared expert. They take longer to arrive
++//     than the choice of the experts takes
++//   - then gate and up of the chosen experts, then their down
++//
++// Every thread has its rows of all matrices, and the activations stay in VTCM or in cached memory. The threads meet twice: when their sums
++// of the router are ready, and when all the results of swiglu are. The arithmetic, with its rounding, is that of the separate ops.
++
++_Static_assert(HTP_MOE_BLOCK_ACT_REC == Q6K_ACT_REC, "MOE_BLOCK activation records");
++
++struct moe_expert {
++    uint32_t id;
++    uint32_t n;                                // tokens that use it
++    uint8_t  token[HTP_MOE_BLOCK_MAX_TOKENS];
++    uint8_t  route[HTP_MOE_BLOCK_MAX_TOKENS];  // token * n_used + rank
++};
++
++struct moe_block_context {
++    struct htp_ops_context * octx;
++    const struct htp_moe_block_kernel_params * kparams;
++    struct htp_moe_block_layout      L;
++    struct htp_softmax_kernel_params router;
++    uint8_t * vtcm;
++    uint8_t * acts;  // quantized activations, in cached memory if they fit
++    uint8_t * x;
++    uint8_t * out;
++    const q6k_dot_fn_t * down_dot;  // of the chosen experts
++
++    atomic_uint sync[2];
++    atomic_uint n_routed;   // tokens with their experts chosen
++    atomic_uint chosen;     // 1 when the list of experts is complete
++
++    struct moe_expert shared;
++    uint32_t          n_chosen;
++    struct moe_expert experts[HTP_MOE_BLOCK_MAX_TOKENS * HTP_MOE_BLOCK_MAX_USED];  // in the order of their first use
++    uint8_t           ids[HTP_MOE_BLOCK_MAX_TOKENS * HTP_MOE_BLOCK_MAX_USED];
++    uint32_t          weights[HTP_MOE_BLOCK_MAX_TOKENS * HTP_MOE_BLOCK_MAX_USED];  // bits of f32
++};
++
++// Transfers whose addresses in DDR and VTCM differ by 128 modulo 256 are slower and hold each other up
++static inline uint8_t * moe_dma_align(uint8_t * vtcm, dma_addr_t ddr) {
++    return vtcm + (((uint32_t) ddr ^ (uint32_t) (uintptr_t) vtcm) & 128);
++}
++
++static inline void moe_dma_read(dma_queue * q, uint8_t * dst, dma_addr_t src, uint32_t bytes) {
++    dma_queue_push(q, dma_make_data(moe_dma_align(dst, src), src), bytes, bytes, bytes, 1);
++}
++
++static inline const uint8_t * moe_dma_pop(dma_queue * q) {
++    return (const uint8_t *) (uintptr_t) dma_queue_pop(q).dst;
++}
++
++// A thread's reads of gate, up and down, through HTP_MOE_BLOCK_SLOTS buffers: n_up reads of the shared expert, n_up for every chosen
++// expert, then n_down for every chosen expert
++struct moe_ring {
++    const struct moe_block_context * c;
++    dma_queue * q;
++    uint8_t *   slots;
++    uint32_t    ith;
++    uint32_t    n;       // reads that are known by now
++    uint32_t    pushed;
++    uint32_t    done;    // buffers that are free again
++};
++
++static dma_addr_t moe_ring_src(const struct moe_ring * ring, uint32_t i, uint32_t * bytes) {
++    const struct moe_block_context *    c   = ring->c;
++    const struct htp_moe_block_layout * L   = &c->L;
++    const struct htp_tensor * const *   src = (const struct htp_tensor * const *) c->octx->src;
++
++    const uint32_t e      = i / L->n_up;
++    const uint32_t n_half = L->n_up / 2;
++    if (e <= c->n_chosen) {
++        const uint32_t j = i % L->n_up;
++        const uint32_t r = ring->ith * n_half + j % n_half;
++        const struct htp_tensor * w = src[(e ? 3 : 6) + j / n_half];
++        *bytes = L->up_row;
++        return w->data + (e ? (dma_addr_t) c->experts[e - 1].id * w->nb[2] : 0) + (dma_addr_t) r * L->up_row;
++    }
++    i -= (1 + c->n_chosen) * L->n_up;
++    const uint32_t n_rows = 2 * L->n_out;
++    const uint32_t r      = i % L->n_down * L->down_group;
++    *bytes = MIN(L->down_group, n_rows - r) * L->down_row;
++    return src[5]->data + (dma_addr_t) c->experts[i / L->n_down].id * src[5]->nb[2] + (dma_addr_t) (ring->ith * n_rows + r) * L->down_row;
++}
++
++static void moe_ring_push(struct moe_ring * ring) {
++    const struct moe_block_context * c = ring->c;
++    if (ring->n == c->L.n_up && atomic_load_explicit(&c->chosen, memory_order_acquire)) {
++        ring->n += c->n_chosen * (c->L.n_up + c->L.n_down);
++    }
++    for (; ring->pushed < ring->n && ring->pushed < ring->done + HTP_MOE_BLOCK_SLOTS; ring->pushed++) {
++        uint32_t bytes;
++        const dma_addr_t src = moe_ring_src(ring, ring->pushed, &bytes);
++        moe_dma_read(ring->q, ring->slots + ring->pushed % HTP_MOE_BLOCK_SLOTS * c->L.slot_bytes, src, bytes);
++    }
++}
++
++// the weights of the last pop are not needed any more
++static inline void moe_ring_next(struct moe_ring * ring) {
++    ring->done++;
++    moe_ring_push(ring);
++}
++
++// ---------------------------------------------------------------------------
++// router
++// ---------------------------------------------------------------------------
++
++// nv vectors of weights (pairs of k of 32 experts) times the repeated pairs of k of one or two tokens, added to two vectors of sums each
++static __attribute__((noinline)) void moe_router_dot1(uint32_t nv, const HVX_Vector * restrict w, const HVX_Vector * restrict a,
++                                                      HVX_Vector * restrict sums) {
++    HVX_VectorPair acc = Q6_W_vcombine_VV(sums[1], sums[0]);
++    #pragma unroll(4)
++    for (uint32_t i = 0; i < nv; i++) {
++        acc = hvx_vec_mpyacc_f32_f16(acc, w[i], a[i]);
++    }
++    sums[0] = Q6_V_lo_W(acc);
++    sums[1] = Q6_V_hi_W(acc);
++}
++
++static __attribute__((noinline)) void moe_router_dot2(uint32_t nv, const HVX_Vector * restrict w, const HVX_Vector * restrict a0,
++                                                      const HVX_Vector * restrict a1, HVX_Vector * restrict sums) {
++    HVX_VectorPair acc0 = Q6_W_vcombine_VV(sums[1], sums[0]);
++    HVX_VectorPair acc1 = Q6_W_vcombine_VV(sums[3], sums[2]);
++    #pragma unroll(4)
++    for (uint32_t i = 0; i < nv; i++) {
++        const HVX_Vector v = w[i];
++        acc0 = hvx_vec_mpyacc_f32_f16(acc0, v, a0[i]);
++        acc1 = hvx_vec_mpyacc_f32_f16(acc1, v, a1[i]);
++    }
++    sums[0] = Q6_V_lo_W(acc0);
++    sums[1] = Q6_V_hi_W(acc0);
++    sums[2] = Q6_V_lo_W(acc1);
++    sums[3] = Q6_V_hi_W(acc1);
++}
++
++// the thread's part of the logits, see off_part: split by k as in hvx_mm_2d_ksplit
++static void moe_router(const struct moe_block_context * c, dma_queue * q, struct htp_thread_trace * tr, uint32_t nth, uint32_t ith,
++                       HVX_Vector * sums) {
++    const uint32_t n_tok = c->kparams->n_tokens;
++    const uint32_t n_kt  = c->kparams->n_embd / 32;
++    const uint32_t n_tr  = c->kparams->n_expert / 32;
++    const uint32_t vecs  = 16;  // per tile
++
++    const HVX_Vector * pairs = (const HVX_Vector *) (c->vtcm + c->L.off_pairs);
++    HVX_Vector *       part  = (HVX_Vector *) (c->vtcm + c->L.off_part);
++
++    const uint32_t nv = n_kt / nth * vecs;
++    pairs += ith * nv;
++    part  += ith * n_tok * n_tr;
++    for (uint32_t r = 0; r < n_tr; r++) {
++        const HVX_Vector * w = (const HVX_Vector *) moe_dma_pop(q);
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, r);
++        for (uint32_t t = 0; t < n_tok; t += 2) {
++            const HVX_Vector * a = pairs + t * n_kt * vecs;
++            sums[0] = sums[1] = sums[2] = sums[3] = Q6_V_vzero();
++            if (t + 1 < n_tok) {
++                moe_router_dot2(nv, w, a, a + n_kt * vecs, sums);
++                part[(t + 1) * n_tr + r] = hvx_vec_add_f32_f32(sums[2], sums[3]);
++            } else {
++                moe_router_dot1(nv, w, a, sums);
++            }
++            part[t * n_tr + r] = hvx_vec_add_f32_f32(sums[0], sums[1]);
++        }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, r);
++    }
++}
++
++// Experts of token t and their weights. The thread that is last to do this makes the list of the experts of all tokens
++static void moe_route(struct moe_block_context * c, uint32_t nth, uint32_t t) {
++    const struct htp_moe_block_kernel_params * kp = c->kparams;
++    const uint32_t n_tok = kp->n_tokens;
++    const uint32_t n_tr  = kp->n_expert / 32;
++
++    const HVX_Vector * part = (const HVX_Vector *) (c->vtcm + c->L.off_part) + t * n_tr;
++    uint8_t *          buf  = c->vtcm + c->L.off_route + t * 6 * MOE_ROUTE_SLOT;
++    for (uint32_t r = 0; r < n_tr; r++) {
++        HVX_Vector sum = part[r];
++        for (uint32_t i = 1; i < nth; i++) {
++            sum = hvx_vec_add_f32_f32(sum, part[i * n_tok * n_tr + r]);
++        }
++        ((HVX_Vector *) buf)[r] = sum;
++    }
++    htp_moe_route_row(&c->router, kp->n_expert, false, buf, buf + MOE_ROUTE_SLOT, buf + 2 * MOE_ROUTE_SLOT, buf + 3 * MOE_ROUTE_SLOT,
++                      buf + 4 * MOE_ROUTE_SLOT, buf + 5 * MOE_ROUTE_SLOT);
++
++    const HVX_Vector ids     = *(const HVX_Vector *) (buf + 4 * MOE_ROUTE_SLOT);
++    const HVX_Vector weights = *(const HVX_Vector *) (buf + 5 * MOE_ROUTE_SLOT);
++    for (uint32_t i = 0; i < kp->n_used; i++) {
++        c->ids[t * kp->n_used + i]     = (uint8_t) Q6_R_vextract_VR(ids, i * 4);
++        c->weights[t * kp->n_used + i] = (uint32_t) Q6_R_vextract_VR(weights, i * 4);
++    }
++
++    if (atomic_fetch_add_explicit(&c->n_routed, 1, memory_order_acq_rel) + 1 < n_tok) {
++        return;
++    }
++    uint8_t  pos[256] = { 0 };  // of an expert in the list, + 1
++    uint32_t n = 0;
++    for (uint32_t s = 0; s < n_tok * kp->n_used; s++) {
++        const uint32_t id = c->ids[s];
++        if (pos[id] == 0) {
++            c->experts[n].id = id;
++            c->experts[n].n  = 0;
++            pos[id] = ++n;
++        }
++        struct moe_expert * e = &c->experts[pos[id] - 1];
++        e->token[e->n]   = s / kp->n_used;
++        e->route[e->n++] = s;
++    }
++    c->n_chosen = n;
++    atomic_store_explicit(&c->chosen, 1, memory_order_release);
++}
++
++// gate of the shared expert, one value per token: a row of f32 weights
++static __attribute__((noinline)) void moe_shared_gate(const struct moe_block_context * c, const HVX_Vector * w) {
++    const uint32_t nv = c->kparams->n_embd / 64;
++    for (uint32_t t = 0; t < c->kparams->n_tokens; t++) {
++        const HVX_Vector * x   = (const HVX_Vector *) (c->x + t * c->L.x_row);
++        HVX_Vector         sum = Q6_V_vzero();
++        for (uint32_t v = 0; v < nv; v++) {
++            const HVX_VectorPair xf = hvx_vec_f16_to_f32(x[v]);
++            sum = hvx_vec_add_f32_f32(sum, hvx_vec_mul_f32_f32(w[2 * v],     Q6_V_lo_W(xf)));
++            sum = hvx_vec_add_f32_f32(sum, hvx_vec_mul_f32_f32(w[2 * v + 1], Q6_V_hi_W(xf)));
++        }
++        const HVX_Vector g = hvx_vec_fast_sigmoid_f16(q6k_sums_to_f16(hvx_vec_reduce_sum_f32(sum), Q6_V_vzero()));
++        ((HVX_Vector *) (c->vtcm + c->L.off_sgate))[t] = Q6_Vh_vsplat_R(Q6_R_vextract_VR(g, 0));
++    }
++}
++
++// ---------------------------------------------------------------------------
++// experts
++// ---------------------------------------------------------------------------
++
++// swiglu of the thread's rows of gate and up for the tokens of expert e, quantized for down
++static __attribute__((noinline)) void moe_swiglu(const struct moe_block_context * c, uint32_t ith, const struct moe_expert * e,
++                                                 const HVX_Vector * sums) {
++    const struct htp_moe_block_layout * L = &c->L;
++    const uint32_t n_kt = c->kparams->n_embd / 32;
++    const uint32_t n_ft = c->kparams->n_ff / 32;
++
++    uint8_t * acts = c->acts + (c->kparams->n_tokens * n_kt + ith * 2 * L->n_mid) * Q6K_ACT_REC;
++
++    const uint32_t n = e->n * L->n_mid;
++    for (uint32_t i = 0; i < n; i += 2) {
++        const uint32_t     j  = MIN(i + 1, n - 1);
++        const HVX_Vector * si = sums + i / L->n_mid * L->n_up + i % L->n_mid * 2;
++        const HVX_Vector * sj = sums + j / L->n_mid * L->n_up + j % L->n_mid * 2;
++        const HVX_Vector   gi = q6k_sums_to_f16(si[0], si[1]);
++        const HVX_Vector   gj = q6k_sums_to_f16(sj[0], sj[1]);
++        const HVX_Vector   ui = q6k_sums_to_f16(si[L->n_up / 2], si[L->n_up / 2 + 1]);
++        const HVX_Vector   uj = q6k_sums_to_f16(sj[L->n_up / 2], sj[L->n_up / 2 + 1]);
++
++        const HVX_VectorPair s  = hvx_vec_fast_sigmoid_f16_pair(gi, gj);
++        const HVX_Vector     yi = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(gi, Q6_V_lo_W(s)), ui);
++        const HVX_Vector     yj = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(gj, Q6_V_hi_W(s)), uj);
++
++        q6k_quantize_halves_f16(yi, yj, acts + (e->route[i / L->n_mid] * n_ft + i % L->n_mid * 2) * Q6K_ACT_REC,
++                                        acts + (e->route[j / L->n_mid] * n_ft + j % L->n_mid * 2) * Q6K_ACT_REC);
++    }
++}
++
++static void moe_gate_up(struct moe_ring * ring, struct htp_thread_trace * tr, const struct moe_expert * e, uint32_t info, HVX_Vector * sums) {
++    const struct moe_block_context * c = ring->c;
++    const uint32_t n_kt = c->kparams->n_embd / 32;
++    const uint32_t n_up = c->L.n_up;
++
++    const uint8_t * acts[HTP_MOE_BLOCK_MAX_TOKENS];
++    for (uint32_t i = 0; i < e->n; i++) {
++        acts[i] = c->acts + (size_t) e->token[i] * n_kt * Q6K_ACT_REC;
++    }
++    for (uint32_t j = 0; j < n_up; j++) {
++        const uint8_t * w = moe_dma_pop(ring->q);
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, info);
++        q6k_dot_fns[e->n - 1](n_kt, w, acts, (uint8_t *) (sums + j), n_up * sizeof(HVX_Vector));
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, info);
++        moe_ring_next(ring);
++    }
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, info);
++    moe_swiglu(c, ring->ith, e, sums);
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, info);
++}
++
++// down of expert e, with the weights in w or, if that is NULL, in the ring
++static void moe_down(struct moe_ring * ring, struct htp_thread_trace * tr, const struct moe_expert * e, uint32_t info,
++                     const uint8_t * const * w, HVX_Vector * sums, HVX_Vector * res) {
++    const struct moe_block_context *    c = ring->c;
++    const struct htp_moe_block_layout * L = &c->L;
++    const uint32_t n_ft   = c->kparams->n_ff / 32;
++    const uint32_t n_rows = 2 * L->n_out;
++    const q6k_dot_fn_t dot = (w ? q6k_dot_fns : c->down_dot)[e->n - 1];
++
++    const uint8_t * acts[HTP_MOE_BLOCK_MAX_TOKENS];
++    for (uint32_t i = 0; i < e->n; i++) {
++        acts[i] = c->acts + (size_t) (c->kparams->n_tokens * c->kparams->n_embd / 32 + e->route[i] * n_ft) * Q6K_ACT_REC;
++    }
++    for (uint32_t g = 0; g < L->n_down; g++) {
++        const uint8_t * wg = w ? w[g] : moe_dma_pop(ring->q);
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, info);
++        const uint32_t r0 = g * L->down_group;
++        const uint32_t r1 = MIN(r0 + L->down_group, n_rows);
++        for (uint32_t r = r0; r < r1; r += 2) {
++            dot(n_ft, wg + (r - r0) * L->down_row, acts, (uint8_t *) sums, 2 * sizeof(HVX_Vector));
++            dot(n_ft, wg + (r - r0 + 1) * L->down_row, acts, (uint8_t *) (sums + 1), 2 * sizeof(HVX_Vector));
++            for (uint32_t i = 0; i < e->n; i++) {
++                res[e->route[i] * L->n_out + r / 2] = q6k_sums_to_f16(sums[2 * i], sums[2 * i + 1]);
++            }
++        }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, info);
++        if (!w) {
++            moe_ring_next(ring);
++        }
++    }
++}
++
++// the thread's columns of the output for token t
++static __attribute__((noinline)) void moe_output(const struct moe_block_context * c, uint32_t t, const HVX_Vector * res, HVX_Vector * out) {
++    const uint32_t n_out  = c->L.n_out;
++    const uint32_t n_used = c->kparams->n_used;
++
++    const HVX_Vector * routed  = res + t * n_used * n_out;
++    const HVX_Vector * shared  = res + (c->L.n_routes + t) * n_out;
++    const uint32_t *   weights = c->weights + t * n_used;
++    const HVX_Vector   sgate   = ((const HVX_Vector *) (c->vtcm + c->L.off_sgate))[t];
++
++    for (uint32_t v = 0; v < n_out; v++) {
++        const HVX_Vector     w0 = Q6_V_vsplat_R(weights[0]);
++        const HVX_VectorPair x0 = hvx_vec_f16_to_f32(routed[v]);
++        HVX_Vector lo = hvx_vec_mul_f32_f32(Q6_V_lo_W(x0), w0);
++        HVX_Vector hi = hvx_vec_mul_f32_f32(Q6_V_hi_W(x0), w0);
++        for (uint32_t i = 1; i < n_used; i++) {
++            const HVX_Vector     w = Q6_V_vsplat_R(weights[i]);
++            const HVX_VectorPair x = hvx_vec_f16_to_f32(routed[i * n_out + v]);
++            lo = hvx_vec_add_f32_f32(lo, hvx_vec_mul_f32_f32(Q6_V_lo_W(x), w));
++            hi = hvx_vec_add_f32_f32(hi, hvx_vec_mul_f32_f32(Q6_V_hi_W(x), w));
++        }
++        out[v] = hvx_vec_add_f16_f16(hvx_vec_f32_to_f16(lo, hi), hvx_vec_mul_f16_f16(shared[v], sgate));
++    }
++}
++
++static void moe_block_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    struct moe_block_context * c = (struct moe_block_context *) data;
++    const struct htp_moe_block_kernel_params * kp = c->kparams;
++    const struct htp_moe_block_layout *        L  = &c->L;
++    const struct htp_tensor * x      = c->octx->src[0];
++    const struct htp_tensor * router = c->octx->src[1];
++    const struct htp_tensor * sgate  = c->octx->src[2];
++    const struct htp_tensor * sdown  = c->octx->src[8];
++    const struct htp_tensor * dst    = c->octx->dsts[0];
++
++    struct htp_thread_trace * tr = th->trace;
++    dma_queue * q = th->dma_q;
++
++    const uint32_t n_tok = kp->n_tokens;
++    const uint32_t n_kt  = kp->n_embd / 32;
++    const uint32_t n_tr  = kp->n_expert / 32;
++    const uint32_t kt_n  = n_kt / nth;   // k tiles of x per thread
++    const uint32_t kt0   = ith * kt_n;
++
++    uint8_t *    own  = c->vtcm + L->off_thread + ith * L->thread_bytes;
++    HVX_Vector * sums = (HVX_Vector *) (own + L->t_sums);
++    HVX_Vector * res  = (HVX_Vector *) (own + L->t_res);
++
++    // the reads that don't depend on the choice of the experts, in the order of their use
++    dma_queue_push(q, dma_make_data(c->x + kt0 * 64, x->data + kt0 * 64), L->x_row, x->nb[1], kt_n * 64, n_tok);
++    const uint32_t slice = kt_n * HTP_TENSOR_TILE_SIZE_F16;
++    for (uint32_t r = 0; r < n_tr; r++) {
++        moe_dma_read(q, own + L->t_router + r * slice, router->data + (dma_addr_t) (r * nth + ith) * slice, slice);
++    }
++    if (ith == nth - 1) {
++        moe_dma_read(q, c->vtcm + L->off_sgate_w, sgate->data, kp->n_embd * sizeof(float));
++    }
++    struct moe_ring ring = { .c = c, .q = q, .slots = own + L->t_slots, .ith = ith, .n = L->n_up };
++    moe_ring_push(&ring);
++    for (uint32_t g = 0; g < L->n_down; g++) {
++        const uint32_t r = g * L->down_group;
++        moe_dma_read(q, own + L->t_down + r * L->down_row, sdown->data + (dma_addr_t) (ith * kt_n + r) * L->down_row,
++                     MIN(L->down_group, kt_n - r) * L->down_row);
++    }
++
++    // x for the router and for the experts
++    dma_queue_pop(q);
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, 0);
++    for (uint32_t t = 0; t < n_tok; t++) {
++        const HVX_Vector * xv    = (const HVX_Vector *) (c->x + t * L->x_row + kt0 * 64);
++        HVX_Vector *       pairs = (HVX_Vector *) (c->vtcm + L->off_pairs) + (t * n_kt + kt0) * 16;
++        for (uint32_t v = 0; v < kt_n / 2; v++) {
++            hvx_splat_pairs_16(xv[v], pairs + v * 32);
++        }
++        q6k_quantize_blocks_f16((const __fp16 *) xv, c->acts + (size_t) (t * n_kt + kt0) * Q6K_ACT_REC, kt_n / 4);
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, 0);
++    moe_router(c, q, tr, nth, ith, sums);
++    hex_sync(&c->sync[0], nth);
++
++    for (uint32_t t = ith; t < n_tok; t += nth) {
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, t);
++        moe_route(c, nth, t);
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, t);
++    }
++    if (ith == nth - 1) {
++        const HVX_Vector * w = (const HVX_Vector *) moe_dma_pop(q);
++        moe_shared_gate(c, w);
++    }
++
++    moe_gate_up(&ring, tr, &c->shared, n_tr, sums);
++    const uint8_t * w_down[HTP_MOE_BLOCK_MAX_DOWN];
++    for (uint32_t g = 0; g < L->n_down; g++) {
++        w_down[g] = moe_dma_pop(q);
++    }
++    while (!atomic_load_explicit(&c->chosen, memory_order_acquire)) {
++        hex_pause();
++    }
++    moe_ring_push(&ring);
++    const uint32_t n_chosen = c->n_chosen;
++    for (uint32_t e = 0; e < n_chosen; e++) {
++        moe_gate_up(&ring, tr, &c->experts[e], n_tr + 1 + e, sums);
++    }
++    hex_sync(&c->sync[1], nth);
++
++    moe_down(&ring, tr, &c->shared, n_tr + 1 + n_chosen, w_down, sums, res);
++    for (uint32_t e = 0; e < n_chosen; e++) {
++        moe_down(&ring, tr, &c->experts[e], n_tr + 2 + n_chosen + e, NULL, sums, res);
++    }
++
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, n_tok);
++    const uint32_t col = ith * L->n_out * sizeof(HVX_Vector);
++    for (uint32_t t = 0; t < n_tok; t++) {
++        moe_output(c, t, res, (HVX_Vector *) (c->out + t * L->x_row + col));
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, n_tok);
++    dma_queue_push(q, dma_make_data(dst->data + col, c->out + col), dst->nb[1], L->x_row, L->n_out * sizeof(HVX_Vector), n_tok);
++    dma_queue_flush(q);
++}
++
++int op_moe_block(struct htp_ops_context * octx) {
++    const struct htp_moe_block_kernel_params * kparams = (const struct htp_moe_block_kernel_params *) octx->kernel_params;
++    const struct htp_tensor * x = octx->src[0];
++    struct htp_context * ctx = octx->ctx;
++
++    const uint32_t n_tok = kparams->n_tokens;
++    if (n_tok == 0 || n_tok > HTP_MOE_BLOCK_MAX_TOKENS || kparams->n_used == 0 || kparams->n_used > HTP_MOE_BLOCK_MAX_USED ||
++        ctx->mdev.count > 1 || !htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (x->type != HTP_TYPE_F16 || octx->src[1]->type != HTP_TYPE_F16 || octx->src[2]->type != HTP_TYPE_F32 ||
++        octx->dsts[0]->type != HTP_TYPE_F16) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    for (uint32_t i = 3; i < 9; i++) {
++        if (octx->src[i]->type != HTP_TYPE_Q6_K) {
++            return HTP_STATUS_NO_SUPPORT;
++        }
++    }
++
++    struct moe_block_context c = {
++        .octx    = octx,
++        .kparams = kparams,
++        .router  = { .scale = kparams->scale, .moe_k = kparams->n_used, .moe_clamp_min = kparams->clamp_min, .moe_clamp_max = kparams->clamp_max },
++        .vtcm    = (uint8_t *) ctx->vtcm_base,
++        .shared  = { .n = n_tok },
++    };
++    htp_moe_block_layout_build(&c.L, kparams, HTP_TENSOR_TILE_SIZE_F16, HTP_TENSOR_TILE_SIZE_Q6_K, MOE_ROUTE_SLOT);
++    if (c.L.n_down > HTP_MOE_BLOCK_MAX_DOWN) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (c.L.total > ctx->vtcm_size) {
++        FARF(ERROR, "moe-block: current VTCM reservation %zu is too small, needed %u\n", ctx->vtcm_size, (unsigned) c.L.total);
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++    for (uint32_t t = 0; t < n_tok; t++) {
++        c.shared.token[t] = t;
++        c.shared.route[t] = c.L.n_routes + t;
++    }
++    c.acts     = c.L.act_bytes <= ctx->act_spad_size ? ctx->act_spad_base : c.vtcm + c.L.off_act;
++    c.x        = moe_dma_align(c.vtcm + c.L.off_x, x->data);
++    c.out      = moe_dma_align(c.vtcm + c.L.off_out, octx->dsts[0]->data);
++    c.down_dot = c.L.n_routes < octx->n_hvx ? q6k_dot_fns : q6k_dot_tiled_fns;  // see mm_q6k_setup
++
++    FARF(HIGH, "moe-block: tokens %u embd %u ff %u experts %u used %u nhvx %u\n", n_tok, kparams->n_embd, kparams->n_ff, kparams->n_expert,
++         kparams->n_used, octx->n_hvx);
++
++    work_queue_run(ctx->hvx_queue, moe_block_thread, &c, octx->n_hvx);
++    return HTP_STATUS_OK;
++}
+diff --git a/ggml/src/ggml-hexagon/htp/moe-block-ops.h b/ggml/src/ggml-hexagon/htp/moe-block-ops.h
+new file mode 100644
+index 00000000..7ddfb871
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/moe-block-ops.h
+@@ -0,0 +1,121 @@
++#ifndef HTP_MOE_BLOCK_OPS_H
++#define HTP_MOE_BLOCK_OPS_H
++
++#include <stdint.h>
++
++// MOE_BLOCK: a mixture of experts with a shared expert in one op, for a few tokens:
++//
++//   p    = softmax(router x), w_i = p_i / clamp(sum of the n_used largest p) for these experts i
++//   out  = sum_i w_i down_i swiglu(gate_i x, up_i x) + sigmoid(shared_gate x) down_s swiglu(gate_s x, up_s x)
++//
++// src: x, router, shared_gate, gate, up, down of the experts, gate, up, down of the shared expert. dst: out
++
++#define HTP_MOE_BLOCK_MAX_TOKENS 4
++#define HTP_MOE_BLOCK_MAX_USED   8
++#define HTP_MOE_BLOCK_SLOTS      8     // reads of weights that a thread keeps in flight
++#define HTP_MOE_BLOCK_MAX_DOWN   8     // reads of down per expert and thread
++#define HTP_MOE_BLOCK_ACT_REC    64    // Q6K_ACT_REC, bytes of quantized activations per 32 k
++
++struct htp_moe_block_kernel_params {
++    uint32_t n_hvx;
++    uint32_t n_tokens;
++    uint32_t n_embd;
++    uint32_t n_ff;       // rows of gate and up, of the shared expert too
++    uint32_t n_expert;
++    uint32_t n_used;
++    uint32_t vtcm_size;
++    float    scale;      // of the logits
++    float    clamp_min;  // of the sum of the probabilities
++    float    clamp_max;
++};
++
++#if defined(__cplusplus)
++static_assert(sizeof(struct htp_moe_block_kernel_params) <= 128, "htp_moe_block_kernel_params is too large for kernel_params blob");
++#else
++_Static_assert(sizeof(struct htp_moe_block_kernel_params) <= 128, "htp_moe_block_kernel_params is too large for kernel_params blob");
++#endif
++
++struct htp_moe_block_layout {
++    uint32_t x_row;       // bytes of a row of x and of out
++    uint32_t up_row;      // bytes of a tile row of gate and up: one read of weights
++    uint32_t down_row;    // bytes of a tile row of down
++    uint32_t down_group;  // tile rows of down per read
++    uint32_t n_up;        // reads per expert and thread: tile rows of gate, then as many of up
++    uint32_t n_down;      // reads per expert and thread of down
++    uint32_t n_mid;       // vectors of f16 per expert, token and thread: of swiglu
++    uint32_t n_out;       // and of down
++    uint32_t n_routes;    // n_tokens * n_used; the shared expert has the n_tokens routes behind them
++
++    // quantized activations: x [n_tokens][n_embd / 32], swiglu [n_routes + n_tokens][n_ff / 32]
++    uint32_t act_bytes;
++    uint32_t off_act;
++
++    uint32_t off_x;       // [n_tokens] rows
++    uint32_t off_pairs;   // [n_tokens][n_embd / 2] vectors: x for the router, every pair of k repeated
++    uint32_t off_part;    // [n_hvx][n_tokens][n_expert / 32] vectors: sums of the router over the thread's slice of k
++    uint32_t off_route;   // [n_tokens][6] buffers
++    uint32_t off_sgate_w; // row of the shared gate
++    uint32_t off_sgate;   // [n_tokens] vectors: its results
++    uint32_t off_out;     // [n_tokens] rows
++
++    // [n_hvx] parts with
++    uint32_t off_thread, thread_bytes;
++    uint32_t t_router;    // its slice of k of the router
++    uint32_t t_down;      // its tile rows of the shared down
++    uint32_t t_slots, slot_bytes;
++    uint32_t t_sums;      // [max tokens][n_up] vectors
++    uint32_t t_res;       // [n_routes + n_tokens][n_out] vectors: results of down
++
++    uint32_t total;
++};
++
++// f16_tile, q6k_tile: bytes of a tile of 32 rows and 32 k. route_slot: bytes of a buffer for the selection of the experts
++static inline void htp_moe_block_layout_build(struct htp_moe_block_layout * L, const struct htp_moe_block_kernel_params * k,
++                                              uint32_t f16_tile, uint32_t q6k_tile, uint32_t route_slot) {
++    const uint32_t n_tok = k->n_tokens;
++    const uint32_t n_kt  = k->n_embd / 32;
++    const uint32_t n_ft  = k->n_ff / 32;
++    const uint32_t n_tr  = k->n_expert / 32;
++    const uint32_t vec   = 128;
++    const uint32_t pad   = 256;  // to move a buffer by 128 bytes, see moe_dma_align
++
++    L->x_row      = k->n_embd * 2;
++    L->up_row     = n_kt * q6k_tile;
++    L->down_row   = n_ft * q6k_tile;
++    L->down_group = n_kt / n_ft;
++    L->n_up       = 2 * n_ft / k->n_hvx;
++    L->n_down     = (n_kt / k->n_hvx + L->down_group - 1) / L->down_group;
++    L->n_mid      = n_ft / k->n_hvx / 2;
++    L->n_out      = n_kt / k->n_hvx / 2;
++    L->n_routes   = n_tok * k->n_used;
++    L->act_bytes  = (n_tok * n_kt + (L->n_routes + n_tok) * n_ft) * HTP_MOE_BLOCK_ACT_REC;
++
++    const uint32_t n_router = n_tr * (n_kt / k->n_hvx);
++
++    uint32_t off = 0;
++    L->t_router   = off; off += n_router * f16_tile + pad;
++    L->t_down     = off; off += L->n_down * L->up_row + pad;
++    L->slot_bytes = ((L->up_row + 255) & ~255u) + pad;
++    L->t_slots    = off; off += HTP_MOE_BLOCK_SLOTS * L->slot_bytes;
++    L->t_sums     = off; off += HTP_MOE_BLOCK_MAX_TOKENS * L->n_up * vec;
++    L->t_res      = off; off += (L->n_routes + n_tok) * L->n_out * vec;
++    L->thread_bytes = (off + 255) & ~255u;
++
++    off = 0;
++    L->off_thread  = off; off += k->n_hvx * L->thread_bytes;
++    L->off_x       = off; off += n_tok * L->x_row + pad;
++    L->off_pairs   = off; off += n_tok * (k->n_embd / 2) * vec;
++    L->off_part    = off; off += k->n_hvx * n_tok * n_tr * vec;
++    L->off_route   = off; off += n_tok * 6 * route_slot;
++    L->off_sgate_w = off; off += k->n_embd * 4 + pad;
++    L->off_sgate   = off; off += n_tok * vec;
++    L->off_out     = off; off += n_tok * L->x_row + pad;
++    L->off_act     = off; off += L->act_bytes;
++    L->total       = off;
++}
++
++struct htp_ops_context;
++
++int op_moe_block(struct htp_ops_context * octx);
++
++#endif // HTP_MOE_BLOCK_OPS_H
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7ff7c7e4..2964fcb9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5628,6 +5628,157 @@ struct test_hc_mix : public test_case {
+     }
+ };
+ 
++// Mixture of experts with a shared expert as qwen4exp builds it. Backends can fuse all of it.
++struct test_moe_block : public test_case {
++    const ggml_type wtype;
++    const int64_t   n_embd;
++    const int64_t   n_ff;
++    const int64_t   n_expert;
++    const int64_t   n_used;
++    const int64_t   n_tokens;
++    const int       n_blocks;
++
++    ggml_tensor * router {};
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MOE_BLOCK";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR7(wtype, n_embd, n_ff, n_expert, n_used, n_tokens, n_blocks);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err(ggml_backend_t backend) override {
++        return is_htp_backend(backend) ? 5e-3 : 5e-4;
++    }
++
++    test_moe_block(ggml_type wtype = GGML_TYPE_Q6_K, int64_t n_embd = 2048, int64_t n_ff = 512, int64_t n_expert = 32, int64_t n_used = 8,
++                   int64_t n_tokens = 2, int n_blocks = 1)
++        : wtype(wtype), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens), n_blocks(n_blocks) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
++        ggml_tensor * s_router  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
++        ggml_tensor * gate_exps = ggml_new_tensor_3d(ctx, wtype, n_embd, n_ff, n_expert);
++        ggml_tensor * up_exps   = ggml_new_tensor_3d(ctx, wtype, n_embd, n_ff, n_expert);
++        ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, wtype, n_ff, n_embd, n_expert);
++        ggml_tensor * s_gate    = ggml_new_tensor_2d(ctx, wtype, n_embd, n_ff);
++        ggml_tensor * s_up      = ggml_new_tensor_2d(ctx, wtype, n_embd, n_ff);
++        ggml_tensor * s_down    = ggml_new_tensor_2d(ctx, wtype, n_ff, n_embd);
++        ggml_set_name(router,    "router");
++        ggml_set_name(s_router,  "s_router");
++        ggml_set_name(gate_exps, "gate_exps");
++        ggml_set_name(up_exps,   "up_exps");
++        ggml_set_name(down_exps, "down_exps");
++        ggml_set_name(s_gate,    "s_gate");
++        ggml_set_name(s_up,      "s_up");
++        ggml_set_name(s_down,    "s_down");
++
++        ggml_tensor * out = nullptr;
++        for (int b = 0; b < n_blocks; b++) {
++            ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++            ggml_format_name(inp, "inp%d", b);
++
++            // computed values on both sides of the block: a backend may keep them in f16
++            ggml_tensor * x     = ggml_rms_norm(ctx, inp, 1e-6f);
++            ggml_tensor * probs = ggml_soft_max(ctx, ggml_mul_mat(ctx, router, x));
++            ggml_tensor * ids   = ggml_argsort_top_k(ctx, probs, n_used);
++
++            ggml_tensor * w = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), ids);
++            w = ggml_reshape_2d(ctx, w, n_used, n_tokens);
++            w = ggml_div(ctx, w, ggml_clamp(ctx, ggml_sum_rows(ctx, w), 6.103515625e-5f, INFINITY));
++            w = ggml_reshape_3d(ctx, w, 1, n_used, n_tokens);
++            ggml_build_forward_expand(gf, w);
++
++            ggml_tensor * x3   = ggml_reshape_3d(ctx, x, n_embd, 1, n_tokens);
++            ggml_tensor * up   = ggml_mul_mat_id(ctx, up_exps,   x3, ids);
++            ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_exps, x3, ids);
++            ggml_tensor * exps = ggml_mul(ctx, ggml_mul_mat_id(ctx, down_exps, ggml_swiglu_split(ctx, gate, up), ids), w);
++            ggml_tensor * moe  = nullptr;
++            for (int64_t i = 0; i < n_used; i++) {
++                ggml_tensor * v = ggml_view_2d(ctx, exps, n_embd, n_tokens, exps->nb[2], i * exps->nb[1]);
++                moe = moe ? ggml_add(ctx, moe, v) : v;
++            }
++            ggml_build_forward_expand(gf, moe);
++
++            ggml_tensor * shexp_up   = ggml_mul_mat(ctx, s_up,   x);
++            ggml_tensor * shexp_gate = ggml_mul_mat(ctx, s_gate, x);
++            ggml_tensor * shexp      = ggml_mul_mat(ctx, s_down, ggml_swiglu_split(ctx, shexp_gate, shexp_up));
++            ggml_tensor * res        = ggml_add(ctx, moe, ggml_mul(ctx, shexp, ggml_sigmoid(ctx, ggml_mul_mat(ctx, s_router, x))));
++
++            res = ggml_rms_norm(ctx, res, 1e-6f);
++            ggml_build_forward_expand(gf, res);
++            out = out ? ggml_add(ctx, out, res) : res;
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const char * seed = getenv("TBO_SEED");
++        std::default_random_engine rng(seed ? (uint32_t) atoi(seed) : std::random_device{}());
++        const auto uniform = [&](size_t n, float r) {
++            std::uniform_real_distribution<float> dist(-r, r);
++            std::vector<float> v(n);
++            for (float & f : v) {
++                f = dist(rng);
++            }
++            return v;
++        };
++
++        // TBO_MOE_W=<x>: scale of the weights, to reach denormal results and overflows
++        const float ws = getenv("TBO_MOE_W") ? (float) atof(getenv("TBO_MOE_W")) : 1.0f;
++
++        const std::vector<float> rw = uniform((size_t) (n_embd * n_expert), 0.05f);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t == router) {
++                ggml_backend_tensor_set(t, rw.data(), 0, ggml_nbytes(t));
++            } else if (strncmp(t->name, "inp", 3) == 0) {
++                // the choice of the experts must not depend on rounding: keep the last one ahead of the next one
++                std::vector<float> rows;
++                while ((int64_t) rows.size() < ggml_nelements(t)) {
++                    const std::vector<float> x = uniform((size_t) n_embd, 1.0f);
++                    double sq = 0.0;
++                    for (float f : x) {
++                        sq += (double) f * f;
++                    }
++                    std::vector<double> logit((size_t) n_expert);
++                    for (size_t e = 0; e < logit.size(); e++) {
++                        for (size_t i = 0; i < x.size(); i++) {
++                            logit[e] += (double) rw[e * x.size() + i] * x[i] / sqrt(sq / (double) n_embd);
++                        }
++                    }
++                    std::sort(logit.rbegin(), logit.rend());
++                    if (n_used == n_expert || logit[(size_t) n_used - 1] - logit[(size_t) n_used] > 0.02) {
++                        rows.insert(rows.end(), x.begin(), x.end());
++                    }
++                }
++                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
++            } else if (ggml_is_quantized(t->type)) {
++                // all experts have the same rows, each in its own order
++                const size_t n_rows = (size_t) t->ne[1];
++                const size_t size   = ggml_row_size(t->type, t->ne[0]);
++                const std::vector<float> f = uniform((size_t) (t->ne[0] * t->ne[1]), 0.1f * ws);
++                std::vector<uint8_t> q(size * n_rows);
++                std::vector<uint8_t> data(ggml_nbytes(t));
++                ggml_quantize_chunk(t->type, f.data(), q.data(), 0, t->ne[1], t->ne[0], nullptr);
++                for (size_t r = 0; r < (size_t) ggml_nrows(t); r++) {
++                    memcpy(data.data() + r * size, q.data() + (r % n_rows + r / n_rows * 7) % n_rows * size, size);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size());
++            } else {
++                init_tensor_uniform(t, -0.03f, 0.03f);
++            }
++        }
++    }
++};
++
+ // GGML_OP_SSM_CONV
+ struct test_ssm_conv : public test_case {
+     const ggml_type type;
+@@ -13023,6 +13174,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_mix(GGML_TYPE_Q6_K, 1152, 512, 3));
+     test_cases.emplace_back(new test_hc_mix(GGML_TYPE_Q4_0, 512,  256, 2));
+ 
++    for (int64_t n_tokens : {1, 2, 3, 4, 5}) {
++        test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512, 32, 8, n_tokens));  // Qwen4-35B-A3B has 256 experts
++    }
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512,  32, 8, 2, 2));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512,  64, 8, 1));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512,  32, 4, 1));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512,  64, 5, 3));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 1024, 32, 2, 4));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 512,  256,  32, 4, 2));
++    test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_0, 256,  256,  32, 4, 2));
++    if (getenv("TBO_MOE_T")) {  // timing: the second of two blocks
++        for (int64_t n_tokens : {1, 3, 4}) {
++            test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512, 32, 8, n_tokens, 2));
++        }
++    }
++    if (getenv("TBO_MOE")) {  // the merged expert block with all 256 experts
++        for (int64_t n_tokens : {1, 2, 3, 4}) {
++            test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q6_K, 2048, 512, 256, 8, n_tokens));
++        }
++    }
++
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+         // blocks with extra cells and scores (k-pool)
+         test_cases.emplace_back(new test_top_k_mask(type));
+-- 
+2.55.0.windows.5
+
