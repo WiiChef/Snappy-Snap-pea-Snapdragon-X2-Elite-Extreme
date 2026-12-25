@@ -97,6 +97,9 @@ The last two rows are the current build with the Chiseled model, the others earl
 | 0032-0034 | Kernels for 1-4 row batches; faster short convolution and Q6_K unpacking for prompts; no LTO for HVX v79+ (it corrupted zeros and tiny values) |
 | 0035-0037 | One graph per small batch size; sparse attention from 4k context on; draft length by confidence, sampled drafts with the model's top_p and min_p |
 | 0038 | Op tests |
+| 0039-0050, 0053-0055, 0057 | Fixes from newer upstream llama.cpp, by their authors: tool calls (an empty text value swallowed the next parameter), grammar, server, scheduler, DFlash2 input ([which and why](journal/qwen4-snapdragon.md)) |
+| 0051 | NPU: integers cast to F32 are no longer rounded to F16 (port of the open upstream PR 35591) |
+| 0052, 0056 | DFlash2 drafts: stop level `LLAMA_DFLASH_GATE`, sampled with the model's cuts, 64k-row head. 44 tok/s in tool chats against 51 with MTP, level on short code at temperature 0 |
 
 *The sections from here on were measured on earlier builds with one greedy draft per step.*
 

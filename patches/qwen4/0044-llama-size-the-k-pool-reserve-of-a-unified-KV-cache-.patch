@@ -1,0 +1,365 @@
+From 132cc5435d91400646654232ff5eac2d1b1a0a72 Mon Sep 17 00:00:00 2001
+From: Aman Gupta <amangupta052@gmail.com>
+Date: Thu, 17 Dec 2026 20:27:55 +0800
+Subject: [PATCH 44/57] llama : size the k-pool reserve of a unified KV cache
+ by its stream count (#34964)
+
+---
+ src/llama-context.cpp            | 15 ++++++
+ src/llama-memory-hybrid-idx.cpp  | 86 +++++++++++++++++++++++++++++---
+ src/llama-memory-hybrid-idx.h    | 20 ++++++++
+ tests/llama-context/cases-rs.cpp | 70 ++++++++++++++++++++------
+ 4 files changed, 171 insertions(+), 20 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 20dbb821..4eaabec4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1140,10 +1140,25 @@ bool llama_context::memory_update(bool optimize) {
+ 
+         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+ 
++        std::vector<size_t> sizes_prev;
++        for (ggml_backend_t backend : backend_ptrs) {
++            sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
++        }
++
+         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+         if (!gf) {
+             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+         }
++
++        // the memory module can raise its worst case with an update
++        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++            const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
++            if (size > sizes_prev[i]) {
++                backend_buf_exp_size[i] = size;
++                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
++                        ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
++            }
++        }
+     }
+ 
+     return true;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d598..d72eee18 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -109,6 +109,11 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+             break;
+         }
+ 
++        // the graph reserve is too small for this batch: the context runs a memory update, which reserves again, then retries
++        if (kpool_shared_update(ubatches)) {
++            break;
++        }
++
+         // prepare the recurrent batches first
+         if (!get_mem_recr()->prepare(ubatches)) {
+             // TODO: will the recurrent cache be in an undefined context at this point?
+@@ -479,6 +484,62 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+     return lay;
+ }
+ 
++uint32_t llama_memory_hybrid_idx::kpool_n_max() const {
++    const uint64_t n_pool_stream = mem_idx->get_size() / get_kpool();
++    GGML_ASSERT(n_pool_stream * mem_idx->get_n_seq_max() <= UINT32_MAX - 64);
++
++    return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : mem_idx->get_n_stream()));
++}
++
++bool llama_memory_hybrid_idx::kpool_shared_update(const std::vector<llama_ubatch> & ubatches) {
++    // only a unified cache shares cells between sequences
++    if (!mem_idx || get_kpool() == 0 || kpool_shared || mem_idx->get_n_stream() != 1) {
++        return false;
++    }
++
++    const auto & cells = mem_idx->get_cells(0);
++
++    std::array<uint32_t, LLAMA_MAX_SEQ> n_cells;
++    uint64_t n_cells_all = 0;
++    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
++        n_cells[s] = (uint32_t) cells.seq_pos_get(s).size();
++        n_cells_all += n_cells[s];
++    }
++
++    bool shared = n_cells_all > cells.get_used();
++    for (const auto & ubatch : ubatches) {
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
++                n_cells[ubatch.seq_id[i][k]]++;
++            }
++            shared = shared || ubatch.n_seq_id[i] > 1;
++        }
++    }
++
++    // without shared cells the pools cannot pass the bound, a batch that does not fit fails in prepare
++    if (!shared) {
++        return false;
++    }
++
++    uint64_t n_pool = 0;
++    for (const uint32_t n : n_cells) {
++        n_pool += n / get_kpool();
++    }
++
++    if (n_pool <= kpool_n_max()) {
++        return false;
++    }
++
++    const uint32_t n_pool_max = kpool_n_max();
++
++    kpool_shared = true;
++    kpool_stale  = true;
++
++    LLAMA_LOG_INFO("%s: sequences share cells, the graph reserve grows from %u to %u pools\n", __func__, n_pool_max, kpool_n_max());
++
++    return true;
++}
++
+ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
+     llama_memory_hybrid_context(status) {}
+ 
+@@ -494,10 +555,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
+     if (kpool_track()) {
+         mem->kpool_layout_update();
+         auto st = kpool_build_sizes();
+-        const auto * idx = mem->get_mem_idx();
+-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
++        st.n_pool_real = std::max(st.n_pool_real, mem->kpool_n_max());
+         st.n_pool_ub   = st.n_pool_real;
+         st.n_new   = st.n_pool_real;
+         st.n_new_g = std::max(st.n_new, 1u);
+@@ -514,7 +572,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
+     mem(mem),
+     // update() applies a pending cross-stream seq_cp, else the copy keeps stale indexer keys
+     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
+-        mem->get_mem_idx()->init_update(lctx, optimize)) {}
++        mem->get_mem_idx()->init_update(lctx, optimize)),
++    reserve_stale(mem->kpool_reserve_stale()) {}
+ 
+ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
+         llama_memory_hybrid_idx * mem,
+@@ -556,6 +615,10 @@ bool llama_memory_hybrid_idx_context::apply() {
+         res = res & ctx_idx->apply();
+     }
+ 
++    if (reserve_stale) {
++        mem->kpool_reserve_done();
++    }
++
+     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
+     if (res && kpool_track()) {
+         mem->kpool_layout_update();
+@@ -569,6 +632,17 @@ bool llama_memory_hybrid_idx_context::apply() {
+     return res;
+ }
+ 
++llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
++    const llama_memory_status res = llama_memory_hybrid_context::get_status();
++
++    // a new pool bound is an update: the context reserves its worst-case graph again after it
++    if (res == LLAMA_MEMORY_STATUS_NO_UPDATE && reserve_stale) {
++        return LLAMA_MEMORY_STATUS_SUCCESS;
++    }
++
++    return res;
++}
++
+ bool llama_memory_hybrid_idx_context::kpool_track() const {
+     // Derived from mem instead of being cached.
+     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
+@@ -728,7 +802,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+ 
+     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
+     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
+-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
++    const uint32_t n_pool_max = mem->kpool_n_max();
+     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
+     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+ }
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082ab..fa313f95 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -94,6 +94,15 @@ public:
+     const kpool_layout & kpool_layout_update();
+     const kpool_layout & kpool_layout_get() const;
+ 
++    // Most pools the layout can hold, the graph reserve is made for it.
++    // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
++    // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
++    uint32_t kpool_n_max() const;
++
++    // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
++    bool kpool_reserve_stale() const { return kpool_stale; }
++    void kpool_reserve_done() { kpool_stale = false; }
++
+     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
+     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
+     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
+@@ -130,6 +139,12 @@ private:
+     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+ 
+     stale_pos_t mem_idx_stale = stale_pos_clean();
++
++    // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
++    bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
++
++    bool kpool_shared = false; // kpool_n_max() is per sequence
++    bool kpool_stale  = false;
+ };
+ 
+ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
+@@ -180,6 +195,8 @@ public:
+     bool next()  override;
+     bool apply() override;
+ 
++    llama_memory_status get_status() const override;
++
+     //
+     // llama_memory_hybrid_idx_context specific API
+     //
+@@ -214,6 +231,9 @@ private:
+     // null unless the model has an indexer
+     const llama_memory_context_ptr ctx_idx;
+ 
++    // update context only: the pool bound grew, see llama_memory_hybrid_idx::kpool_reserve_stale
++    const bool reserve_stale = false;
++
+     // mirrors the base class's ubatch cursor, which is private there
+     size_t i_cur = 0;
+ 
+diff --git a/tests/llama-context/cases-rs.cpp b/tests/llama-context/cases-rs.cpp
+index e5b20bab..8947dba3 100644
+--- a/tests/llama-context/cases-rs.cpp
++++ b/tests/llama-context/cases-rs.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <numeric>
+ #include <string>
+ #include <vector>
+ 
+@@ -410,14 +411,26 @@ struct case_rollback_bound : ctx_test {
+     }
+ };
+ 
+-// decode a prompt into seq 0, share its cells with a second sequence, then keep decoding both
++// decode a prompt into seq 0, share its cells with the other sequences, then keep decoding all of them
+ struct case_shared_seq_reserve : ctx_test {
++    enum share_mode {
++        SHARE_CP,          // seq_cp of the prompt
++        SHARE_CP_FULL,     // same, and the sequences hold more tokens together than the cache has cells
++        SHARE_TOKENS_FULL, // same, with the prompt decoded as tokens of all the sequences
++    };
++
++    explicit case_shared_seq_reserve(share_mode mode_) : mode(mode_) {}
++
+     test_group group() const override { return TEST_GROUP_RS; }
+ 
+-    const char * name() const override { return "shared"; }
++    const char * name() const override {
++        return mode == SHARE_CP ? "shared" : mode == SHARE_CP_FULL ? "shared_full" : "shared_tokens";
++    }
+ 
+     const char * description() const override {
+-        return "sequences sharing cells keep decoding correctly after a seq_cp";
++        return mode == SHARE_CP      ? "sequences sharing cells keep decoding correctly after a seq_cp" :
++               mode == SHARE_CP_FULL ? "sequences sharing most cells of the cache keep decoding correctly after a seq_cp" :
++                                       "sequences sharing most cells of the cache keep decoding correctly after tokens of all sequences";
+     }
+ 
+     std::string skip_reason(model_run & mr) const override {
+@@ -425,15 +438,27 @@ struct case_shared_seq_reserve : ctx_test {
+             return "the shared-seq batch is a multi-seq graph";
+         }
+ 
++        if (mode == SHARE_TOKENS_FULL) {
++            char arch_name[64] = {};
++            llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
++
++            // of the models with a pool list per sequence, qwen4exp does not take such tokens (PLE n-gram embeddings)
++            if (llama_arch_from_string(arch_name) != LLM_ARCH_GLM5_NEXT) {
++                return "covers the pool list of glm5-next";
++            }
++        }
++
+         return ctx_test::skip_reason(mr);
+     }
+ 
+     case_result run(model_run & mr) const override {
+         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+ 
+-        constexpr uint32_t n_seqs     = 2;
+-        constexpr uint32_t n_prompt   = 128;
+-        constexpr uint32_t n_continue = 32;
++        const bool full = mode != SHARE_CP;
++
++        const uint32_t n_seqs     = full ? 4 : 2;
++        const uint32_t n_prompt   = full ? 192 : 128;
++        const uint32_t n_continue = full ? 16 : 32;
+ 
+         ctx_opts opts;
+         opts.n_ctx      = 256;
+@@ -447,13 +472,26 @@ struct case_shared_seq_reserve : ctx_test {
+             return case_result::fail();
+         }
+ 
+-        if (!decode_gen(ctx.get(), n_vocab, 0, 0, (llama_pos) n_prompt)) {
+-            TLOG_ERR("%s: prompt decode failed\n", __func__);
+-            return case_result::fail();
+-        }
++        if (mode == SHARE_TOKENS_FULL) {
++            std::vector<llama_seq_id> seq_ids(n_seqs);
++            std::iota(seq_ids.begin(), seq_ids.end(), 0);
+ 
+-        // this is what llama-batched-bench does for -pps
+-        llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
++            common_batch batch(ctx.get());
++            for (llama_pos pos = 0; pos < (llama_pos) n_prompt; ++pos) {
++                batch.add(gen_token(n_vocab, 0, pos), pos, seq_ids, false);
++            }
++            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "shared prompt decode failed");
++        } else {
++            if (!decode_gen(ctx.get(), n_vocab, 0, 0, (llama_pos) n_prompt)) {
++                TLOG_ERR("%s: prompt decode failed\n", __func__);
++                return case_result::fail();
++            }
++
++            // this is what llama-batched-bench does for -pps
++            for (uint32_t s = 1; s < n_seqs; ++s) {
++                llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, (llama_seq_id) s, -1, -1);
++            }
++        }
+ 
+         for (uint32_t i = 0; i < n_continue; ++i) {
+             const llama_pos pos = (llama_pos) (n_prompt + i);
+@@ -481,10 +519,12 @@ struct case_shared_seq_reserve : ctx_test {
+             }
+         }
+ 
+-        TLOG_INF("%s: shared-seq decode succeeded (%u tokens after seq_cp)\n", __func__, n_continue*n_seqs);
++        TLOG_INF("%s: shared-seq decode succeeded (%u tokens after the shared prompt)\n", __func__, n_continue*n_seqs);
+ 
+         return case_result::pass();
+     }
++
++    const share_mode mode;
+ };
+ 
+ // decode, clear the memory without wiping it and decode again: the first ubatch after the clear reads zeroed states, the
+@@ -541,7 +581,9 @@ std::vector<ctx_test_ptr> make_rs_cases() {
+     cases.push_back(std::make_unique<case_rollback>());
+     cases.push_back(std::make_unique<case_rollback_bound>());
+     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
+-    cases.push_back(std::make_unique<case_shared_seq_reserve>());
++    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP));
++    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP_FULL));
++    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_TOKENS_FULL));
+     cases.push_back(std::make_unique<case_clear>());
+ 
+     return cases;

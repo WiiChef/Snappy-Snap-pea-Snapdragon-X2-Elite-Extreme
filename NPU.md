@@ -4,7 +4,7 @@ Patch series for the **Hexagon v81 NPU** backend (`ggml-hexagon`) of upstream ll
 decoding work on top of it. The model is Qwen3.6-35B-A3B, all weights **Q4_0**.
 
 The patches are in [patches/npu/](patches/npu/), 45 of them, for upstream llama.cpp **918fe468** (2026-11-28).
-The Qwen4 work continues the series in [patches/qwen4/](patches/qwen4/) (38 patches on top of these); see
+The Qwen4 work continues the series in [patches/qwen4/](patches/qwen4/) (57 patches on top of these); see
 [QWEN4.md](QWEN4.md#patches).
 Apply them with `git am`.
 

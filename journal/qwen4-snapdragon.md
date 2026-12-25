@@ -454,6 +454,9 @@ Thinking high, 512 tokens, our uncensored Q6_K, AC power (Simmer off: its 5 W So
 Both new drafters were trained for the original Qwen4; on the abliterated model they accept far fewer drafts. Kept our
 MTP head. They would need a test on the official model.
 
+*Correction 2026-12-24: the DFlash2 rows are wrong. Our build gave the drafter the wrong input and rounded its token ids. See
+"DFlash2, second try".*
+
 ## 2026-12-09 — Long prompts lost content: a host/NPU input race (patch 0045)
 Symptom: with 20 tools in a 3k-token system prompt, the model failed to list some of them at `-ub 512`. It listed
 them all at `-ub 4096`.
@@ -731,3 +734,74 @@ the SSD while the NPU computes (~5% of prompt time).
 source of this build, apart from one comment and two measuring scripts. This section's work is 0032-0038. Until today the repo only had the
 NPU + CPU split part of it, as `patches/npu` 0046-0057. Those build on Qwen4 patches that were missing, so `git am` on the whole
 folder stopped at 0050.
+
+## 2026-12-24 — Fixes from upstream
+
+Checked the 865 upstream commits since our base (918fe468) up to 237d0448, plus the open Qwen4 and Hexagon pull requests. Taken, because
+they fix something we run into or could run into (`patches/qwen4` 0039-0055 and 0057, by their authors unless noted):
+
+| Upstream | What it fixes for us |
+|---|---|
+| [#33772](https://github.com/ggml-org/llama.cpp/pull/33772) | A tool call with an empty text value (a "replace with nothing" edit) swallowed the next parameter |
+| [#33701](https://github.com/ggml-org/llama.cpp/pull/33701), [#33927](https://github.com/ggml-org/llama.cpp/pull/33927), [#34927](https://github.com/ggml-org/llama.cpp/pull/34927), [#29497](https://github.com/ggml-org/llama.cpp/pull/29497) | A named `tool_choice` is applied; tool schemas keep `properties` next to `oneOf`/`anyOf`; string tool arguments; crash on `minItems` > `maxItems` |
+| [#33777](https://github.com/ggml-org/llama.cpp/pull/33777), [#30523](https://github.com/ggml-org/llama.cpp/pull/30523), [#34637](https://github.com/ggml-org/llama.cpp/pull/34637) | A failed decode no longer leaves a stale prompt in the slot; an oversized batch is an error instead of an abort; an NPU queue error is retried instead of ending the thread |
+| [#34101](https://github.com/ggml-org/llama.cpp/pull/34101), [#34964](https://github.com/ggml-org/llama.cpp/pull/34964), [#33373](https://github.com/ggml-org/llama.cpp/pull/33373) | Old context checkpoints are thinned out; smaller reserve for the pooled keys with `-kvu`; no second check of tokens replayed from a checkpoint at temperature 0 |
+| [#33716](https://github.com/ggml-org/llama.cpp/pull/33716), [#25584](https://github.com/ggml-org/llama.cpp/pull/25584) | Scheduler: in-place ops only where the tensor can be written; views are set up after a buffer split |
+| [#33695](https://github.com/ggml-org/llama.cpp/pull/33695), [#34486](https://github.com/ggml-org/llama.cpp/pull/34486), [#35371](https://github.com/ggml-org/llama.cpp/pull/35371), [#35591](https://github.com/ggml-org/llama.cpp/pull/35591) (open, ported) | DFlash2, see below |
+
+Checks: same speed as the build before (51.0 against 51.4 tok/s at 29k) and the same replies: with equal seeds all ten 29k requests have
+the same length and the same number of drafts offered and kept. The NPU tests of the ops involved (CPY, CONCAT, GET_ROWS, TOP_K, the new INT_CAST_PACK),
+`test-chat`, `test-server-component`, the grammar, sampling, KV cache and allocator tests pass.
+With a fixed seed, 1589 op results (MUL_MAT_ID, MUL_MAT Q6_K, SOFT_MAX, RMS_NORM, SSM_CONV, GATED_DELTA_NET) are bit-identical between the two builds. Greedy text
+written with drafts and then checked one token at a time without them: the same choice at 97.8% of 597 positions (98.2% of 654 before, other texts).
+
+Thinning the checkpoints looked risky at first: a chat that has to go back to its last user message could find that checkpoint gone and read up
+to 8192 tokens again. 168 real agent requests from a server log say otherwise. 147 continue at the end of the last prompt or reply. 18 start a new chat
+and go back to the system prompt or the very start, and the oldest checkpoint is always kept. 2 are short prompts read from zero, and 1 goes back into
+the middle of its chat. Replaying that log with both rules gives 1.5 GB of checkpoints on average before and 1.1 GB after (70 MiB each).
+
+Not taken:
+- [#35504](https://github.com/ggml-org/llama.cpp/pull/35504) (rollback slots in the wrong order on Hexagon): a test that replays the same steps gives exact slots here for every depth
+  from 2 to 17, with and without lowering.
+- [#34016](https://github.com/ggml-org/llama.cpp/pull/34016), [#34902](https://github.com/ggml-org/llama.cpp/pull/34902): our kernels already avoid the first problem and don't have the second spot.
+- [#33562](https://github.com/ggml-org/llama.cpp/pull/33562) (pause and recompute a request when the shared KV cache is full): a large change to the slot code. Our server clears idle
+  slots first, so it only matters when two long requests run at the same moment.
+- The template engine fixes: the Qwen4 template sorts numbers and prints values as JSON, so none of them changes our prompts.
+- The Hexagon kernel rewrites of December: they replace the same kernels as patches 0032-0034. Speed work, not fixes.
+
+## 2026-12-24 — DFlash2, second try: works now, still behind MTP in tool chats
+
+The test of 2026-12-09 was unfair. Two bugs, neither of them in the drafter:
+
+- *Wrong input.* DFlash2 reads the target's hidden states of five layers. Qwen4 carries four streams per layer, and our build handed over
+  their mean; the drafter was trained on the mixed input of the attention block ([#33695](https://github.com/ggml-org/llama.cpp/pull/33695)). GGUFs converted before that need the
+  key `dflash.target_feature_tap = attn_input`.
+- *Rounded token ids.* The NPU backend's lowering pass keeps internal F32 results as F16, also integers cast to F32. F16 holds every integer only up to
+  2048, so above that the drafter continued from other words than the ones it had drafted ([#35591](https://github.com/ggml-org/llama.cpp/pull/35591), patch 0051).
+
+With both fixed it keeps about as many drafts on the Chiseled model as others measure on the original one: 3.4 tokens per step on a code prompt with 3
+drafts (3.44 on another code prompt in [mxxm-t's table](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF)). So the abliterated model was not
+the reason.
+
+| tok/s | MTP, up to 3 drafts | DFlash2, up to 3 drafts |
+|---|---:|---:|
+| Tool chats at 29k context, default sampling | 51.4 (2.56 tok/step) | 44.2 (2.29 tok/step) |
+| Tool chats at 3.5k context, default sampling | 50.2-52.3 (2.55-2.58) | 42.0 (2.14) |
+| Short code prompt, temperature 0, thinking off | 64.0-67.2 | 63.5-65.9 |
+| Short prose prompt, temperature 0, thinking off | 52.1-54.9 | 49.4-52.3 |
+| Short code prompt, temperature 0, thinking `high` | 54.0-56.7 | 54.9-56.5 |
+| Short prose prompt, temperature 0, thinking `high` | 47.4-50.1 | 43.8-45.6 |
+
+Tool chats: 8 requests and 1470-1900 tokens per cell. Short prompts: two rounds each, not the texts of `mtp-bench.ps1`, so don't compare them with the
+58-60 / 55-58 above. DFlash2 is level on code at temperature 0 and behind everywhere else. Tool chats sample, and there MTP keeps 76% of its drafts
+and DFlash2 57%. MTP stays the default.
+
+- *Longer drafts don't pay.* A run with a random draft length per step gives the chance that a draft is kept when all before it were: 73, 64, 57, 52, 53% for
+  drafts 1-5 at 29k (63, 66, 60, 50, 56% at 3.5k). Only 13% of the fourth drafts survive. And the target check costs 37 / 42 / 48 ms for
+  2 / 3 / 4 rows but 97-108 ms for 5-8 rows, because the decode kernels stop at 4 rows.
+- *The drafter itself* took 14.9 ms per step in two passes, most of it for the full 248k-row output head. With the 64k-row head the MTP drafts use it takes
+  6.1 ms (patch 0056). MTP: 3.6 / 6.0 / 6.8 ms for 1 / 2 / 3 drafts.
+- Settings used: `--spec-type draft-dflash2 -md <drafter.gguf> -ngld 99 --spec-draft-n-max 3 --spec-draft-sampling probabilistic` with
+  `LLAMA_DFLASH_GATE=0.2` (stop when the drafts' joint probability falls below that, patch 0052) and `LLAMA_MTP_DRAFT_VOCAB`.
+
+Not tested: [incoai's drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), the same one trained further on long contexts.

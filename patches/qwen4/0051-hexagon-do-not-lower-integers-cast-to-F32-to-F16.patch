@@ -1,0 +1,167 @@
+From c930afdc42573ec4308b2d4d0760114ed5b07600 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:33:35 -0500
+Subject: [PATCH 51/57] hexagon : do not lower integers cast to F32 to F16
+
+Port of https://github.com/ggml-org/llama.cpp/pull/35591 by SKY138m. F16 cannot hold every integer above 2048,
+so the token ids that the DFlash2 selector packs next to its scores were rounded to other ids on the NPU.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-hexagon/htp-lower.cpp | 31 +++++++++++
+ tests/test-backend-ops.cpp          | 79 +++++++++++++++++++++++++++++
+ 2 files changed, 110 insertions(+)
+
+diff --git a/ggml/src/ggml-hexagon/htp-lower.cpp b/ggml/src/ggml-hexagon/htp-lower.cpp
+index 372bccb2..b57d6a95 100644
+--- a/ggml/src/ggml-hexagon/htp-lower.cpp
++++ b/ggml/src/ggml-hexagon/htp-lower.cpp
+@@ -683,6 +683,27 @@ static bool htp_lower_safe_class(
+     return total_internal_uses >= 1;
+ }
+ 
++// ops that only move values: an integer in the source is still an integer in the output
++static bool htp_lower_moves_int_cast(const ggml_tensor * t, const std::unordered_set<const ggml_tensor *> & int_roots) {
++    auto is_int = [&](const ggml_tensor * src) {
++        return src && int_roots.count(htp_tensor_root(src)) > 0;
++    };
++    switch (t->op) {
++        case GGML_OP_DUP:
++        case GGML_OP_CPY:
++        case GGML_OP_CONT:
++            return t->src[0]->type == GGML_TYPE_I32 || is_int(t->src[0]);
++        case GGML_OP_CONCAT:
++            return is_int(t->src[0]) || is_int(t->src[1]);
++        case GGML_OP_PAD:
++        case GGML_OP_REPEAT:
++        case GGML_OP_GET_ROWS:
++            return is_int(t->src[0]);
++        default:
++            return false;
++    }
++}
++
+ static bool htp_lower_inplace_types_ok(const htp_opnode & node) {
+     for (const ggml_tensor * inp : node.inputs) {
+         if (!inp) {
+@@ -1008,6 +1029,15 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
+         add_to_class(tensor);
+     }
+ 
++    // F32 roots that hold integers cast from I32 (e.g. token ids): F16 is not exact above 2048
++    std::unordered_set<const ggml_tensor *> int_roots;
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const ggml_tensor * tensor = graph->nodes[i];
++        if (tensor->type == GGML_TYPE_F32 && htp_lower_moves_int_cast(tensor, int_roots)) {
++            int_roots.insert(htp_tensor_root(tensor));
++        }
++    }
++
+     std::unordered_map<const ggml_tensor *, size_t>              owner_idx;
+     std::unordered_map<const ggml_tensor *, std::vector<size_t>> root_users;
+ 
+@@ -1048,6 +1078,7 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
+         auto it = classes.find(root);
+         const bool safe = it != classes.end() &&
+                           htp_lower_is_root_candidate(root, produced) &&
++                          int_roots.count(root) == 0 &&
+                           htp_lower_safe_class(graph, root, it->second, node_idx, internal_uses);
+         root_safe_class[root] = safe;
+         if (safe && find_owner(root)) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 008fd6bb..28cfd8c4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12352,6 +12352,80 @@ struct test_falcon : public test_llm {
+ // ###########################################
+ // ## Section 3: GGML Op Test Instantiation ##
+ // ###########################################
++// token ids cast to F32 and packed with scores, as the DFlash2 selector builds it. A backend that lowers F32 to F16 must keep the ids exact
++struct test_int_cast_pack : public test_case {
++    const int64_t k, n;
++    const bool    repeat;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INT_CAST_PACK";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR3(k, n, repeat);
++    }
++
++    test_int_cast_pack(int64_t k = 16, int64_t n = 8, bool repeat = false) : k(k), n(n), repeat(repeat) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, n);
++        ggml_set_name(ids, "ids");
++        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, k);
++        ggml_set_name(a, "a");
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, n);
++        ggml_set_name(b, "b");
++
++        ggml_tensor * score = ggml_mul_mat(ctx, a, b);
++        ggml_tensor * cur   = ggml_cast(ctx, ids, GGML_TYPE_F32);
++        if (repeat) {
++            cur = ggml_repeat_4d(ctx, cur, 2*k, n, 1, 1);
++        }
++        cur = ggml_concat(ctx, cur, score, 0);
++        cur = ggml_pad(ctx, cur, 32, 0, 0, 0);
++        ggml_tensor * first = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], 1), 0.0f);
++        ggml_tensor * out   = ggml_concat(ctx, first, cur, 1);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I32) {
++                if (t->op != GGML_OP_NONE) {
++                    continue;
++                }
++                // odd ids up to 127999: most are not exact in F16, about half are above its maximum
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (size_t i = 0; i < data.size(); i++) {
++                    data[i] = 127999 - (int32_t) (i*1998 % 128000);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
++    // number of values that differ by 0.5 or more: an id that changed, or a wrong score
++    double err(const float * a, const float * b, size_t n) override {
++        double n_diff = 0.0;
++        for (size_t i = 0; i < n; i++) {
++            if (!(std::fabs(a[i] - b[i]) < 0.5f)) {
++                n_diff += 1.0;
++            }
++        }
++        return n_diff;
++    }
++
++    double max_nmse_err() override {
++        return 0.0;
++    }
++};
++
++
+ static const ggml_type all_types[] = {
+     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+@@ -16195,6 +16269,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    for (bool repeat : { false, true }) {
++        test_cases.emplace_back(new test_int_cast_pack(16, 1, repeat));
++        test_cases.emplace_back(new test_int_cast_pack(16, 8, repeat));
++    }
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER

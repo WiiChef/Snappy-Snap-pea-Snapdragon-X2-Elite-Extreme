@@ -1,0 +1,35 @@
+From 4fb3df3495763b6dea308f8c4bd088d44690cc3b Mon Sep 17 00:00:00 2001
+From: Tobias Oetiker <tobi@oetiker.ch>
+Date: Wed, 2 Dec 2026 08:03:12 +0100
+Subject: [PATCH 40/57] server : avoid re-verifying tokens on checkpoint replay
+ at temp 0 (#33373)
+
+* server : re-accept replayed draft tokens at temp 0 (#23268)
+
+Assisted-by: Claude Opus 5.5
+
+* Update tools/server/server-context.cpp
+
+* cont : remove comment
+
+---------
+
+Co-authored-by: Ruixiang Wang <wangruixiang07@outlook.com>
+Co-authored-by: Georgi Gerganov <ggerganov@gmail.com>
+---
+ tools/server/server-context.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index bd2890ca..e266c33f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4934,7 +4934,7 @@ private:
+                     accepted = server_sample_and_accept_synth(
+                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
++                } else if (slot.spec_is_replay) {
+                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 } else if (use_rejection) {
+                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);

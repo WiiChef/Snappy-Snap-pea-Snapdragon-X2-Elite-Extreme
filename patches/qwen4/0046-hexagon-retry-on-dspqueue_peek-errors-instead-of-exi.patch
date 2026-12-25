@@ -1,0 +1,58 @@
+From abd1de5f6cfa09e0b28c7fcd433fec2164cae4a8 Mon Sep 17 00:00:00 2001
+From: Malcom Van Luther <ivmno1special@gmail.com>
+Date: Fri, 18 Dec 2026 01:08:13 -0500
+Subject: [PATCH 46/57] hexagon: retry on dspqueue_peek errors instead of
+ exiting main thread (#34637)
+
+* hexagon: retry on dspqueue_peek errors instead of exiting main thread
+
+* hexagon: shorten retry comment per AGENTS.md style
+
+Assisted-by: Nemotron 3 Ultra
+
+* hexagon: exit htp main thread only on fatal dspqueue_peek errors
+
+---------
+
+Co-authored-by: Todor Boinovski <todorb@qti.qualcomm.com>
+---
+ ggml/src/ggml-hexagon/htp/main.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 24e0a69d..588148eb 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1587,6 +1587,7 @@ static void htp_main_thread(void * context) {
+     struct htp_context * ctx = (struct htp_context *) context;
+ 
+     FARF(HIGH, "htp-main-thread: started");
++    unsigned n_err = 0;
+ 
+     while (!atomic_load(&ctx->killed)) {
+         uint32_t flags = 0;
+@@ -1595,12 +1596,21 @@ static void htp_main_thread(void * context) {
+ 
+         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
+         if (err == 0) {
++            n_err = 0;
+             process_ops(ctx);
+-        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
++        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
+             continue;
+         } else {
+-            FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
+-            break;
++            ++n_err;
++            if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
++                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
++                break;
++            }
++            // Retry transient dspqueue_peek errors so the host queue stays drained
++            if (n_err <= 8 || (n_err % 100) == 0) {
++                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
++            }
++            qurt_sleep(1000);
+         }
+     }
+ 

@@ -1,0 +1,48 @@
+From 95d871f6f5b5557f48b1974d4df2a3de96dc2146 Mon Sep 17 00:00:00 2001
+From: Md Raihanul Haque Rahi <52377279+RaihanulHaque@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 17:51:27 +0600
+Subject: [PATCH 50/57] llama : return an error instead of aborting when a
+ batch exceeds n_batch or n_ubatch (#30523)
+
+* llama : return an error instead of aborting when a batch exceeds n_batch or n_ubatch
+
+llama_decode documents -1 for an invalid batch, but a
+batch larger than n_batch (or n_ubatch for non-causal) hit a
+GGML_ASSERT and aborted the process. A causal context caps n_batch at n_ctx, so
+a caller that asks for n_batch > n_ctx and submits a full batch crashes. This
+was found in an application that embeds llama.cpp, where a small context made
+an audio/image prompt abort the app instead of failing the call.
+
+Return -1 with an error message instead, before any state is touched, and add
+the batch_big case to test-llama-context: it submits n_max + 1 tokens, expects
+an error and an empty memory, then decodes n_max tokens.
+
+* llama : drop the batch_big test and shorten the n_batch error message (review)
+---
+ src/llama-context.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3109dc97..2591b031 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2353,9 +2353,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+     }
+ 
+-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
++    if (n_tokens_all > cparams.n_batch) {
++        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
++                __func__, n_tokens_all, cparams.n_batch);
++        return -1;
++    }
+ 
+-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
++    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
++        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
++                __func__, cparams.n_ubatch, n_tokens_all);
++        return -1;
++    }
+ 
+     // TODO: this clear of the buffer can easily be forgotten - need something better
+     // sync first so any in-flight async copies into embd_seq complete before it is freed

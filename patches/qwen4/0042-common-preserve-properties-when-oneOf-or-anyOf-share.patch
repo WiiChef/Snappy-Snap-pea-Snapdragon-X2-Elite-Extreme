@@ -1,0 +1,44 @@
+From 06d54144d46752ecc0d65b84f9d994dbe5542897 Mon Sep 17 00:00:00 2001
+From: mkranjcic <marko@kranjcic.com>
+Date: Mon, 7 Dec 2026 05:05:44 +0100
+Subject: [PATCH 42/57] common : preserve properties when oneOf or anyOf share
+ schema root (#33897) (#33927)
+
+Co-authored-by: Marko Kranjcic <marko.kranjcic@ericssonnikolatesla.com>
+---
+ common/json-schema.cpp     | 2 +-
+ tests/test-json-schema.cpp | 8 ++++++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/common/json-schema.cpp b/common/json-schema.cpp
+index ac69f669..2c021752 100644
+--- a/common/json-schema.cpp
++++ b/common/json-schema.cpp
+@@ -256,7 +256,7 @@ class common_chat_schema_builder {
+         if (schema.contains("$ref")) {
+             return build_ref(schema.at("$ref"), path);
+         }
+-        if (schema.contains("oneOf") || schema.contains("anyOf")) {
++        if ((schema.contains("oneOf") || schema.contains("anyOf")) && !schema.contains("properties")) {
+             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
+             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
+         }
+diff --git a/tests/test-json-schema.cpp b/tests/test-json-schema.cpp
+index 4460badb..8d4f0df7 100644
+--- a/tests/test-json-schema.cpp
++++ b/tests/test-json-schema.cpp
+@@ -288,6 +288,14 @@ static void test_any_of(testing & t) {
+         as<common_chat_schema_null>(t, u.children[0].get(), "children[0]");
+     });
+ 
++    t.test("properties win over oneOf and anyOf", [](testing & t) {
++        auto doc_one = parse(R"({"type": "object", "properties": {"entity_id": {"type": "string"}, "document_id": {"type": "string"}}, "additionalProperties": false, "oneOf": [{"required": ["entity_id"]}, {"required": ["document_id"]}]})");
++        t.assert_equal("oneOf properties size", (size_t) 2, root<common_chat_schema_object>(t, doc_one).properties.size());
++
++        auto doc_any = parse(R"({"properties": {"a": {"type": "string"}}, "anyOf": [{"required": ["a"]}]})");
++        t.assert_equal("anyOf properties size", (size_t) 1, root<common_chat_schema_object>(t, doc_any).properties.size());
++    });
++
+     t.test("type array expands with sibling keywords", [](testing & t) {
+         auto doc = parse(R"({"type": ["string", "null", "integer"], "minLength": 2, "minimum": 5})");
+         const auto & u = root<common_chat_schema_any_of>(t, doc);

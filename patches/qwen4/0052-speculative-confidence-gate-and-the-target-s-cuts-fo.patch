@@ -1,0 +1,122 @@
+From bfff2adec99ccd497727fc9f63630e2d67367717 Mon Sep 17 00:00:00 2001
+From: snap-pea <snap-pea@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:40:17 -0500
+Subject: [PATCH 52/57] speculative : confidence gate and the target's cuts for
+ sampled DFlash2 drafts
+
+LLAMA_DFLASH_GATE=<p> ends a draft once the product of the selector's probabilities falls below p, judged by the top
+probability so that rejection sampling stays exact. Sampled drafts also drop the candidates that the target's top_p and
+min_p would drop, as draft-mtp does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ common/speculative.cpp | 58 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 92fb6abb..96699e2d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1663,6 +1663,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // Confidence gate, as LLAMA_MTP_GATE for draft-mtp (LLAMA_DFLASH_GATE=<p>, 0 = off): the first token is always drafted, later
++    // ones only while the product of the selector's probabilities stays at or above p. The block is computed either way,
++    // so this only saves verify rows.
++    float gate = [] { const char * e = getenv("LLAMA_DFLASH_GATE"); return e ? (float) atof(e) : 0.0f; }();
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+@@ -1679,6 +1684,36 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         });
+     }
+ 
++    // zero the candidates that the target's top_p and min_p would drop, then renormalize
++    static void cut_probs(std::vector<float> & probs, float top_p, float min_p) {
++        if (top_p >= 1.0f && min_p <= 0.0f) {
++            return;
++        }
++
++        std::vector<float> desc(probs);
++        std::sort(desc.begin(), desc.end(), std::greater<float>());
++
++        // the smallest probability that stays in
++        float p_cut = desc[0]*min_p;
++        float cum = 0.0f;
++        for (const float p : desc) {
++            cum += p;
++            if (cum >= top_p) {
++                p_cut = std::max(p_cut, p);
++                break;
++            }
++        }
++
++        float sum = 0.0f;
++        for (float & p : probs) {
++            p = p >= p_cut ? p : 0.0f;
++            sum += p;
++        }
++        for (float & p : probs) {
++            p /= sum;
++        }
++    }
++
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+@@ -1757,6 +1792,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            float conf = 1.0f;
++
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1765,7 +1802,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (params.p_min > 0.0f || sample || gate > 0.0f) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1779,6 +1816,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     for (int32_t k = 0; k < top_k; ++k) {
+                         probs[k] /= sum;
+                     }
++                    if (sample) {
++                        // the target's top_p and min_p, as in spec_retune: tokens it can never sample only cost acceptance
++                        cut_probs(probs, dp.top_p, dp.min_p);
++                    }
++                    // judged by the top probability, never by the sampled token: see the gate of draft-mtp
++                    if (i > 1 && conf*probs[predecessor] < gate) {
++                        break;
++                    }
+                 }
+                 if (sample) {
+                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+@@ -1801,10 +1846,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     auto & q = dp.result_q->emplace_back();
+                     q.reserve(top_k);
+                     for (int32_t k = 0; k < top_k; ++k) {
+-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
++                        if (probs[k] > 0.0f) {
++                            q.push_back({ (llama_token) row[k], scores[k], probs[k] });
++                        }
+                     }
+                 }
+                 result.push_back((llama_token) row[predecessor]);
++
++                if (gate > 0.0f) {
++                    conf *= probs[predecessor];
++                    if (conf < gate) {
++                        break;
++                    }
++                }
+             }
+ 
+             if (result.size() < (size_t) params.n_min) {

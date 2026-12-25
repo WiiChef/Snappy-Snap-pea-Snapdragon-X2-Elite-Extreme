@@ -1,0 +1,32 @@
+From 6bb30c0916008e54a345a0c805e35aab663448eb Mon Sep 17 00:00:00 2001
+From: monsterlag <64719697+monsterlag@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:34:07 -0500
+Subject: [PATCH 53/57] chat : apply named tool_choice in the qwen3-coder
+ parser (#33701)
+
+* chat : apply named tool_choice in the qwen3-coder parser
+
+Assisted-by: Claude Opus 5.5
+Assisted-by: Gemini 4 Neon
+
+* chat : drop the qwen3-coder named tool_choice test
+
+Assisted-by: Claude Opus 5.5
+Assisted-by: Gemini 4 Neon
+---
+ common/parsers/qwen3-coder.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index 3256660f..36fe3918 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -116,7 +116,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+             auto tool_calls = p.choice();
+ 
+             auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
++            common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+ 
